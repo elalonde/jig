@@ -68,7 +68,7 @@ with `jig upgrade 0.10.8` and the steps of 0.10.7 after it.
 Requested by: another project, so that a unit sees its own context size and a
 stopped unit in a batch is started again instead of taken for done.
 
-Units: 0 minor, 2 patch, 3 none
+Units: 0 minor, 2 patch, 4 none
 
 ## 0.10.7
 
