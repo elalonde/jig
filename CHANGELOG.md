@@ -5,6 +5,71 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.8
+
+What changed: a unit now watches its own context size, and a unit that stops
+with steps left says so in its report.
+
+- `jig ctx` has the default limits 200000 tokens (exit 3: start no new step)
+  and 230000 tokens (exit 4: stop after the last complete pushed commit). Up
+  to 0.10.7 the limits were 250000 and 280000. Exit 0 means go on, and exit 2
+  means no size could be read. A unit runs `jig ctx` after each step.
+- `jig start` adds the rule `Bash(jig ctx:*)` once to `permissions.allow` in
+  the clone's `.claude/settings.local.json`, and keeps the other rules and
+  keys, so that the unit can run `jig ctx` without a permission prompt.
+- `jig validate prompt` refuses a prompt whose SESSION ECONOMY section does
+  not name `jig ctx`.
+- `jig wait` reads the context size of the unit it waits on, and sends the
+  unit one line when it reaches the soft limit and one when it reaches the
+  hard limit, once each for each start of the unit, also across several
+  `jig wait` calls.
+- Reports have the new status `STOPPED: <reason>` for a unit that stops with
+  steps left. `OK` means that every step is done; a note after `OK:` keeps it
+  `OK`. `jig validate report` and `jig report` accept `STOPPED: <reason>` and
+  refuse `STOPPED` with no reason.
+- `jig batch` on `STOPPED`: it blocks the rows that depend on the unit, closes
+  the worker at once and starts the same row again, with the same prompt and
+  ID, before the next row, at most 2 times. After the third `STOPPED` it
+  writes a `not OK` line, runs the other rows and exits 13. A rerun of the
+  batch file starts the row again.
+
+Files and formats: changed files: `libexec/jig-ctx`, `libexec/jig-start-worker`,
+`libexec/jig-validate`, `libexec/jig-wait`, `libexec/jig-batch`,
+`lib/jig_units.py`, the templates `templates/prompt.md`, `templates/report.md`,
+`templates/new/dev/CLAUDE.md` and `templates/new/dev/impl/orch/ORCHESTRATOR.md`.
+New file: `lib/jig_context.py`. New format: the first line `STOPPED: <reason>`
+of a report, and a mark file beside each unit's lock that records which limit
+lines `jig wait` has sent. The ledger, the trace and the conf file are
+unchanged.
+
+Migration: a host and its projects move from 0.10.7 to 0.10.8 in this order. A
+host still on 0.10.6 first takes the migration of 0.10.7, or takes both at once
+with `jig upgrade 0.10.8` and the steps of 0.10.7 after it.
+
+1. As the orchestrator account, run `jig upgrade 0.10.8`. It installs 0.10.8
+   under `/opt/jig/0.10.8/` and points `/opt/jig/current` to it.
+2. For each project, run `jig upgrade <project> 0.10.8` as the orchestrator
+   account. Check in each account that the conf file of the project reads
+   `JIG_VERSION=0.10.8`.
+3. The project's orchestrator edits the unit rules of the project's
+   `CLAUDE.md` as in the template of `jig new`: the limits 200k and 230k in
+   place of 250k and 280k; the rule to run `jig ctx` after each step (exit 0
+   go on, 3 start no new step, 4 stop after the last complete pushed commit, 2
+   go on and run it again after the next step); and the rule that `OK` means
+   every step is done, while a unit that stops with steps left reports
+   `STOPPED: <reason>`, never `OK: partial`.
+4. The orchestrator edits the project's `impl/orch/ORCHESTRATOR.md`: the limits
+   200k and 230k in place of 250k and 280k, and the rule for `STOPPED` beside
+   the one for `NEEDS SPEC` in "Running a batch".
+5. Before its batch runs, each prompt written before the upgrade gets `jig ctx`
+   in its SESSION ECONOMY section, with `STOPPED: <reason>` where its report
+   sentence says "not OK"; else `jig validate prompt` refuses it.
+
+Requested by: another project, so that a unit sees its own context size and a
+stopped unit in a batch is started again instead of taken for done.
+
+Units: 0 minor, 2 patch, 3 none
+
 ## 0.10.7
 
 What changed: line 1 of the status line, `jig-statusline`, starts with the
