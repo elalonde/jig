@@ -5,6 +5,55 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.10
+
+What changed: the loop of `jig orch` judges that its orchestrator session
+has ended only from a reading of tmux, and each tmux call gets 10 seconds.
+Any other failure of a tmux call, such as a timeout, is no reading: the loop
+logs it once, keeps the session, and after 3 activity polls with no reading
+writes `loop: no reading: <call>: <reason>`. A loop that stops itself
+writes `loop: stopped: <reason>`. `jig orch <project> stop` records the stop
+in the file `orch/stopped`. The loop of jig appends `loop-down: <project>
+since <HH:MM:SS>: <last log line>` for each other project of the host whose
+loop is down with no record of a stop. A rollover signals the Claude Code
+process below the `sg` wrapper, not the wrapper. `jig batch` closes a worker
+that has reported after `JIG_BATCH_CLOSE_DELAY` seconds, a whole number, 60 by
+default (it was 600). The `ORCHESTRATOR.md` template of `jig new` says 1
+minute for these closes, and tells the orchestrator to tell Eric at once at a
+`loop-down` or `loop: stopped` line.
+
+Files and formats: changed files: `libexec/jig-orch` and `libexec/jig-batch`,
+with their usage texts, `lib/jig_tmux.py`, and
+`templates/new/dev/impl/orch/ORCHESTRATOR.md`. New file: `orch/stopped` under
+`~/ws/reviews/<project>/` of the orchestrator account, written by `jig orch
+<project> stop`. New log lines of the loop: `loop: no reading:`, `loop:
+stopped:` and `loop-down:`. `JIG_BATCH_CLOSE_DELAY` now refuses a value that
+is not a whole number. The ledger, the trace and the conf file are unchanged.
+
+Migration: a host and its projects move from 0.10.9 to 0.10.10 in this order.
+A host still on 0.10.8 or older first takes the migrations of the versions
+between.
+
+1. As the orchestrator account, run `jig upgrade 0.10.10`. It installs
+   0.10.10 under `/opt/jig/0.10.10/` and points `/opt/jig/current` to it.
+2. For each project, run `jig upgrade <project> 0.10.10` as the orchestrator
+   account. Check in each account that the conf file of the project reads
+   `JIG_VERSION=0.10.10`.
+3. Restart the loop of each project, so that it runs the new `jig orch`.
+4. For a project whose loop is down on purpose, run `jig orch <project> stop`
+   once, so that it has `orch/stopped` and gets no `loop-down` line.
+5. Each running orchestrator copies into its own `ORCHESTRATOR.md` the rule
+   of the template: tell Eric at once at a `loop-down` or `loop: stopped`
+   line, and close a reporting worker after 1 minute.
+6. A caller that sets `JIG_BATCH_CLOSE_DELAY` to a fraction changes it to a
+   whole number of seconds.
+
+Requested by: Eric, after the loop of another project read a screen with no
+input bar while he typed in the pane, took it for the end of its session, and
+stopped, so that the project ran a day with no supervisor.
+
+Units: 0 minor, 2 patch, 6 none
+
 ## 0.10.9
 
 What changed: `jig privacy scan` no longer counts the co-author address of the
