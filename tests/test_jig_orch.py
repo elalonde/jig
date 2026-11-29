@@ -790,14 +790,14 @@ class TestSessionFolders(OrchTestCase):
         self.assertEqual(self.marked(), sorted([str(self.clone), *passed]))
 
     def test_loop_starts_no_session_at_a_refused_folder_and_logs_it(self):
-        # The test before each session the loop starts after an exit: no session, the
-        # line in the log, and a result that ends the loop.
+        # The test before each session the loop starts after an exit: no session, and
+        # the refusal as the result, which ends the loop.
         with mock.patch.dict(os.environ, self.base_env(), clear=True), self.refuse_reviews():
             orch = self.in_process()
             orch.state.mkdir(parents=True, exist_ok=True)
-            self.assertFalse(orch.launch())
-        self.assertIn(f"stopped: ~/ws/reviews/{PROJECT} is not in the approved list of the "
-                      f"folders of orchestrator; no session was started", self.log())
+            refusal = orch.launch(None)
+        self.assertEqual(refusal, f"~/ws/reviews/{PROJECT} is not in the approved list of the "
+                                  f"folders of orchestrator; no session was started")
         self.assertEqual(self.calls(), [])
         self.assertIsNone(self.pane())
 

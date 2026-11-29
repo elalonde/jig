@@ -273,6 +273,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import uuid
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
@@ -374,6 +375,15 @@ PROBLEM_SECONDS = 3600.0
 QUICK_EXITS = 3
 QUICK_WINDOW_SECONDS = 600
 START_WAIT_SECONDS = 5.0
+# Each tmux call of the loop gets this long to reply. A call that fails or replies late
+# says nothing about the session, so the loop acts only on a reply it can read.
+TMUX_SECONDS = 10.0
+# A row of polls with no reading of the pane that lasts this many activity polls gets
+# one line in the event file, so that the orchestrator hears of a blind loop.
+BLIND_POLLS = 3
+# Written by jig orch stop before it signals the loop: the loop takes a signal as a
+# deliberate stop only when this file is there, and tells of any other stop.
+STOPPED_FILE = "stopped"
 # Long enough for a fork that Claude Code starts while the old session exits to show up.
 FORK_WINDOW_SECONDS = 60.0
 # How long jig orch stop waits for the loop's lock, beyond the fork window that the
@@ -399,8 +409,15 @@ class Pane:
     __slots__ = ("session_id", "dead", "pid", "piped", "pane_id", "socket", "command")
 
     def __init__(self, line):
+        # A line that is not exactly one pane in this form is no reading: a dead flag
+        # other than 0 or 1 must never pass for a live pane, nor a blank tmux ID for a
+        # session.
+        if "\n" in line:
+            raise ValueError("more than one line")
         session_id, dead, pid, piped, self.pane_id, self.socket, self.command = \
             line.split("\t", 6)
+        if dead not in ("0", "1") or not session_id.startswith("$"):
+            raise ValueError("not the line of a pane")
         self.session_id, self.dead, self.pid = session_id, dead == "1", int(pid)
         self.piped = piped == "1"
 
@@ -410,6 +427,25 @@ class Pane:
 
     def state(self):
         return "dead" if self.dead else "live"
+
+
+class Reading:
+    """What one read of the session's pane showed.
+
+    kind is "live" or "dead" with the pane, "gone" when tmux said that the session or
+    its server is not there, or None when the read showed nothing to trust: then call
+    and reason say which call failed and how.
+    """
+
+    __slots__ = ("kind", "pane", "call", "reason")
+
+    def __init__(self, kind, pane=None, call=None, reason=None):
+        self.kind, self.pane, self.call, self.reason = kind, pane, call, reason
+
+
+def one_line(text):
+    """The text with each tab and line break as a space, for one line of a file."""
+    return re.sub(r"[\t\r\n]", " ", text)
 
 
 def setting(name, default):
@@ -1168,6 +1204,8 @@ class Orch:
         self.log_path = self.state / "supervisor.log"
         self.events_file = self.state / EVENTS_FILE
         self.ids_file = self.state / "session-ids"
+        self.stopped_file = self.state / STOPPED_FILE
+        self.tmux_limit = TMUX_SECONDS
         self.announced_file = self.state / "announced"
         self.reported_file = self.state / "reported"
         self.reminded_file = self.state / "reminded"
@@ -1214,15 +1252,52 @@ class Orch:
 
     # The session.
 
-    def pane(self):
-        """Return the session's pane, or None when the session does not exist."""
-        result = worker.tmux("display-message", "-p", "-t", f"={self.session}:", PANE_FORMAT)
+    def tmux(self, *args):
+        """Run tmux within the time limit; a late reply comes back as a failed call."""
+        result = jig_tmux.bounded(args, self.tmux_limit)
+        if result is None:
+            return subprocess.CompletedProcess(["tmux", *args], 124, "",
+                                               f"no reply within {self.tmux_limit:g} s")
+        return result
+
+    def read_pane(self):
+        """Read the session's pane once, and say what the reply shows.
+
+        list-panes is the call because it fails when the session is missing, while
+        display-message prints a blank line and exits 0. Only the active pane is
+        listed, the pane a person sees. A failed call ends the session only when tmux
+        says that the session or its server is not there; any other failure, a late
+        reply or a line that does not parse can come from a busy server or a client
+        in the middle of something, and is no reading.
+        """
+        call = "list-panes"
+        result = jig_tmux.bounded(["list-panes", "-t", f"={self.session}:", "-f",
+                                   "#{pane_active}", "-F", PANE_FORMAT], self.tmux_limit)
+        if result is None:
+            return Reading(None, call=call, reason=f"no reply within {self.tmux_limit:g} s")
         if result.returncode != 0:
-            return None
+            if jig_tmux.says_gone(result.stderr):
+                return Reading("gone")
+            return Reading(None, call=call,
+                           reason=f"exit {result.returncode}: {worker.last_line(result)}")
         try:
-            return Pane(result.stdout.rstrip("\n"))
+            pane = Pane(result.stdout.rstrip("\n"))
         except ValueError:
-            return None
+            return Reading(None, call=call, reason=f"a line that does not parse: "
+                                                   f"{result.stdout.strip()[:80]!r}")
+        return Reading("dead" if pane.dead else "live", pane)
+
+    def pane(self):
+        """Return the session's pane, or None when the session is gone or tmux shows
+        nothing that can be read."""
+        return self.read_pane().pane
+
+    def capture(self):
+        """Return the screen of the pane and None, or None and why it was not read."""
+        result = self.tmux("capture-pane", "-p", "-t", f"={self.session}:")
+        if result.returncode != 0:
+            return None, f"exit {result.returncode}: {worker.last_line(result)}"
+        return result.stdout, None
 
     def alive(self):
         # With remain-on-exit the session outlives Claude Code, so a session that exists
@@ -1239,13 +1314,23 @@ class Orch:
         a pane that a person respawned has another Claude Code ID.
         """
         pane = pane or self.pane()
-        if pane is None:
-            return False
+        return pane is not None and self.owner(pane)[0] is True
+
+    def owner(self, pane):
+        """Say whether the pane is the loop's own: True, False, or None with the reason
+        when the record of the IDs cannot be read or does not hold two IDs.
+
+        A record that cannot be read proves nothing about the pane, so the loop takes
+        it as no reading and asks again later rather than stop.
+        """
         try:
             recorded = self.ids_file.read_text(encoding="utf-8").split()
-        except OSError:
-            return False
-        return recorded == [pane.session_id, pane.claude_session()]
+        except (OSError, UnicodeDecodeError) as error:
+            return None, f"cannot read {self.ids_file}: " \
+                         f"{getattr(error, 'strerror', None) or error}"
+        if len(recorded) != 2:
+            return None, f"{self.ids_file} does not hold two IDs"
+        return recorded == [pane.session_id, pane.claude_session()], None
 
     def foreign(self):
         return (f"tmux session {self.session} is not the loop's own: its tmux or Claude "
@@ -1288,37 +1373,23 @@ class Orch:
             say(f"trust {self.account} {folder}: {value}")
         return passed, None
 
-    def launch(self, first=False):
-        """Start the next Claude Code session; return False when the loop must stop.
+    def launch(self, pane, first=False):
+        """Start the next Claude Code session; return None, or why the loop must stop.
 
-        A session that does not exist is made anew. The loop's own session with a dead
-        pane gets the new Claude Code in that pane, so that a person's attached client
-        stays. Any other session is left as it is. Before it, the folders are read and
-        marked again; their lines go to the log. The first session of a loop is the one
-        that jig orch start has prepared and reported on already, so its lines of the
-        section that cannot be read are not written twice.
+        The caller has read the pane just before: None for a session that is gone,
+        which is made anew, or the loop's own dead pane, which gets the new Claude Code
+        in place, so that a person's attached client stays. Before it, the folders are
+        read and marked again; their lines go to the log. The first session of a loop
+        is the one that jig orch start has prepared and reported on already, so its
+        lines of the section that cannot be read are not written twice. A start that
+        fails leaves the pane dead or the session gone, so the next poll counts it as
+        an exit.
         """
-        pane = self.pane()
-        if pane is None:
-            return self.open_prepared(None, first)
-        if not self.ours(pane):
-            self.log(f"stopped: {self.foreign()}; the loop starts nothing in it and "
-                     f"leaves it as it is", tee=True)
-            return False
-        if not pane.dead:
-            self.log(f"stopped: tmux session {self.session} has a live pane that this "
-                     f"loop did not start", tee=True)
-            return False
-        return self.open_prepared(pane, first)
-
-    def open_prepared(self, pane, first):
-        """Prepare the folders and open the session; return False after a refusal."""
         folders, refusal = self.prepare(self.log, self.log, quiet=first)
         if refusal:
-            self.log(f"stopped: {refusal}", tee=True)
-            return False
+            return refusal
         self.open_session(pane, folders)
-        return True
+        return None
 
     def open_session(self, pane, folders):
         """Start Claude Code in a new session, or, given the dead pane, in that pane."""
@@ -1351,36 +1422,40 @@ class Orch:
         )
         command = worker.session_command(inner)
         target = f"={self.session}:"
+        # The IDs and the pipe come from the reply of new-session and from the reading
+        # of the dead pane, and not from a read after the start: a read that failed
+        # there would leave the old record, and the next owner test would take the
+        # loop's own session for a stranger's.
         if pane is None:
-            made = worker.tmux("new-session", "-d", "-s", self.session, "-x", "200",
-                               "-y", "50", "-c", str(self.clone), command)
-            how = "start"
+            made = self.tmux("new-session", "-d", "-P", "-F", "#{session_id}", "-s",
+                             self.session, "-x", "200", "-y", "50", "-c", str(self.clone),
+                             command)
+            how, tmux_id, piped = "start", made.stdout.strip(), False
         else:
-            made = worker.tmux("respawn-pane", "-k", "-t", target, "-c", str(self.clone),
-                               command)
-            how = "respawn"
+            made = self.tmux("respawn-pane", "-k", "-t", target, "-c", str(self.clone),
+                             command)
+            how, tmux_id, piped = "respawn", pane.session_id, pane.piped
         if made.returncode != 0:
             self.log(f"cannot {how} session {self.session}: {worker.last_line(made)}",
                      tee=True)
+            # A call that timed out may still have started the pane, which then waits
+            # for the channel; released, it runs, and the next owner test judges it.
+            self.tmux("wait-for", "-S", channel)
             return
         # Set before the pane is released: a Claude Code that exits at once would
         # otherwise take the session, and a person's client, with it.
-        option = worker.tmux("set-option", "-w", "-t", target, "remain-on-exit", "on")
+        option = self.tmux("set-option", "-w", "-t", target, "remain-on-exit", "on")
         if option.returncode != 0:
             self.log(f"cannot set remain-on-exit on session {self.session}: "
                      f"{worker.last_line(option)}", tee=True)
-        pane = self.pane()
-        if pane is not None:
-            self.ids_file.write_text(f"{pane.session_id} {self.claude_session}\n",
-                                     encoding="utf-8")
-            # tmux keeps a pane's pipe across the death and the respawn of the pane, and
-            # pipe-pane -o closes a pipe that is open, so the tee is opened only when the
-            # pane has none; otherwise the old pipe goes on into the same file.
-            if not pane.piped:
-                self.tee.parent.mkdir(parents=True, exist_ok=True)
-                worker.tmux("pipe-pane", "-o", "-t", target,
-                            f"cat >> {shlex.quote(str(self.tee))}")
-        worker.tmux("wait-for", "-S", channel)
+        self.ids_file.write_text(f"{tmux_id} {self.claude_session}\n", encoding="utf-8")
+        # tmux keeps a pane's pipe across the death and the respawn of the pane, and
+        # pipe-pane -o closes a pipe that is open, so the tee is opened only when the
+        # pane has none; otherwise the old pipe goes on into the same file.
+        if not piped:
+            self.tee.parent.mkdir(parents=True, exist_ok=True)
+            self.tmux("pipe-pane", "-o", "-t", target, f"cat >> {shlex.quote(str(self.tee))}")
+        self.tmux("wait-for", "-S", channel)
         self.log(f"started session {self.session}, Claude Code session {self.claude_session}"
                  + (" in the same pane" if how == "respawn" else ""))
 
@@ -1858,6 +1933,54 @@ class Orch:
 
     def stop_request(self, signum, frame):
         self.stopping = True
+        self.signal = signum
+
+    def stop_self(self, reason):
+        """Stop the loop for a reason of its own; return the exit code of the loop.
+
+        The reason goes to the log as the line "stopped: ..." and, as the same text, to
+        the event file of the session in one write of its own and not through the
+        queue, so that the session's watcher wakes and the orchestrator learns that
+        nothing supervises it any more. The record of a deliberate stop goes, because
+        this stop is none.
+        """
+        self.log(f"stopped: {reason}", tee=True)
+        failure = self.append_event(f"loop: stopped: {one_line(reason)}")
+        if failure:
+            self.log(f"cannot append the stop line to {self.events_file}: {failure}",
+                     tee=True)
+        self.forget_stop()
+        return REFUSED
+
+    def forget_stop(self):
+        try:
+            self.stopped_file.unlink(missing_ok=True)
+        except OSError as error:
+            self.log(f"cannot remove {self.stopped_file}: {error.strerror}")
+
+    def note_reading(self, reading):
+        """Keep the row of polls with no reading: one log line at its first poll, and
+        one line in the event file once the row has lasted BLIND_POLLS activity polls.
+        """
+        if reading.kind is not None:
+            if self.blind is not None:
+                self.log(f"reading again after {time.monotonic() - self.blind[0]:.0f} s "
+                         f"with no reading of session {self.session}")
+                self.blind = None
+            return
+        moment = time.monotonic()
+        if self.blind is None:
+            self.blind = [moment, reading, False]
+            self.log(f"no reading: {reading.call}: {reading.reason}; the loop starts "
+                     f"nothing, counts no exit and reads again at the next poll")
+            return
+        first = self.blind[1]
+        if not self.blind[2] and moment - self.blind[0] >= BLIND_POLLS * self.activity_poll:
+            self.blind[2] = True
+            line = f"loop: no reading: {one_line(first.call)}: {one_line(first.reason)}"
+            failure = self.append_event(line)
+            self.log(f"cannot append to {self.events_file} ({failure}): {line}" if failure
+                     else f"appended: {line}", tee=bool(failure))
 
     def append_event(self, line):
         """Append one line to the event file; return None, or why it failed.
@@ -1929,7 +2052,11 @@ class Orch:
                 self.write_reported()
 
     def loop(self, poll, report_poll, hourly, fork_window, activity, stall_override):
-        self.stopping = False
+        self.stopping, self.signal, self.leave_session = False, None, False
+        # The row of polls with no reading, the state of the last poll with one, and
+        # whether the record of a deliberate stop has been cleared after the first write
+        # of a state other than down.
+        self.blind, self.read_state, self.cleared_stop = None, None, False
         for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(signum, self.stop_request)
         self.loop_started = time.time()
@@ -1967,51 +2094,97 @@ class Orch:
                          datetime.datetime.now().astimezone())
         try:
             return self.supervise(poll)
+        except Exception as error:
+            return self.stop_by_error(error)
         finally:
             self.end_fetch()
             # Whatever ended the loop, no loop writes the file any more.
             self.write_activity("down")
             # The sessions whose window is still open are looked at too: the loop
-            # that ends would no longer watch them.
+            # that ends would no longer watch them. A session that the loop leaves
+            # running has no forks to end: its Claude Code is still the one at work.
             # A loop whose first launch failed started no session; the loop before it
             # took the looks for the one it started.
-            self.last_looks([getattr(self, "claude_session", None), *self.fork_watch],
-                            self.fork_window)
+            current = None if self.leave_session else getattr(self, "claude_session", None)
+            self.last_looks([current, *self.fork_watch], self.fork_window)
+
+    def stop_by_error(self, error):
+        """Stop at a fault in the loop's own code, with the trace in the log first and
+        the session left as it is: the fault says nothing about the session."""
+        self.leave_session = True
+        self.log("error in the loop:\n" + traceback.format_exc().rstrip("\n"))
+        return self.stop_self(f"error: {one_line(f'{type(error).__name__}: {error}')}")
 
     def supervise(self, poll):
-        exits = []
-        if not self.launch(first=True):
-            return REFUSED
+        """Watch the session until a stop; return the exit code of the loop.
+
+        Each poll starts with one read of the pane, and only that reading decides
+        whether the session ended: a dead pane, or tmux saying that the session or its
+        server is gone. The screen never decides it, in either direction: a screen
+        without the input bar is a dialog or a person typing in the pane. A poll with
+        no reading starts nothing, counts no exit and does the rest of its work.
+        """
+        exits, started = [], False
         no_bar, reported = 0, False
         while not self.stopping:
             self.tick()
             self.watch_forks()
-            if not self.alive():
-                old = self.claude_session
-                self.end_forks(old)
-                self.copy_transcript()
-                moment = time.monotonic()
-                exits = [past for past in exits if moment - past < QUICK_WINDOW_SECONDS]
-                exits.append(moment)
-                self.log(f"session {self.session} exited ({len(exits)} in 10 minutes)")
-                if len(exits) >= QUICK_EXITS:
-                    # The dead pane stays, so the next start respawns it.
-                    self.log(f"stopped: session {self.session} exited {QUICK_EXITS} times in "
-                             f"10 minutes, so the loop does not start it again; see the tee, "
-                             f"then jig orch {self.project} start", tee=True)
-                    return REFUSED
-                if not self.launch():
-                    return REFUSED
-                # A fork can show up after the exit, so the loop keeps looking for a while.
-                self.fork_watch[old] = time.monotonic() + self.fork_window
+            reading = self.read_pane()
+            if reading.kind == "live" and not started:
+                # jig orch start refuses a live pane, so one here came up after its
+                # check: whoever started it, the loop takes no part in it.
+                if self.owner(reading.pane)[0] is False:
+                    return self.stop_self(f"{self.foreign()}; the loop starts nothing in "
+                                          f"it and leaves it as it is")
+                return self.stop_self(f"tmux session {self.session} has a live pane that "
+                                      f"this loop did not start")
+            if reading.kind == "dead":
+                own, problem = self.owner(reading.pane)
+                if own is None:
+                    reading = Reading(None, call="the owner test", reason=problem)
+                elif not own:
+                    return self.stop_self(f"{self.foreign()}; the loop starts nothing in "
+                                          f"it and leaves it as it is")
+            screen = None
+            if reading.kind == "live":
+                screen, failure = self.capture()
+                if failure:
+                    reading = Reading(None, call="capture-pane", reason=failure)
+            self.note_reading(reading)
+            if reading.kind in ("dead", "gone"):
+                if started:
+                    old = self.claude_session
+                    self.end_forks(old)
+                    self.copy_transcript()
+                    moment = time.monotonic()
+                    exits = [past for past in exits if moment - past < QUICK_WINDOW_SECONDS]
+                    exits.append(moment)
+                    self.log(f"session {self.session} exited ({len(exits)} in 10 minutes)")
+                    if len(exits) >= QUICK_EXITS:
+                        # The dead pane stays, so the next start respawns it.
+                        return self.stop_self(
+                            f"session {self.session} exited {QUICK_EXITS} times in 10 "
+                            f"minutes, so the loop does not start it again; see the tee, "
+                            f"then jig orch {self.project} start")
+                refusal = self.launch(reading.pane, first=not started)
+                if refusal:
+                    return self.stop_self(refusal)
+                if started:
+                    # A fork can show up after the exit, so the loop keeps looking.
+                    self.fork_watch[old] = time.monotonic() + self.fork_window
+                started = True
                 no_bar, reported = 0, False
+                continue
+            if not started:
+                # Nothing is read yet before the first start; the session's start line
+                # must come before any event, so the rest waits for that start.
+                self.rest(poll)
                 continue
             self.scan()
             self.watch_reports()
             # Events go to the file whatever the screen shows, a dialog included: the
             # session reads them once the dialog is answered.
             self.append_queue()
-            screen = jig_tmux.capture(self.session)
             if screen is not None and jig_tmux.has_input_bar(screen):
                 no_bar, reported = 0, False
             elif screen is not None:
@@ -2020,8 +2193,16 @@ class Orch:
                     reported = True
                     self.log(f"dialog: session {self.session} shows no input bar; jig orch "
                              f"does not answer it: tmux attach -t {self.session}", tee=True)
-            self.watch_activity(screen, no_bar)
+            if screen is not None:
+                self.read_state = activity_state(False, True, no_bar, screen)
+            self.watch_activity()
             self.rest(poll)
+        if not self.stopped_file.exists():
+            # Not jig orch stop, which writes its record first: some other sender, or a
+            # shutdown. The orchestrator at work is left alone, and told.
+            self.leave_session = True
+            name = signal.Signals(self.signal).name if self.signal else "unknown"
+            return self.stop_self(f"signal {name}")
         # The session stays, with its dead pane, so that an attached client stays; a
         # session that is not the loop's own is not touched at all.
         pane = self.pane()
@@ -2052,19 +2233,33 @@ class Orch:
             write_whole(self.activity_file, f"{state}\t{stamp(since)}\t{stamp(now)}\n")
         except OSError as error:
             self.problem("activity", f"cannot write {self.activity_file}: {error.strerror}")
+            return
+        if state != "down" and not self.cleared_stop:
+            # This loop is up now, so a record of the stop before it no longer holds.
+            # Only once: a later record is that of a jig orch stop on its way.
+            self.cleared_stop = True
+            self.forget_stop()
 
-    def watch_activity(self, screen, no_bar):
+    def watch_activity(self):
         """Once an activity poll, write the activity file, look for stalls and for an
-        idle orchestrator."""
+        idle orchestrator.
+
+        The state is unit while the lock of a unit holds, and else that of the last
+        poll that read the session. A poll that did not read it never writes down: one
+        failed tmux call must not make the loop look gone to others. Before the first
+        reading, and with no unit, it writes nothing.
+        """
         moment = time.monotonic()
         if moment < self.next_activity:
             return
         self.next_activity = moment + self.activity_poll
         now = datetime.datetime.now().astimezone()
-        state = activity_state(unit_running(self.conf, self.project, now), self.alive(),
-                               no_bar, screen)
-        self.write_activity(state, now)
+        unit = unit_running(self.conf, self.project, now)
+        state = "unit" if unit else self.read_state
         self.watch_waits(now)
+        if state is None:
+            return
+        self.write_activity(state, now)
         line = self.idle.step(state, self.state / WAITING_FILE, now)
         if line:
             # Through the queue, as a stall line, and no change for the hourly tick.
@@ -2117,13 +2312,24 @@ class Orch:
             return None
 
     def start(self):
-        if not self.standing.is_file():
-            worker.refuse("orchestrator", f"no standing prompt at {self.standing}")
         self.state.mkdir(parents=True, exist_ok=True)
         descriptor = try_lock(self.lock)
         if descriptor is None:
+            # The loop that runs keeps the record of a stop by its own rule.
             worker.refuse("loop", f"a loop runs already, pid {self.loop_pid()}")
         try:
+            return self.start_loop(descriptor)
+        except jig_units.Refused:
+            # A start that fails leaves the project with no loop, which then must not
+            # pass for one that was stopped on purpose.
+            self.forget_stop()
+            raise
+
+    def start_loop(self, descriptor):
+        """Start the loop with the lock that start holds; refuse without a loop."""
+        try:
+            if not self.standing.is_file():
+                worker.refuse("orchestrator", f"no standing prompt at {self.standing}")
             pane = self.pane()
             if pane is not None and not self.ours(pane):
                 worker.refuse("session", f"{self.foreign()}; jig orch leaves it as it is")
@@ -2154,6 +2360,15 @@ class Orch:
 
     def stop(self):
         self.state.mkdir(parents=True, exist_ok=True)
+        # The record of a deliberate stop goes first, before any signal: the loop takes
+        # a signal without it for a stop by someone else. It is written also when no
+        # loop runs, so that a project whose loop is down on purpose has it.
+        try:
+            write_whole(self.stopped_file, f"{now_text()}\n")
+        except OSError as error:
+            # The stop still goes on; the loop then tells of it as a stop by a signal.
+            print(f"jig orch: cannot write {self.stopped_file}: {error.strerror}",
+                  file=sys.stderr)
         descriptor = try_lock(self.lock)
         pid, killed = None, False
         if descriptor is None:
@@ -2486,13 +2701,18 @@ def main(argv):
         fork_window = setting("JIG_ORCH_FORK_WINDOW", FORK_WINDOW_SECONDS)
         orch = Orch(argv[0])
         orch.fork_window = fork_window
+        orch.tmux_limit = setting("JIG_ORCH_TMUX_SECONDS", TMUX_SECONDS)
         if hidden:
             # The descriptor holds the lock that start took; it stays open while this runs.
             descriptor = int(argv[2])
             os.ftruncate(descriptor, 0)
             os.pwrite(descriptor, f"{os.getpid()}\n".encode(), 0)
-            return orch.loop(poll, report_poll, hourly, fork_window, activity,
-                             stall_override)
+            try:
+                return orch.loop(poll, report_poll, hourly, fork_window, activity,
+                                 stall_override)
+            except Exception as error:
+                # A fault while the loop sets itself up, before it watches anything.
+                return orch.stop_by_error(error)
         if argv[1] == "status":
             return orch.status(activity)
         return getattr(orch, argv[1])()

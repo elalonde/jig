@@ -66,6 +66,33 @@ def tmux(*args):
     return subprocess.run(["tmux", *args], capture_output=True, text=True, check=False)
 
 
+# The messages with which tmux says that a session is not there at all: the server runs
+# without it, or no server runs. Any other failure says nothing about the session.
+GONE_MESSAGES = ("can't find session", "no server running")
+
+
+def bounded(args, seconds):
+    """Run tmux with a time limit; return its result, or None when it did not reply in time.
+
+    A tmux server that is slow or stuck must not hold up the caller, which can be a
+    loop with other work to do at each poll.
+    """
+    try:
+        return subprocess.run(["tmux", *args], capture_output=True, text=True, check=False,
+                              timeout=seconds)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def says_gone(stderr):
+    """Say whether tmux's message tells that the session or the whole server is gone."""
+    text = stderr or ""
+    if any(message in text for message in GONE_MESSAGES):
+        return True
+    # The client that finds no socket of a server says so in this form.
+    return "error connecting to" in text and "No such file or directory" in text
+
+
 def capture(session):
     """Return the session's screen, or None when the session does not exist."""
     result = tmux("capture-pane", "-p", "-t", f"={session}:")
