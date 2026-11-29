@@ -32,6 +32,10 @@ an e-mail address in a domain that RFC 2606 reserves (example, example.com,
 example.net, example.org, test, invalid, localhost, and every name under them), a MAC
 address in the documentation ranges of RFC 7042 (00:00:5E:00:53:00 to
 00:00:5E:00:53:FF and 01:00:5E:90:10:00 to 01:00:5E:90:10:FF), and the nil UUID.
+The public address of the Co-Authored-By trailer that every commit carries does not
+match either: the scan reads it from CO_AUTHOR_EMAILS in lib/lint_a.py, the list lint
+A allows in that trailer, and compares it as lint A does, in any letter case. Any other
+address in its domain is still a match.
 
 Each match prints one line on stdout, which names the place and the kind of value,
 and never the value:
@@ -128,8 +132,16 @@ def documentation_mac(value):
     return value.upper().replace("-", ":").startswith(DOCUMENTATION_MACS)
 
 
-def documentation_email(value):
-    return reserved(value.rpartition("@")[2])
+def public_email(value):
+    """Tell whether an address is public: in a reserved domain, or the co-author address.
+
+    A test of a commit-msg hook has to hold the co-author trailer whole, because the
+    hook refuses any other address there. Reading the list from lint A keeps the two
+    tools on one address, so a change to the trailer cannot make the scan block a
+    release.
+    """
+    return (value.lower() in lint_a.CO_AUTHOR_EMAILS
+            or reserved(value.rpartition("@")[2]))
 
 
 class Pattern:
@@ -181,7 +193,7 @@ def finders(repo):
             host_finder(hosts),
             Pattern((UUID_RANK,), "UUID", UUID, nil_uuid),
             Pattern((MAC_RANK,), "MAC address", MAC, documentation_mac),
-            Pattern((EMAIL_RANK,), "e-mail address", EMAIL, documentation_email)]
+            Pattern((EMAIL_RANK,), "e-mail address", EMAIL, public_email)]
 
 
 def vector_directory(repo, branch):

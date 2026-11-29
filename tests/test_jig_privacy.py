@@ -37,6 +37,10 @@ EMAIL = "@".join(["ann.lee", "quillmail.zz"])
 # One step outside a documentation range of MAC addresses.
 NEAR_MAC = ":".join(["00", "00", "5E", "00", "54", "01"])
 NEAR_EMAIL = "@".join(["ann", "example.community"])
+# The public address of the co-author trailer that every commit carries, and another
+# address in its domain, which is someone's private address.
+CO_AUTHOR = "@".join(["noreply", "anthropic.com"])
+NEAR_CO_AUTHOR = "@".join(["ann.lee", "anthropic.com"])
 
 SEEDS = {
     "serial": (SERIAL.lower(), "terms.txt line 2"),
@@ -206,6 +210,27 @@ class PrivacyMatchTest(PrivacyCase):
                                         "captures/mix.txt:1: UUID",
                                         "captures/mix.txt:1: e-mail address"],
                           [EMAIL, UUID, HOST_NAME, SERIAL])
+
+    def hook_test(self, address):
+        """A test of a commit-msg hook, whose second line holds the trailer with this
+        address, as written and in capitals."""
+        return ("def test_hook():\n"
+                f'    cases = ["Co-Authored-By: Claude <{address}>", "{address.upper()}"]\n')
+
+    def test_the_co_author_address_of_the_commit_trailer_gives_no_line(self):
+        # A product test holds the co-author address in both letter cases; the scan
+        # finds no match in it and exits 0.
+        self.write(self.product, {"tests/test_hook.py": self.hook_test(CO_AUTHOR)})
+        result = self.scan()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(result.stdout, "")
+
+    def test_another_address_in_the_domain_of_the_co_author_gives_one_line(self):
+        # The same test with another address of that domain: only the co-author
+        # address is public, so the scan prints one line for its line and exits 1.
+        self.write(self.product, {"tests/test_hook.py": self.hook_test(NEAR_CO_AUTHOR)})
+        self.assert_found(self.scan(), ["demo/tests/test_hook.py:2: e-mail address"],
+                          [NEAR_CO_AUTHOR])
 
     def test_a_value_in_a_path_is_masked_in_every_line(self):
         self.write(self.dev, {f"captures/{UUID}.json": f"{{\"mac\": \"{MAC_COLONS}\"}}\n"})
