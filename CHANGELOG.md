@@ -5,6 +5,34 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.9
+
+What changed: `jig privacy scan` no longer counts the co-author address of the
+`Co-Authored-By` commit trailer as a match. The scan reads that address from
+`CO_AUTHOR_EMAILS` in `lib/lint_a.py`, the list that lint A uses for the
+trailer, and compares it as lint A does, in any letter case. Every other
+address is still a match, also another address in the same domain.
+
+Files and formats: changed file: `libexec/jig-privacy`, with its usage text.
+`lib/lint_a.py`, the ledger, the trace and the conf file are unchanged.
+
+Migration: a host and its projects move from 0.10.8 to 0.10.9 in this order. A
+host still on 0.10.7 first takes the migration of 0.10.8.
+
+1. As the orchestrator account, run `jig upgrade 0.10.9`. It installs 0.10.9
+   under `/opt/jig/0.10.9/` and points `/opt/jig/current` to it.
+2. For each project, run `jig upgrade <project> 0.10.9` as the orchestrator
+   account. Check in each account that the conf file of the project reads
+   `JIG_VERSION=0.10.9`.
+
+No other step.
+
+Requested by: another project, so that the privacy scan of its release does not
+fail on the trailer address that its commits carry, and its release is not
+blocked.
+
+Units: 0 minor, 1 patch, 1 none
+
 ## 0.10.8
 
 What changed: a unit now watches its own context size, and a unit that stops
