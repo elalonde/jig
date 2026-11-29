@@ -10,10 +10,14 @@ the end line. What each double does next is set by files in the fake directory.
 """
 
 import datetime
+import importlib.machinery
+import importlib.util
+import os
 import re
 import shutil
 import subprocess
 import time
+from unittest import mock
 
 from tests.support import ROOT, run
 from tests.units_support import NORMAL_SCREEN, UnitsTestCase
@@ -376,7 +380,68 @@ class BatchStopTest(BatchCase):
         self.assertEqual(self.calls(), self.one_unit("u1"))
 
 
+def load_batch():
+    """Load jig batch as a module, for the tests of its plain functions."""
+    loader = importlib.machinery.SourceFileLoader("jig_batch_under_test",
+                                                  str(ROOT / "libexec" / "jig-batch"))
+    spec = importlib.util.spec_from_loader("jig_batch_under_test", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def said_at(output, text):
+    """Return the time of the first line of jig batch's output that holds the text."""
+    line = next(line for line in output.splitlines() if text in line)
+    return datetime.datetime.fromisoformat(line.split(" ", 1)[0])
+
+
 class BatchCloseTest(BatchCase):
+
+    def test_a_stopped_batch_closes_its_reporting_worker_after_the_delay_then_exits(self):
+        # The only unit reports NEEDS ERIC, which stops the batch at once. Its worker is
+        # still closed, but only once the delay of 2 seconds has passed since the
+        # report, and the close is the last thing the batch does. The output gives
+        # whole seconds, so two lines 2 seconds apart differ by at least 2.
+        self.control("status-u1", "NEEDS_ERIC:_a_choice")
+        result = self.batch(self.row("u1"), delay="2")
+        self.assert_stopped(result, 3, "u1: NEEDS ERIC")
+        self.assertEqual(self.calls(), self.one_unit("u1"))
+        reported = said_at(result.stdout, "report u1: ")
+        closed = said_at(result.stdout, "closed u1 in implementer")
+        self.assertGreaterEqual((closed - reported).total_seconds(), 2, result.stdout)
+        lines = result.stdout.splitlines()
+        stop = next(index for index, line in enumerate(lines) if " stop: " in line)
+        self.assertLess(stop, lines.index(next(line for line in lines
+                                               if "closed u1 in implementer" in line)))
+
+    def test_a_worker_with_no_next_start_in_its_account_is_closed_after_the_delay(self):
+        # u1 runs as specwriter, u2 as implementer, so no start follows u1 in its
+        # account. While the batch waits on u2, u1's worker is closed 2 seconds after
+        # its report, before u2 reports.
+        self.control("sleep/wait-u2", "60 0")
+        result = self.batch(self.row("u1", account="specwriter", role="spec"),
+                            self.row("u2"), delay="2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        reported = said_at(result.stdout, "report u1: ")
+        closed = said_at(result.stdout, "closed u1 in specwriter")
+        self.assertGreaterEqual((closed - reported).total_seconds(), 2, result.stdout)
+        self.assertLess(self.calls().index("close u1"), self.calls().index("report u2"))
+
+    def test_the_delay_is_60_seconds_by_default_and_a_whole_number(self):
+        # With no value, the delay is 60 seconds. A value that is not a whole number
+        # of seconds refuses the batch before any start.
+        batch = load_batch()
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(batch.close_delay(), 60)
+        with mock.patch.dict(os.environ, {"JIG_BATCH_CLOSE_DELAY": "90"}, clear=True):
+            self.assertEqual(batch.close_delay(), 90)
+        for value in ("1.5", "-1", "1m"):
+            result = self.batch(self.row("u1"), delay=value)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn(f"JIG_BATCH_CLOSE_DELAY must be a whole number of seconds, not "
+                          f"{value}", result.stdout + result.stderr)
+            self.assertEqual(self.calls(), [])
 
     def test_the_worker_is_closed_before_the_next_start_in_its_account(self):
         # With a close delay longer than the units take, the first worker is closed

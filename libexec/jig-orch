@@ -384,6 +384,13 @@ BLIND_POLLS = 3
 # Written by jig orch stop before it signals the loop: the loop takes a signal as a
 # deliberate stop only when this file is there, and tells of any other stop.
 STOPPED_FILE = "stopped"
+# The log of a loop, under orch/; the loop of jig reads the last line of each other
+# project's log when it tells that the loop of that project is down.
+LOG_FILE = "supervisor.log"
+# The lines of the last look for forks come after the line that says why a loop ended.
+FORK_LOOKS = ("looked for forks of ", "looked again for forks of ")
+# Only the loop of this project watches the loops of the other projects of the host.
+WATCHER_PROJECT = "jig"
 # Long enough for a fork that Claude Code starts while the old session exits to show up.
 FORK_WINDOW_SECONDS = 60.0
 # How long jig orch stop waits for the loop's lock, beyond the fork window that the
@@ -650,11 +657,29 @@ def parse_stamp(text):
     return moment if moment.tzinfo else None
 
 
-def clock(moment, now):
+def clock(moment, now, seconds=False):
     """The local time of day of a moment, with its date when that is not today."""
     local = moment.astimezone()
-    return local.strftime("%H:%M" if local.date() == now.astimezone().date()
-                          else "%Y-%m-%d %H:%M")
+    time_of_day = "%H:%M:%S" if seconds else "%H:%M"
+    return local.strftime(time_of_day if local.date() == now.astimezone().date()
+                          else f"%Y-%m-%d {time_of_day}")
+
+
+def last_log_line(path):
+    """Return the last line of a loop's log that says what the loop did, or None when
+    the log cannot be read or holds no such line.
+
+    The lines of the last look for forks come after the line that says why the loop
+    ended, so they are passed over.
+    """
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    for line in reversed(lines):
+        if line.strip() and not line.split(" ", 1)[-1].startswith(FORK_LOOKS):
+            return line
+    return None
 
 
 def write_whole(path, text):
@@ -870,6 +895,68 @@ class Stalls:
         return lines
 
 
+def other_projects():
+    """Return the projects of this account other than jig: the names of its conf files.
+
+    The loop of jig watches the loops of these projects, so that a project whose loop
+    died, even by SIGKILL with no line of its own, does not run on unwatched.
+    """
+    directory = pathlib.Path.home() / ".config" / "jig"
+    names = sorted(path.name.removesuffix(".conf") for path in directory.glob("*.conf"))
+    return [name for name in names
+            if name != WATCHER_PROJECT and jig_units.PROJECT.fullmatch(name)]
+
+
+class LoopsDown:
+    """Which loops of the other projects of the host are down, and which stops were told.
+
+    A loop is down when its activity file says down, does not parse, or has not been
+    written for STALE_POLLS polls. A stop is told once; the next line for the same
+    project comes only after a poll at which its loop ran. What was told is kept in
+    memory only, so a loop of jig that starts again can tell of the same stop once more.
+    """
+
+    def __init__(self, poll):
+        self.poll = poll
+        self.told = set()
+        # When this loop first found an activity file that does not parse, by project.
+        self.unparsed = {}
+
+    def down_since(self, other, found, now):
+        """Return when the loop of the other project went down, or None while it runs."""
+        activity, problem = found
+        if activity is None:
+            return self.unparsed.setdefault(other, now)
+        self.unparsed.pop(other, None)
+        state, _, written = activity
+        if state == "down" or (now - written).total_seconds() > STALE_POLLS * self.poll:
+            return written
+        return None
+
+    def step(self, projects, read, last_line, now):
+        """Return the loop-down lines of one activity poll.
+
+        read(other) returns whether the other project has the record of a deliberate
+        stop, and then read_activity of its activity file; last_line(other) returns the
+        line of its log that the loop-down line ends with. A project with no activity
+        file had no loop on this host, so it gets no line.
+        """
+        lines = []
+        for other in projects:
+            stopped, found = read(other)
+            if found[1] == "missing":
+                self.unparsed.pop(other, None)
+                continue
+            since = self.down_since(other, found, now)
+            if since is None:
+                self.told.discard(other)
+            elif not stopped and other not in self.told:
+                self.told.add(other)
+                lines.append(f"loop-down: {other} since {clock(since, now, seconds=True)}: "
+                             f"{one_line(last_line(other))}")
+        return lines
+
+
 def holds_wait(path, last_unit):
     """Say whether the waiting file holds a wait: it was modified after the last end of
     a unit. A missing file, or one whose time cannot be read, holds none, so that the
@@ -998,6 +1085,26 @@ def runs_session(pid, session_id):
         return False
     return any(argument == "--session-id" and following == session_id
                for argument, following in zip(arguments, arguments[1:]))
+
+
+def session_process(root, session_id):
+    """Return the pid of the process at or below root that runs this Claude Code
+    session, the one nearest root, or None when there is none.
+
+    The pane's process can be a wrapper, such as the shell that sg runs for a member of
+    the session group, with Claude Code a child of it. Only this account's processes
+    are searched, which holds Claude Code and its wrappers.
+    """
+    children = {}
+    for pid, _ in own_processes():
+        children.setdefault(parent_of(pid), []).append(pid)
+    row = [root]
+    while row:
+        pid = row.pop(0)
+        if runs_session(pid, session_id):
+            return pid
+        row.extend(sorted(children.get(pid, ())))
+    return None
 
 
 # The event file. The loop appends one line to it for each event, and "start <session
@@ -1201,7 +1308,7 @@ class Orch:
         reviews = pathlib.Path.home() / "ws" / "reviews" / project
         self.state = reviews / "orch"
         self.lock = self.state / "loop.lock"
-        self.log_path = self.state / "supervisor.log"
+        self.log_path = self.state / LOG_FILE
         self.events_file = self.state / EVENTS_FILE
         self.ids_file = self.state / "session-ids"
         self.stopped_file = self.state / STOPPED_FILE
@@ -1235,20 +1342,7 @@ class Orch:
                 stream.write(f"\njig orch: {line}")
 
     def last_log_line(self):
-        """Return the last line of the log that says what the loop did.
-
-        The two lines of the last look for forks come after the line that says why
-        the loop ended, so they are passed over.
-        """
-        try:
-            lines = self.log_path.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            return None
-        for line in reversed(lines):
-            text = line.split(" ", 1)[-1]
-            if not text.startswith(("looked for forks of ", "looked again for forks of ")):
-                return line
-        return None
+        return last_log_line(self.log_path)
 
     # The session.
 
@@ -2090,6 +2184,7 @@ class Orch:
         if problem:
             self.log(f"stall time: {problem}; the loop uses {STALL_MINUTES} minutes")
         self.stalls = Stalls(stall_override or seconds, activity)
+        self.downs = LoopsDown(activity)
         self.idle = Idle(self.project, stall_override or seconds,
                          datetime.datetime.now().astimezone())
         try:
@@ -2257,6 +2352,7 @@ class Orch:
         unit = unit_running(self.conf, self.project, now)
         state = "unit" if unit else self.read_state
         self.watch_waits(now)
+        self.watch_loops(now)
         if state is None:
             return
         self.write_activity(state, now)
@@ -2300,6 +2396,36 @@ class Orch:
 
         # Through the queue, so that these lines keep their order among the others.
         for line in self.stalls.step(waits, read, now):
+            self.queue.append((line, QUIET))
+            self.log(f"queued: {line}")
+
+    def watch_loops(self, now):
+        """In the loop of jig only: tell of each loop of another project of the host that
+        is down with no record of a deliberate stop, once for each stop.
+
+        The files are in the home of the orchestrator account, as for the stall check.
+        """
+        if self.project != WATCHER_PROJECT:
+            return
+        account = orch_accounts(self.conf)[0]
+        home = orch_home(self.conf)
+        if home is None:
+            self.problem("loops home", f"the account {account} is not known, so no loop "
+                                       f"of another project can be watched")
+            return
+
+        def read(other):
+            directory = other_orch_dir(home, other)
+            # The record first: a loop that starts writes its first state before it
+            # removes the record, so this order never sees a starting loop as down
+            # without one.
+            stopped = os.path.lexists(directory / STOPPED_FILE)
+            return stopped, read_activity(directory / ACTIVITY_FILE)
+
+        def last_line(other):
+            return last_log_line(other_orch_dir(home, other) / LOG_FILE) or "no log"
+
+        for line in self.downs.step(other_projects(), read, last_line, now):
             self.queue.append((line, QUIET))
             self.log(f"queued: {line}")
 
@@ -2455,10 +2581,11 @@ class Orch:
         """End the loop's own Claude Code session from inside it, so that the loop
         starts the next one, as on any exit.
 
-        Each check refuses before anything is signalled. The process of the pane is
-        Claude Code itself, because the pane's command execs down to claude, so it is
-        the one process that gets the signal; its arguments must hold the session ID
-        that the loop gave it, so that a pane that runs something else is never ended.
+        Each check refuses before anything is signalled. The signal goes to the one
+        process, the pane's process or one below it, whose arguments hold the session
+        ID that the loop gave Claude Code, so that a pane that runs something else is
+        never ended. A wrapper above Claude Code, such as the shell of sg, is never
+        signalled: it would end while Claude Code went on running.
         """
         self.state.mkdir(parents=True, exist_ok=True)
         descriptor = try_lock(self.lock)
@@ -2472,18 +2599,19 @@ class Orch:
         if not self.ours(pane):
             worker.refuse("session", f"{self.foreign()}; jig orch leaves it as it is")
         session_id = pane.claude_session()
-        if not runs_session(pane.pid, session_id):
+        claude = session_process(pane.pid, session_id) if session_id else None
+        if claude is None:
             worker.refuse("process", f"pid {pane.pid}, the process of the pane of "
                                      f"{self.session}, does not run with --session-id "
-                                     f"{session_id}")
+                                     f"{session_id}, nor does any process below it")
         if not self.inside(pane):
             worker.refuse("caller", f"this command does not run inside the pane of "
                                     f"{self.session}; only the session itself rolls over")
         # The caller's output ends with its session, so the line goes out first.
-        print(f"jig orch: ending Claude Code session {session_id}, pid {pane.pid}, in "
+        print(f"jig orch: ending Claude Code session {session_id}, pid {claude}, in "
               f"{self.session}; the loop starts the next session", flush=True)
         try:
-            os.kill(pane.pid, signal.SIGTERM)
+            os.kill(claude, signal.SIGTERM)
         except ProcessLookupError:
             pass
         return DONE

@@ -451,8 +451,10 @@ class JigNewTest(JigNewCase):
                      "screen change at a second wait;",
                      "`jig batch demo <batch file>` runs a batch.",
                      "with 5 columns, the kind: `unit`, `pre-check` or `review`.",
-                     "Outside a batch, close a finished worker 10 minutes after its report "
+                     "Outside a batch, close a finished worker 1 minute after its report "
                      "with `jig close demo <ID>`",
+                     "next start in the same account, and otherwise 1 minute after the "
+                     "report.",
                      "`jig close demo <ID> --dead`",
                      "`jig hold demo` writes `/run/jig/hold/demo`",
                      "`jig unhold demo` removes it",
@@ -461,7 +463,7 @@ class JigNewTest(JigNewCase):
                      "The batch does not close that worker, so its lock stays, and `jig start` "
                      "refuses a rerun until you run `jig close`.",
                      "exits only when every worker that reported is closed, which can be up to "
-                     "10 minutes later.",
+                     "1 minute later.",
                      "`NEEDS SPEC` does not stop the batch",
                      "`STOPPED` does not stop the batch either",
                      "`batch: <batch file> restart: <ID> reported STOPPED; start <k> of 3`",
@@ -574,6 +576,24 @@ class JigNewTest(JigNewCase):
         self.assertIn("(the `inbox:` and `readback:` lines, the lines `report: <ID> <status>` "
                       "and the reminders)", text)
         self.assertNotIn("`hourly update`", text)
+
+    def test_standing_prompt_closes_a_reporting_worker_after_one_minute(self):
+        # A worker that reported is closed 1 minute after its report, in a batch and
+        # outside one, so no sentence about a close names 10 minutes; the check of a
+        # running worker session keeps its 10 minutes.
+        text = self.made_text("impl/orch/ORCHESTRATOR.md")
+        for sentence in re.split(r"(?<=[.:]) ", text):
+            if "10 minutes" in sentence:
+                self.assertNotIn("close", sentence)
+        self.assertIn("Check each running worker session every 10 minutes", text)
+        self.assertEqual(len(re.findall(r"\b1 minute (after|later)", text)), 3, text)
+
+    def test_standing_prompt_tells_eric_of_a_loop_that_is_down_or_stopped(self):
+        # A project whose loop died runs with no supervisor, so the rule to tell Eric at
+        # once stands in the common part, before the project part.
+        common = self.made_text("impl/orch/ORCHESTRATOR.md").split("## Project part")[0]
+        self.assertIn("At a line `loop-down: ...` and at a line `loop: stopped: ...`, tell "
+                      "Eric at once, in one plain line, with what the line says.", common)
 
     def test_standing_prompt_holds_the_end_of_a_turn_and_the_form_of_the_waiting_file(self):
         # An orchestrator that ends its turn with no unit running and no declared wait

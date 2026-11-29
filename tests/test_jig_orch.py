@@ -21,6 +21,7 @@ import os
 import pathlib
 import re
 import select
+import shlex
 import shutil
 import signal
 import subprocess
@@ -2366,3 +2367,222 @@ class TestReminders(HourlyChecks, OrchTestCase):
             ("Token: expires 2026-03-08, act by 2026-03-01.", "2026-03-01"),
             ("Login: expires 2026-03-09, Act by 2026-03-02.", "2026-03-02")])
         self.assertEqual(due_items(text, datetime.date(2026, 2, 28)), [])
+
+
+def at_minute(minutes):
+    """A fixed clock: minutes after 2026-03-02 10:00 local time."""
+    start = datetime.datetime(2026, 3, 2, 10, 0).astimezone()
+    return start + datetime.timedelta(minutes=minutes)
+
+
+class TestLoopDown(OrchTestCase):
+    """The loop of jig watches the loops of the other projects of the host.
+
+    The loop of jig runs in process with a fixture conf file for jig and conf files of
+    the other projects. The loop runs as the orchestrator account, so the activity
+    files, the records of a deliberate stop and the logs of the other projects are all
+    in the fixture home. One call of watch_loops is one activity poll, a minute apart
+    on a fixed clock.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.orch = load_orch()
+        conf_dir = self.home / ".config" / "jig"
+        text = (conf_dir / f"{PROJECT}.conf").read_text(encoding="utf-8")
+        (conf_dir / "jig.conf").write_text(text.replace(PROJECT, "jig"), encoding="utf-8")
+        for name in ("alpha", "beta"):
+            (conf_dir / f"{name}.conf").write_text(f"REPO=~/ws/src/{name}-dev\n",
+                                                   encoding="utf-8")
+        (self.home / "ws" / "reviews" / "jig" / "orch").mkdir(parents=True)
+        self.minute = 0
+
+    def orch_dir(self, project):
+        path = self.home / "ws" / "reviews" / project / "orch"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def activity(self, project, state, written, since=0):
+        """Write the activity file of a project as its loop writes it at that minute."""
+        (self.orch_dir(project) / "activity").write_text(
+            f"{state}\t{self.orch.stamp(at_minute(since))}\t"
+            f"{self.orch.stamp(at_minute(written))}\n", encoding="utf-8")
+
+    def stopped(self, project, present=True):
+        path = self.orch_dir(project) / "stopped"
+        if present:
+            path.write_text("2026-03-02T10:00:00-08:00\n", encoding="utf-8")
+        else:
+            path.unlink(missing_ok=True)
+
+    def loop(self, project="jig"):
+        env = self.base_env()
+        env.update(LOGNAME="orchestrator", USER="orchestrator")
+
+        def getpwnam(name):
+            raise KeyError(name)
+
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("pwd.getpwnam", getpwnam):
+            loop = self.orch.Orch(project)
+        loop.downs = self.orch.LoopsDown(60.0)
+        loop.queue, loop.problems = [], {}
+        loop.state.mkdir(parents=True, exist_ok=True)
+        return loop
+
+    def poll(self, loop, minute=None):
+        """Run one activity poll at the next minute, or at the given one; return the
+        lines it queued."""
+        self.minute = self.minute + 1 if minute is None else minute
+        env = self.base_env()
+        env.update(LOGNAME="orchestrator", USER="orchestrator")
+        before = len(loop.queue)
+        with mock.patch.dict(os.environ, env, clear=True):
+            loop.watch_loops(at_minute(self.minute))
+        return [line for line, _ in loop.queue[before:]]
+
+    def test_down_loop_gives_one_line_and_a_new_one_after_it_ran_again(self):
+        # The loop of alpha wrote down at minute 0 and left no record of a stop; its
+        # log ends with the stop line and then the two lines of its last look for forks.
+        # beta has a conf file and no activity file, so no loop of it ran here.
+        self.activity("alpha", "down", 0)
+        (self.orch_dir("alpha") / "supervisor.log").write_text(
+            "2026-03-02T09:59:58-08:00 stopped: signal SIGTERM\n"
+            "2026-03-02T10:00:00-08:00 looked for forks of 1234\n"
+            "2026-03-02T10:00:00-08:00 looked again for forks of 1234\n", encoding="utf-8")
+        loop = self.loop()
+        self.assertEqual(self.poll(loop), ["loop-down: alpha since 10:00:00: "
+                                           "2026-03-02T09:59:58-08:00 stopped: signal "
+                                           "SIGTERM"])
+        self.assertEqual(self.poll(loop), [])
+        # alpha runs a unit for a poll, then is down again: a new stop, a new line.
+        self.activity("alpha", "unit", 3, since=3)
+        self.assertEqual(self.poll(loop, 3), [])
+        self.activity("alpha", "down", 4, since=4)
+        lines = self.poll(loop, 4)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("loop-down: alpha since 10:04:00: "), lines)
+
+    def test_activity_file_more_than_three_polls_old_gives_the_line(self):
+        # alpha was busy at minute 0, and its loop wrote nothing more, as after a
+        # SIGKILL. Three polls later the file is still fresh enough; at the fourth it
+        # is down since its written time. Its log cannot be read.
+        self.activity("alpha", "busy", 0)
+        loop = self.loop()
+        self.assertEqual(self.poll(loop, 3), [])
+        self.assertEqual(self.poll(loop, 4), ["loop-down: alpha since 10:00:00: no log"])
+        # On another day the date comes before the time.
+        other_day = self.loop()
+        self.assertEqual(self.poll(other_day, 24 * 60),
+                         ["loop-down: alpha since 2026-03-02 10:00:00: no log"])
+
+    def test_activity_file_that_does_not_parse_gives_the_time_it_was_first_found_so(self):
+        # At minute 1 the file holds no activity line and alpha has the record of a
+        # stop: no line. At minute 2 the record is gone: the line names minute 1, when
+        # the loop of jig first found the file so.
+        (self.orch_dir("alpha") / "activity").write_text("half a line", encoding="utf-8")
+        self.stopped("alpha")
+        loop = self.loop()
+        self.assertEqual(self.poll(loop, 1), [])
+        self.stopped("alpha", present=False)
+        self.assertEqual(self.poll(loop, 2), ["loop-down: alpha since 10:01:00: no log"])
+
+    def test_record_of_a_deliberate_stop_and_a_missing_activity_file_give_no_line(self):
+        self.activity("alpha", "down", 0)
+        self.stopped("alpha")
+        loop = self.loop()
+        self.assertEqual([self.poll(loop) for _ in range(5)], [[]] * 5)
+
+    def test_loop_that_starts_between_the_two_reads_of_one_poll_gives_no_line(self):
+        # alpha's loop was stopped on purpose and starts again just as the loop of jig
+        # polls: after the first of the two reads of alpha's files, it writes idle and
+        # then removes the record. Read in the other order, the old down and the
+        # missing record would give a false line.
+        self.activity("alpha", "down", 0)
+        self.stopped("alpha")
+        real_activity, real_lexists = self.orch.read_activity, os.path.lexists
+        started = []
+
+        def start_after(result):
+            if not started:
+                started.append(True)
+                self.activity("alpha", "idle", self.minute, since=self.minute)
+                self.stopped("alpha", present=False)
+            return result
+
+        def read_activity(path):
+            found = real_activity(path)
+            return start_after(found) if path.parent.parent.name == "alpha" else found
+
+        def lexists(path):
+            found = real_lexists(path)
+            return start_after(found) if pathlib.Path(path).parent.parent.name == "alpha" \
+                else found
+
+        loop = self.loop()
+        with mock.patch.object(self.orch, "read_activity", read_activity), \
+                mock.patch("os.path.lexists", lexists):
+            self.assertEqual(self.poll(loop), [])
+        self.assertEqual(started, [True])
+
+    def test_only_the_loop_of_jig_watches_and_never_itself(self):
+        # jig's own activity file says down; alpha is down too. The loop of jig tells
+        # of alpha only, and the loop of another project tells of nothing.
+        self.activity("jig", "down", 0)
+        self.activity("alpha", "down", 0)
+        self.assertEqual(self.poll(self.loop()), ["loop-down: alpha since 10:00:00: no log"])
+        self.assertEqual(self.poll(self.loop(PROJECT)), [])
+
+
+# A process in place of Claude Code that notes a SIGTERM in the file of its first
+# argument and then exits.
+SIGNAL_NOTER = ("import pathlib, signal, sys, time\n"
+                "def ended(number, frame):\n"
+                "    pathlib.Path(sys.argv[1]).write_text('SIGTERM\\n')\n"
+                "    sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, ended)\n"
+                "time.sleep(120)\n")
+
+
+class TestRolloverThroughAWrapper(OrchTestCase):
+    """jig orch rollover when the pane's process is a shell that runs Claude Code as its
+    child, as the shell of sg does for a member of the session group."""
+
+    def test_claude_below_the_wrapper_gets_the_signal_and_the_wrapper_does_not(self):
+        # The test holds the loop's lock in place of a loop. The wrapper notes a SIGTERM
+        # of its own in another file; it waits for its child, so it would note one only
+        # after the child ended. The child is signalled, the wrapper is not.
+        state = self.reviews / "orch"
+        state.mkdir()
+        descriptor = os.open(state / "loop.lock", os.O_RDWR | os.O_CREAT)
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.write(descriptor, b"1\n")
+        self.addCleanup(os.close, descriptor)
+        claude_id = str(uuid.uuid4())
+        claude_noted, wrapper_noted = self.tmp / "claude-signal", self.tmp / "wrapper-signal"
+        child = subprocess.list2cmdline([sys.executable, "-c", SIGNAL_NOTER,
+                                         str(claude_noted), "--session-id", claude_id])
+        wrapper = f"trap 'echo SIGTERM > {wrapper_noted}' TERM; {child}; sleep 1"
+        result = self.tmux("new-session", "-d", "-s", SESSION, "-x", "80", "-y", "20",
+                           "exec sh -c " + shlex.quote(wrapper))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.tmux("set-option", "-t", f"={SESSION}", "remain-on-exit", "on")
+        shown = self.tmux("display-message", "-p", "-t", f"={SESSION}:",
+                          "#{session_id}\t#{socket_path}\t#{pane_id}").stdout.strip()
+        tmux_id, socket, pane_id = shown.split("\t")
+        (state / "session-ids").write_text(f"{tmux_id} {claude_id}\n", encoding="utf-8")
+        orch = load_orch()
+        wrapper_pid = self.pane()["pid"]
+        self.until(lambda: orch.session_process(wrapper_pid, claude_id)
+                   not in (None, wrapper_pid), what="the process below the wrapper")
+        claude_pid = orch.session_process(wrapper_pid, claude_id)
+        env = self.base_env()
+        env.update(TMUX=f"{socket},1,0", TMUX_PANE=pane_id)
+        result = run([ORCH, PROJECT, "rollover"], env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"ending Claude Code session {claude_id}, pid {claude_pid}, in ",
+                      result.stdout)
+        self.until(claude_noted.exists, what="the signal of the process below the wrapper")
+        self.until(lambda: (self.pane() or {"dead": True})["dead"],
+                   what="the end of the wrapper")
+        self.assertFalse(wrapper_noted.exists())

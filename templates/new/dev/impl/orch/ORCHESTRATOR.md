@@ -134,7 +134,7 @@ never alone. In `updates.log` the first line of each entry starts with
 - A worker's files: `jig cat @PROJECT@ <account> <path>`, under its
   `~/ws/reviews/@PROJECT@/`. A correction into a running worker:
   `jig send @PROJECT@ <ID> <text>`.
-- Outside a batch, close a finished worker 10 minutes after its report with
+- Outside a batch, close a finished worker 1 minute after its report with
   `jig close @PROJECT@ <ID>`: it frees the lock and copies the transcript.
   Without it the lock stays, and the next `jig start` in that account
   refuses. A worker that ended without a report: `jig close @PROJECT@ <ID>
@@ -180,6 +180,16 @@ supervisor appends a line `stall: <other> ...` to the event file, and a line
   `state.md` (`~/ws/src/<other>-dev/impl/orch/state.md`), read only, and tell
   Eric at once what blocks it and whose step it is.
 - A resumed line: nothing more.
+
+A loop that stops itself, for any reason other than
+`jig orch @PROJECT@ stop`, first appends `loop: stopped: <reason>` to its event
+file. The loop of jig also watches the loops of the other projects of this
+host, and appends `loop-down: <project> since <HH:MM:SS>: <last line of its log>`
+to its own event file when one of them is down with no record of a
+`jig orch <project> stop`.
+
+- At a line `loop-down: ...` and at a line `loop: stopped: ...`, tell Eric at
+  once, in one plain line, with what the line says.
 
 ## The end of a turn
 
@@ -240,7 +250,7 @@ Its lines go to that output file; `pgrep -f 'jig-batch @PROJECT@ '` prints its p
 When `log: <ID>` reaches origin, `jig batch` runs `jig report @PROJECT@ <ID>`,
 and starts the next row only when the report's status is `OK` and the
 validation passed. It closes the reporting worker with `jig close` before the
-next start in the same account, and otherwise 10 minutes after the report.
+next start in the same account, and otherwise 1 minute after the report.
 Every report commit also wakes you: the supervisor appends
 `report: <ID> <status>` to the event file, and your watcher prints it. In a batch, pass the
 running unit's ID to the watcher, which runs `jig wait` on it; an end with no change does not
@@ -292,7 +302,7 @@ batch exits 13. Read its progress file and report, fix the cause, and run the
 same file again: it starts that row again, because the row is not closed OK.
 
 After a stop, `jig batch` prints the stop line at once, but exits only when
-every worker that reported is closed, which can be up to 10 minutes later.
+every worker that reported is closed, which can be up to 1 minute later.
 Act on the stop line and on the `report:` line when they come; do not wait for
 the exit code.
 

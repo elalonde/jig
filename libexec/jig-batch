@@ -62,7 +62,8 @@ without that row and without its ID among the depends-on IDs; a rerun of the sam
 stops at the same row again.
 
 A worker that reported is closed with jig close before the next start in its account,
-and otherwise once JIG_BATCH_CLOSE_DELAY seconds (600) have passed since its report. A
+and otherwise once JIG_BATCH_CLOSE_DELAY seconds (a whole number, 60 by default) have
+passed since its report; after a stop, the worker of the last report too. A
 close that falls due while jig wait runs ends that jig wait first and starts it again
 after, so that the two never fetch the clone at the same time. jig batch exits only
 when every worker that reported is closed, after a stop too. Before each start it
@@ -185,7 +186,7 @@ def uncounted_finding(line):
         counted = MUST_FIX.match(line) or SHOULD_FIX.match(line)
         return not counted and any(word in text for word in CLASS_WORDS)
     return False
-CLOSE_DELAY_SECONDS = 600.0
+CLOSE_DELAY_SECONDS = 60
 # A jig wait that is ended for a close gets this long to exit with its git and ssh
 # children before they are killed outright.
 END_GRACE_SECONDS = 10.0
@@ -309,16 +310,18 @@ def read_batch(project, path):
 
 
 def close_delay():
+    """Return the seconds between a report and the close of its worker.
+
+    The value is a whole number of seconds; anything else refuses the batch before its
+    first start, so that a typo never leaves workers open for an unplanned time.
+    """
     text = os.environ.get("JIG_BATCH_CLOSE_DELAY")
     if not text:
         return CLOSE_DELAY_SECONDS
-    try:
-        value = float(text)
-    except ValueError:
-        value = -1.0
-    if not value >= 0:
-        raise Stop(REFUSED, f"JIG_BATCH_CLOSE_DELAY must be a number of seconds, not {text}")
-    return value
+    if not re.fullmatch(r"[0-9]+", text):
+        raise Stop(REFUSED, f"JIG_BATCH_CLOSE_DELAY must be a whole number of seconds, "
+                            f"not {text}")
+    return int(text)
 
 
 class Batch:
