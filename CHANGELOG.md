@@ -5,6 +5,45 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.11
+
+What changed: `jig orch <project> stop` ends the Claude Code process below
+the pane's process, when that process is a wrapper, and waits until it has
+ended, so that a stopped loop leaves no Claude Code session running. A start
+or a respawn of the orchestrator session whose reply from tmux comes late is
+claimed once its pane runs with the loop's Claude Code ID, so that the loop
+does not take it for a failed start. The usage text of `jig orch` describes
+the loop of 0.10.10. The offline build of the source archive in `jig release
+<project> prepare` runs without `RUSTC_WRAPPER`, so that a host with sccache
+can release a Rust product. The speed test of the status line and the tests
+of the wait for a heavy slot no longer fail on a loaded host.
+
+Files and formats: changed files: `libexec/jig-orch`, with its usage text,
+`libexec/jig-release`, and the tests of `jig orch`, `jig release`, `jig
+run-check` and the status line. The log lines of the loop, the ledger, the
+trace and the conf file are unchanged.
+
+Migration: a host and its projects move from 0.10.10 to 0.10.11 in this order.
+A host still on 0.10.9 or older first takes the migrations of the versions
+between.
+
+1. As the orchestrator account, run `jig upgrade 0.10.11`. It installs
+   0.10.11 under `/opt/jig/0.10.11/` and points `/opt/jig/current` to it.
+2. For each project, run `jig upgrade <project> 0.10.11` as the orchestrator
+   account. Check in each account that the conf file of the project reads
+   `JIG_VERSION=0.10.11`.
+3. Restart the loop of each project, so that it runs the new stop and claim
+   code of `jig orch`.
+
+No other step is needed.
+
+Requested by: Eric, from faults found after 0.10.10: a stop of a loop that
+left the Claude Code process below a wrapper running, a late reply of tmux
+at a start, an offline build that failed on a host with sccache, and tests
+that failed on a loaded host.
+
+Units: 0 minor, 2 patch, 3 none
+
 ## 0.10.10
 
 What changed: the loop of `jig orch` judges that its orchestrator session
