@@ -455,7 +455,9 @@ fi
                 self.assertIn("the state file does not parse", result.stdout)
 
     def test_a_state_file_that_cannot_be_read_counts_as_an_account_out_of_reach(self):
-        self.state_file().chmod(0)
+        # A directory in the place of the file: cat fails there for every user, root too.
+        self.state_file().unlink()
+        self.state_file().mkdir()
         result, _ = self.wait()
         self.assertEqual(result.returncode, UNREACHABLE, result.stdout + result.stderr)
 
