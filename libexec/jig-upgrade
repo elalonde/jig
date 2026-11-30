@@ -23,7 +23,13 @@ account's through ssh, with the command in JIG_SSH, as jig new reaches them. It
 first checks the lock <lock dir>/<project>-<account> of each account and that each
 conf file can be written, and changes nothing while a lock exists or a conf file is
 missing: a project in the middle of a unit never has its version moved. A conf file
-with no JIG_VERSION line gets one.
+with no JIG_VERSION line gets one. In each of those accounts it also writes jig's
+hooks into ~/.claude/settings.json, the Claude Code hooks of lib/jig_unit_state.py
+that record the state of a unit for jig wait and that jig start checks for. It keeps
+every other key and every other hook of the file, and replaces the hooks of jig that
+the file held, so a second run adds no copy. A settings file that cannot be read as
+a JSON object, or cannot be written, refuses the command before any change. Since no
+unit can run during the command, each unit starts and ends with the hooks of one jig.
 
 The GitHub repository is the origin of the product clone of ~/ws/src/jig-dev: the
 clone ~/ws/src/jig beside it. JIG_UPGRADE_REPO=<owner>/<repo> names another. The
@@ -86,14 +92,21 @@ MAX_FILE_BYTES = 200 * 1024 * 1024
 CHUNK_BYTES = 1 << 16
 
 # Runs in each role account, the orchestrator's included, with python3 -I and this
-# text on stdin, so that no account needs a file of jig's for it. "check" exits 0
-# only when the account's conf file of the project exists and can be replaced;
-# "write" sets its JIG_VERSION line. The file is replaced by a rename, so that the
-# dispatcher, which reads it at any time, never sees half of it.
+# text on stdin, after a line that sets UNIT_STATE to the text of
+# lib/jig_unit_state.py, so that no account needs a file of jig's for it. "check"
+# exits 0 only when the account's conf file of the project exists and can be
+# replaced, and jig's hooks can be written into the account's Claude Code settings;
+# "write" sets its JIG_VERSION line, then writes those hooks, which record the state
+# of a unit for jig wait, in place of any of jig's hooks that the settings held. Each
+# file is replaced by a rename, so that a reader, such as the dispatcher, which reads
+# the conf file at any time, never sees half of it.
 ACCOUNT_SCRIPT = r'''
 import os, pathlib, re, sys, tempfile
 
 mode, project, version = sys.argv[1:4]
+unit_state = {"__name__": "jig_unit_state"}
+exec(compile(UNIT_STATE, "jig_unit_state.py", "exec"), unit_state)
+settings = unit_state["settings_path"]()
 path = (pathlib.Path.home() / ".config" / "jig" / f"{project}.conf").resolve()
 try:
     text = path.read_text(encoding="utf-8")
@@ -102,7 +115,19 @@ except OSError as error:
 if not os.access(path, os.W_OK) or not os.access(path.parent, os.W_OK | os.X_OK):
     sys.exit(f"cannot write {path}")
 if mode == "check":
+    try:
+        unit_state["check_settings"](settings)
+    except unit_state["SettingsError"] as error:
+        sys.exit(str(error))
     sys.exit(0)
+
+
+def write_hooks():
+    try:
+        done = unit_state["write_hooks"](settings)
+    except (OSError, unit_state["SettingsError"]) as error:
+        sys.exit(f"cannot write jig's hooks into {settings}: {error}")
+    print(f"{settings}: jig's hooks {done}")
 
 # The dispatcher reads the last line that starts with JIG_VERSION=; the first such
 # line takes the new value and the others go, so that one value remains.
@@ -123,6 +148,7 @@ if not placed:
 updated = "".join(lines)
 if updated == text:
     print(f"{path}: JIG_VERSION={version} already")
+    write_hooks()
     sys.exit(0)
 descriptor, scratch = tempfile.mkstemp(prefix=f".{project}.conf.", dir=path.parent)
 try:
@@ -134,7 +160,10 @@ except BaseException:
     os.unlink(scratch)
     raise
 print(f"{path}: JIG_VERSION={version}")
+write_hooks()
 '''
+# The module that defines jig's hooks and writes them; the account script gets its text.
+UNIT_STATE = ROOT / "lib" / "jig_unit_state.py"
 
 
 class Refusal(Exception):
@@ -336,8 +365,9 @@ def account_command(account, orchestrator, words):
 def in_account(account, orchestrator, words):
     """Run the account script; return its output, or raise with its reason."""
     try:
+        script = f"UNIT_STATE = {UNIT_STATE.read_text(encoding='utf-8')!r}\n{ACCOUNT_SCRIPT}"
         result = subprocess.run(account_command(account, orchestrator, words),
-                                input=ACCOUNT_SCRIPT, capture_output=True, text=True,
+                                input=script, capture_output=True, text=True,
                                 timeout=SSH_TIMEOUT_SECONDS, check=False)
     except subprocess.TimeoutExpired:
         raise Refusal(f"account {account}: no answer in {SSH_TIMEOUT_SECONDS} s") from None

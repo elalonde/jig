@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import jig_dirs  # noqa: E402
 import jig_ids  # noqa: E402
+import jig_unit_state  # noqa: E402
 
 JIG = ROOT / "bin" / "jig"
 WORKER = ROOT / "libexec" / "jig-start-worker"
@@ -46,6 +47,8 @@ ADDED_DIALOG = (" Adding a new directory:\n {folder}\n This session hasn't worke
 CLAUDE_DOUBLE = """#!/bin/bash
 printf '%s\\0' "$@" > "$HOME/claude-args"
 cp "$HOME/.claude.json" "$HOME/claude-json-at-start" 2>/dev/null
+printf '%s' "$JIG_UNIT_STATE" > "$HOME/claude-unit-state"
+cp "$JIG_UNIT_STATE" "$HOME/state-at-start" 2>/dev/null
 pwd > "$HOME/claude-cwd"
 echo "double claude output"
 [ -f "$HOME/claude-exits" ] && exit 3
@@ -131,6 +134,9 @@ class StartCase(TempTestCase):
         self.worker_clone = self.clone_to(self.worker_home / "ws" / "src" / "jig-dev")
         self.write_conf(self.home)
         self.write_conf(self.worker_home)
+        # The worker account holds jig's hooks, as jig new-account and jig upgrade
+        # leave it, or every start would be refused.
+        jig_unit_state.write_hooks(self.settings_path())
         self.prompt = self.home / "ws" / "prompts" / "jig" / "demo.md"
         self.prompt.parent.mkdir(parents=True)
         self.prompt.write_text(GOOD_PROMPT.read_text(encoding="utf-8"), encoding="utf-8")
@@ -298,6 +304,9 @@ exit 1
         self.assertTrue((self.orch_clone / UPDATES).read_text(encoding="utf-8").endswith(line))
         self.assertEqual(self.ok(["git", "-C", self.orch_clone, "status", "--porcelain"]),
                          f"M {UPDATES}")
+
+    def settings_path(self):
+        return self.worker_home / ".claude" / "settings.json"
 
     def in_worker(self, path):
         return str(self.worker_home / path)
@@ -595,9 +604,10 @@ git push -q origin master
             "permissions": {"defaultMode": "auto"},
             "modelSettings": {"claude-sonnet-5-5": {"effortLevel": "low", "other": 1}},
         }), encoding="utf-8")
-        account_settings = self.worker_home / ".claude" / "settings.json"
-        account_settings.parent.mkdir()
-        account_settings.write_text('{"effortLevel": "low"}\n', encoding="utf-8")
+        # The account's own settings, with jig's hooks beside the effort, stay as they are.
+        account_settings = self.settings_path()
+        account_text = json.dumps(jig_unit_state.with_hooks({"effortLevel": "low"}))
+        account_settings.write_text(account_text, encoding="utf-8")
 
         self.assertEqual(self.start("--effort", "max").returncode, 0)
         settings = json.loads(path.read_text(encoding="utf-8"))
@@ -606,7 +616,7 @@ git push -q origin master
         self.assertEqual(settings["modelSettings"]["claude-opus-5-5"], {"effortLevel": "max"})
         self.assertEqual(settings["modelSettings"]["claude-sonnet-5-5"],
                          {"effortLevel": "low", "other": 1})
-        self.assertEqual(account_settings.read_text(encoding="utf-8"), '{"effortLevel": "low"}\n')
+        self.assertEqual(account_settings.read_text(encoding="utf-8"), account_text)
 
     def test_start_sets_auto_mode_in_a_clone_with_no_local_settings(self):
         path = self.worker_clone / ".claude" / "settings.local.json"
@@ -1275,6 +1285,149 @@ class StartWorkerAloneTest(StartCase):
             result = run([WORKER, "jig", "impl", unit, "prompt", "--stage", "check"],
                          env=self.base_env(HOME=str(self.worker_home)))
             self.assertEqual(result.returncode == 2, not jig_ids.is_unit_id(unit), unit)
+
+
+STATE_TIME = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}"
+UNIT_STATE = ROOT / "lib" / "jig_unit_state.py"
+
+
+class StartUnitStateTest(StartCase):
+    """The state file of a unit, the hooks that write it, and the check of the hooks."""
+
+    def state(self):
+        return self.worker_home / "ws" / "reviews" / "jig" / "demo-state"
+
+    def drop_hooks(self, *events):
+        settings = json.loads(self.settings_path().read_text(encoding="utf-8"))
+        for event in events:
+            del settings["hooks"][event]
+        self.settings_path().write_text(json.dumps(settings), encoding="utf-8")
+
+    def hook(self, word, state, hook_input="{}"):
+        env = self.env()
+        if state is not None:
+            env["JIG_UNIT_STATE"] = str(state)
+        return subprocess.run(["python3", "-I", UNIT_STATE, word], input=hook_input, env=env,
+                              capture_output=True, text=True, check=False)
+
+    def test_start_writes_starting_in_place_of_an_old_state_file_and_passes_its_path(self):
+        # A state file of an earlier start of the unit holds idle. Claude Code must
+        # start with the path in JIG_UNIT_STATE, and the file must then hold only
+        # the starting line with the time of this start.
+        self.state().parent.mkdir(parents=True, exist_ok=True)
+        self.state().write_text("idle 2026-11-29T10:00:00-08:00\n", encoding="utf-8")
+        result = self.start()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.wait_for(self.worker_file("claude-cwd"))
+        self.assertEqual(self.worker_file("claude-unit-state").read_text(encoding="utf-8"),
+                         str(self.state()))
+        at_start = self.worker_file("state-at-start").read_text(encoding="utf-8")
+        self.assertRegex(at_start, rf"\Astarting {STATE_TIME}\n\Z")
+
+    def test_start_refuses_settings_without_some_hooks_and_names_each_missing_event(self):
+        # Two of jig's hooks are gone from the worker's settings. The start must be
+        # refused with the kind settings, name those two events and the jig upgrade
+        # that writes them, and take no lock and write no state file.
+        self.drop_hooks("Stop", "PermissionRequest")
+        result = self.start()
+        self.assert_refused(result, "settings")
+        self.assertIn("Stop, PermissionRequest", result.stderr)
+        self.assertNotIn("PreToolUse", result.stderr)
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertIn(f"jig upgrade jig {version} writes them", result.stderr)
+        self.assertEqual(len(result.stderr.strip().splitlines()), 1, result.stderr)
+        self.assertFalse(self.lock().exists())
+        self.assertFalse(self.state().exists())
+
+    def test_start_refuses_an_account_with_no_settings_and_names_every_event(self):
+        # The worker account has no settings file at all: every hook is missing.
+        self.settings_path().unlink()
+        result = self.start()
+        self.assert_refused(result, "settings")
+        events = ", ".join(event for event, _matcher, _word in jig_unit_state.HOOKS)
+        self.assertIn(events, result.stderr)
+        self.assertFalse(self.lock().exists())
+
+    def test_start_refuses_a_hook_of_jig_with_the_word_of_another_event(self):
+        # The Stop entry runs the word model, so the session would never show idle.
+        settings = json.loads(self.settings_path().read_text(encoding="utf-8"))
+        handler = settings["hooks"]["Stop"][0]["hooks"][0]
+        handler["command"] = handler["command"].replace(" idle", " model")
+        self.settings_path().write_text(json.dumps(settings), encoding="utf-8")
+        result = self.start()
+        self.assert_refused(result, "settings")
+        self.assertIn("for Stop;", result.stderr)
+
+    def test_hooks_of_the_settings_run_this_file_with_the_word_of_each_event(self):
+        # The hooks name the installed jig, a time limit of 10 seconds, and the
+        # matcher of every tool for the tool events.
+        settings = jig_unit_state.with_hooks({})
+        command = "python3 -I /opt/jig/current/lib/jig_unit_state.py"
+        expected = {"PreToolUse": ("*", "tool"), "PostToolUse": ("*", "model"),
+                    "PostToolUseFailure": ("*", "model"), "UserPromptSubmit": (None, "model"),
+                    "Stop": (None, "idle"), "StopFailure": (None, "idle"),
+                    "PermissionRequest": ("*", "dialog")}
+        self.assertEqual(set(settings["hooks"]), set(expected))
+        for event, (matcher, word) in expected.items():
+            [group] = settings["hooks"][event]
+            self.assertEqual(group.get("matcher"), matcher, event)
+            self.assertEqual(group["hooks"], [{"type": "command", "command": f"{command} {word}",
+                                               "timeout": 10}], event)
+        self.assertEqual(jig_unit_state.missing_hooks(settings), [])
+
+    def test_hook_writes_the_line_of_each_word_and_prints_nothing(self):
+        # Each word replaces the line with its own; the question tool counts as a
+        # dialog, and a tool name with white space keeps no white space.
+        state = self.tmp / "unit-state"
+        cases = (("tool", '{"tool_name": "Bash"}', rf"busy Bash {STATE_TIME}"),
+                 ("tool", '{"tool_name": "AskUserQuestion"}', rf"dialog {STATE_TIME}"),
+                 ("tool", '{"tool_name": "my tool"}', rf"busy mytool {STATE_TIME}"),
+                 ("tool", "not json", rf"busy unknown {STATE_TIME}"),
+                 ("model", "{}", rf"busy model {STATE_TIME}"),
+                 ("idle", "{}", rf"idle {STATE_TIME}"),
+                 ("dialog", "{}", rf"dialog {STATE_TIME}"))
+        for word, hook_input, line in cases:
+            result = self.hook(word, state, hook_input)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+            self.assertRegex(state.read_text(encoding="utf-8"), rf"\A{line}\n\Z", word)
+
+    def test_hook_replaces_the_file_by_a_rename_and_leaves_no_scratch_file(self):
+        # A reader that holds the old file keeps the old line whole; the folder
+        # holds only the state file afterwards.
+        folder = self.tmp / "states"
+        folder.mkdir()
+        state = folder / "demo-state"
+        state.write_text("starting 2026-11-30T09:00:00-08:00\n", encoding="utf-8")
+        with open(state, encoding="utf-8") as old:
+            self.assertEqual(self.hook("idle", state).returncode, 0)
+            self.assertEqual(old.read(), "starting 2026-11-30T09:00:00-08:00\n")
+        self.assertRegex(state.read_text(encoding="utf-8"), rf"\Aidle {STATE_TIME}\n\Z")
+        self.assertEqual(os.listdir(folder), ["demo-state"])
+
+    def test_hook_writes_nothing_without_the_variable(self):
+        # A session that jig start did not start has no JIG_UNIT_STATE: no file
+        # appears, not even in the folder the hook runs in.
+        folder = self.tmp / "elsewhere"
+        folder.mkdir()
+        result = subprocess.run(["python3", "-I", UNIT_STATE, "tool"], input="{}",
+                                env={k: v for k, v in self.env().items()
+                                     if k != "JIG_UNIT_STATE"},
+                                cwd=folder, capture_output=True, text=True, check=False)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertEqual(os.listdir(folder), [])
+
+    def test_hook_exits_0_and_prints_nothing_when_it_cannot_write(self):
+        # The folder of the state file is gone, and an unknown word comes too: a
+        # failing hook at the start of a tool call would block the call.
+        for word in ("tool", "idle", "other"):
+            result = self.hook(word, self.tmp / "gone" / "demo-state")
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertFalse((self.tmp / "gone").exists())
+
+    def test_unit_state_module_uses_only_the_standard_library(self):
+        for line in UNIT_STATE.read_text(encoding="utf-8").splitlines():
+            if line.startswith(("import ", "from ")):
+                self.assertIn(line.split()[1].split(".")[0], sys.stdlib_module_names, line)
 
 
 class StartConfTest(StartCase):

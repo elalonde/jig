@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import tarfile
+import sys
 import threading
 import unittest
 import urllib.parse
@@ -12,6 +13,10 @@ import urllib.parse
 from tests.support import ROOT, TempTestCase, run
 from tests.test_ci_green import loopback_works
 from tests.units_support import SSH_DOUBLE
+
+sys.path.insert(0, str(ROOT / "lib"))
+
+import jig_unit_state  # noqa: E402
 
 UPGRADE = ROOT / "libexec" / "jig-upgrade"
 INSTALL = ROOT / "tools" / "install.sh"
@@ -263,6 +268,66 @@ class UpgradeTest(TempTestCase):
         which = run([self.root / "current" / "bin" / "jig", "probe", "demo"],
                     env=self.env(JIG_ROOT=str(self.root)))
         self.assertEqual(which.stdout, "0.4.0 first\n")
+
+    def settings_path(self, account):
+        home = self.home if account == ORCH else self.fake / "accounts" / account
+        return home / ".claude" / "settings.json"
+
+    def test_the_pin_writes_jigs_hooks_in_each_role_account_and_keeps_the_rest(self):
+        # The orchestrator's settings hold a status line, a Stop hook of its own and an
+        # old hook of jig; the workers have no settings file. After the pin each
+        # account holds every hook of jig once, the old one is gone, and the status
+        # line and the own hook stay. A second run changes no settings file.
+        self.api.publish("0.4.0")
+        self.assert_ok(self.upgrade("0.4.0"))
+        self.project()
+        own = {"type": "command", "command": "notify-done"}
+        old = {"type": "command", "command": "python3 /old/lib/jig_unit_state.py idle"}
+        self.settings_path(ORCH).parent.mkdir()
+        self.settings_path(ORCH).write_text(json.dumps({
+            "statusLine": {"type": "command", "command": "line"},
+            "hooks": {"Stop": [{"hooks": [own, old]}],
+                      "SessionStart": [{"hooks": [old]}]}}), encoding="utf-8")
+        result = self.upgrade("demo", "0.4.0")
+        self.assert_ok(result)
+        for account in (ORCH, *WORKERS):
+            settings = json.loads(self.settings_path(account).read_text(encoding="utf-8"))
+            self.assertEqual(jig_unit_state.missing_hooks(settings), [], account)
+            if account != ORCH:
+                self.assertEqual(settings, jig_unit_state.with_hooks({}), account)
+            self.assertIn(f"{account}: {self.settings_path(account)}: jig's hooks written",
+                          result.stdout)
+        settings = json.loads(self.settings_path(ORCH).read_text(encoding="utf-8"))
+        self.assertEqual(settings["statusLine"], {"type": "command", "command": "line"})
+        self.assertEqual(settings["hooks"]["Stop"][0], {"hooks": [own]})
+        self.assertEqual(len(settings["hooks"]["Stop"]), 2)
+        self.assertNotIn("SessionStart", settings["hooks"])
+        self.assertNotIn("/old/", json.dumps(settings))
+        before = {account: self.settings_path(account).read_bytes()
+                  for account in (ORCH, *WORKERS)}
+        again = self.upgrade("demo", "0.4.0")
+        self.assert_ok(again)
+        self.assertEqual({account: self.settings_path(account).read_bytes()
+                          for account in (ORCH, *WORKERS)}, before)
+        self.assertEqual(again.stdout.count("jig's hooks kept"), 3, again.stdout)
+
+    def test_settings_that_are_not_a_json_object_refuse_and_change_no_file(self):
+        # The implementer's settings file is broken. The command must refuse before
+        # it installs or writes anything, and name the account and the file.
+        self.api.publish("0.4.0")
+        self.project()
+        self.settings_path("implementer").parent.mkdir()
+        self.settings_path("implementer").write_text("{not json", encoding="utf-8")
+        before = self.confs()
+        result = self.upgrade("demo", "0.4.0")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("account implementer:", result.stderr)
+        self.assertIn("settings.json is not JSON", result.stderr)
+        self.assertEqual(self.confs(), before)
+        self.assertFalse(self.root.exists())
+        self.assertFalse(self.settings_path(ORCH).exists())
+        self.assertEqual(self.settings_path("implementer").read_text(encoding="utf-8"),
+                         "{not json")
 
     def test_a_pin_to_a_missing_version_installs_it_then_pins(self):
         self.api.publish("0.4.0")

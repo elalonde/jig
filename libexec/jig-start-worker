@@ -5,13 +5,17 @@ usage: jig-start-worker <project> <role> <ID> <prompt> --expected <minutes> --mo
            [--effort <level>] [--account <account>] [--branch <branch>] [--tag <tag>]...
            [--approved-tag <tag>] [--head <commit>] [--stage all|check|launch]
            [--add-dir <directory>]... [--hook <base64 text>] [--clones <base64 text>]
-           [--trust <base64 text>]
+           [--trust <base64 text>] [--unit-state <base64 text>] [--jig-version <version>]
 
 The check stage refuses, in order: a lock, a live session of that name, a role
 account that differs, no fetch or the wrong branch, a dirty tree, a failed
 fast-forward, a HEAD other than origin, a tag missing on origin, a kickoff tag
-as the approved tag while origin holds a spec tag, and another pre-commit hook than
-jig's, or a hook path outside the clone, in the product clone. The approved tag is the
+as the approved tag while origin holds a spec tag, another pre-commit hook than
+jig's, or a hook path outside the clone, in the product clone, and, last, Claude
+Code settings of this account, ~/.claude/settings.json, that lack one of the hooks
+that record the state of a unit. That refusal names each event with no hook of jig
+and the command jig upgrade <project> <version>, with the version of --jig-version,
+that writes them. The approved tag is the
 tag of --approved-tag, which jig start passes in the implementer account: a spec tag,
 or kickoff-rN, the tag of the kickoff record, before the project has any spec tag.
 A change to
@@ -20,7 +24,11 @@ idle lines there between the orchestrator's commits. The launch
 stage takes the lock, brings the clone to origin, installs or removes jig's
 pre-commit and commit-msg hooks in the product clone, sets the effort, places the
 prompt, refreshes the approved worktree, marks the -dev clone and each folder it
-passes as trusted in Claude Code, and starts the session. The default runs
+passes as trusted in Claude Code, writes "starting <time>" to the unit's state file
+~/ws/reviews/<project>/<ID>-state in place of the file of an earlier start, and
+starts the session with the path of that file in JIG_UNIT_STATE, where the hooks of
+lib/jig_unit_state.py find it. That module comes as --unit-state, for the same
+reason as the other modules below. The default runs
 both, so the script can run alone in the account. A refusal in the launch stage
 keeps the lock when jig start has pushed the unit's start line (it passes
 --head), or when the session is still there, so that jig close --dead finds
@@ -455,6 +463,79 @@ def trust_module():
     return _trust
 
 
+# The module of lib/jig_unit_state.py, once it is loaded.
+_unit_state = {}
+
+
+def use_unit_state(text):
+    """Run the text of lib/jig_unit_state.py and keep it as a module."""
+    namespace = {"__name__": "jig_unit_state"}
+    exec(compile(text, "jig_unit_state.py", "exec"), namespace)
+    _unit_state.update(namespace)
+
+
+def unit_state_module():
+    """Return the loaded lib/jig_unit_state.py, read from beside the script when not given."""
+    if not _unit_state:
+        text = None
+        for start in (globals().get("__file__"), sys.argv[0]):
+            if not start or start in ("-", "<stdin>"):
+                continue
+            path = pathlib.Path(start).resolve().parent.parent / "lib" / "jig_unit_state.py"
+            try:
+                text = path.read_text(encoding="utf-8")
+                break
+            except OSError:
+                continue
+        if text is None:
+            refuse("settings", "no way to read the hooks of the unit state: jig start "
+                   "passes lib/jig_unit_state.py as --unit-state")
+        use_unit_state(text)
+    return _unit_state
+
+
+def version_beside_script():
+    """Return VERSION of the jig tree this script runs from, or None when it came on stdin."""
+    if sys.argv[0] in ("", "-"):
+        return None
+    path = pathlib.Path(sys.argv[0]).resolve().parent.parent / "VERSION"
+    try:
+        return path.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def check_unit_hooks(project, version):
+    """Refuse when the Claude Code settings of this account lack one of jig's hooks.
+
+    Without them the unit's state file would stay at its first line, and jig wait
+    would take a working unit for one whose hooks never ran.
+    """
+    unit_state = unit_state_module()
+    path = unit_state["settings_path"]()
+    try:
+        missing = unit_state["missing_hooks"](unit_state["read_settings"](path))
+    except unit_state["SettingsError"] as error:
+        refuse("settings", f"{error}; jig upgrade {project} {version} writes jig's hooks there")
+    if missing:
+        refuse("settings", f"{path} has no hook of jig for {', '.join(missing)}; "
+                           f"jig upgrade {project} {version} writes them")
+
+
+def state_path(project, unit):
+    return pathlib.Path(os.path.expanduser(f"~/ws/reviews/{project}/{unit}-state"))
+
+
+def write_starting(path):
+    """Put the first line in the state file, in place of the file of an earlier start."""
+    line = f"starting {datetime.datetime.now().astimezone().isoformat(timespec='seconds')}"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        unit_state_module()["write_state"](path, line)
+    except OSError as error:
+        refuse("state", f"cannot write {path}: {error.strerror}")
+
+
 def set_trust_marks(account, clone, directories):
     """Mark the -dev clone and each folder of --add-dir as trusted; print each change."""
     trust = trust_module()
@@ -776,8 +857,11 @@ def existing_dirs(directories):
     return [directory for directory in expanded if os.path.isdir(directory)]
 
 
-def open_session(session, clone, model, directories, prompt, tee):
+def open_session(session, clone, model, directories, prompt, tee, state):
     """Start Claude Code in tmux with the prompt as its first message, teeing the pane.
+
+    Claude Code gets the path of the state file in JIG_UNIT_STATE, and its hooks
+    inherit it, so they know where to write.
 
     The pane holds a terminal, because Claude Code leaves its interactive mode when
     its output is a pipe. So the tee hangs on the pane, not in the command, and the
@@ -791,6 +875,7 @@ def open_session(session, clone, model, directories, prompt, tee):
     inner = (
         f"export PATH={shlex.quote(os.environ.get('PATH', ''))}:$PATH; "
         "unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT; "
+        f"export JIG_UNIT_STATE={shlex.quote(str(state))}; "
         f"tmux wait-for {shlex.quote(channel)}; "
         f"exec claude {add_dirs}--model {shlex.quote(model)} --name {shlex.quote(session)} "
         f'"$(cat {shlex.quote(str(prompt))})"'
@@ -841,6 +926,7 @@ def check(args, conf, session):
     if args.role == "impl" and not args.approved_tag:
         refuse("tag", "an implementer unit needs a spec tag for its approved worktree, "
                       "or a kickoff tag before the project has a spec tag")
+    check_unit_hooks(args.project, args.jig_version)
 
 
 def launch(args, conf, session):
@@ -862,7 +948,9 @@ def launch(args, conf, session):
         # After the steps above, which create the prompt tree, the reviews and the worktree.
         directories = existing_dirs(args.add_dir)
         set_trust_marks(args.account, clone, directories)
-        open_session(session, clone, args.model, directories, prompt, tee)
+        state = state_path(args.project, args.unit)
+        write_starting(state)
+        open_session(session, clone, args.model, directories, prompt, tee, state)
         watch_pane(session)
     except Refused as error:
         if args.head is None and not session_alive(session):
@@ -892,6 +980,8 @@ def parse_args(argv):
     parser.add_argument("--hook", type=decode_hook, default=None)
     parser.add_argument("--clones", type=decode_clones, default=None)
     parser.add_argument("--trust", type=decode_clones, default=None)
+    parser.add_argument("--unit-state", type=decode_clones, default=None)
+    parser.add_argument("--jig-version")
     args = parser.parse_args(argv)
     if not PROJECT.fullmatch(args.project):
         parser.error(f"bad project: {args.project}")
@@ -905,6 +995,10 @@ def parse_args(argv):
         use_clones(args.clones)
     if args.trust is not None:
         use_trust(args.trust)
+    if args.unit_state is not None:
+        use_unit_state(args.unit_state)
+    if args.jig_version is None:
+        args.jig_version = version_beside_script() or "<version>"
     return args
 
 

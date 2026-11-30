@@ -15,6 +15,7 @@ from tests.units_support import SSH_DOUBLE
 sys.path.insert(0, str(ROOT / "lib"))
 
 import jig_ids  # noqa: E402
+import jig_unit_state  # noqa: E402
 import lint_a  # noqa: E402
 
 TOOL = ROOT / "libexec" / "jig-new"
@@ -1089,6 +1090,50 @@ class JigNewTest(JigNewCase):
         self.assertNotIn("made ", second.stdout)
         self.assertEqual(first.stdout.splitlines()[-2:], second.stdout.splitlines()[-2:])
 
+    def test_new_writes_jigs_hooks_into_each_account_and_keeps_its_other_settings(self):
+        # The implementer's settings hold a key and a Stop hook of their own and an
+        # older hook of jig; the other accounts have none. After jig new each account
+        # holds every hook of jig once, the implementer's own key and hook stay, and
+        # the older hook of jig is gone.
+        own = {"type": "command", "command": "notify-done"}
+        old = {"type": "command", "command": "python3 /old/lib/jig_unit_state.py idle"}
+        settings = self.account("implementer") / ".claude" / "settings.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps({"model": "opus", "hooks": {
+            "Stop": [{"hooks": [own]}, {"hooks": [old]}]}}), encoding="utf-8")
+        result = self.made()
+        for home in (self.home, self.account("specwriter"), self.account("implementer")):
+            path = home / ".claude" / "settings.json"
+            written = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(jig_unit_state.missing_hooks(written), [], home)
+            self.assertIn(f"made {path} hooks", result.stdout)
+        written = json.loads(settings.read_text(encoding="utf-8"))
+        self.assertEqual(written["model"], "opus")
+        self.assertEqual(written["hooks"]["Stop"][0], {"hooks": [own]})
+        self.assertEqual(len(written["hooks"]["Stop"]), 2)
+        self.assertNotIn("/old/", json.dumps(written))
+        again = self.new(PROJECT)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(again.stdout.count(" hooks\n"), 3, again.stdout)
+        self.assertEqual(again.stdout.count("settings.json hooks"), 3)
+        self.assertNotIn("made ", again.stdout)
+
+    def test_account_part_writes_the_hooks_as_the_module_of_jig_start_does(self):
+        # The account part holds its own copy of the hooks, because jig new sends it
+        # alone. For settings with others' hooks, a copy of jig's and an older one,
+        # it must give the result of lib/jig_unit_state.py, which jig start checks.
+        namespace = {"__name__": "jig_new_account"}
+        text = (ROOT / "libexec" / "jig-new-account").read_text(encoding="utf-8")
+        exec(compile(text, "jig-new-account", "exec"), namespace)
+        older = {"type": "command", "command": "python3 /old/lib/jig_unit_state.py tool"}
+        cases = ({}, {"hooks": {}}, jig_unit_state.with_hooks({"x": 1}),
+                 {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+                     {"type": "command", "command": "guard"}, older]}],
+                     "Notification": [{"hooks": [older]}], "Stop": []}})
+        for settings in cases:
+            self.assertEqual(namespace["with_unit_hooks"](settings, "settings.json"),
+                             jig_unit_state.with_hooks(settings), settings)
+
     def test_bad_name_refuses(self):
         before = self.snapshot()
         for name in ("Demo", "a b", "-x", "x-", "x--y", "1x", "x-dev", "../x", "x/y", "",
@@ -1252,16 +1297,17 @@ class JigNewTest(JigNewCase):
                         step.index('on "$IMPL" "$hp"'))
 
     def test_block_settings_step_writes_jig_status_line_and_no_other_hook(self):
-        # Two accounts have no settings yet; the implementer has a status line of
-        # another command and a hook of its own. After the step every account's
-        # statusLine runs jig's status line, no hooks entry is added, the existing
-        # one is left as it was, and the readback prints each account's command.
+        # The orchestrator has no settings yet; the spec writer holds only the hooks
+        # that jig new-account wrote; the implementer has a status line of another
+        # command and a hook of its own. After the step every account's statusLine
+        # runs jig's status line, no hook is added, the existing ones are left as
+        # they were, and the readback prints each account's command.
         self.made()
         (self.fake / "accounts" / ORCH).mkdir()
         (self.home / ".tmux.conf").write_text("set -g mouse on\n", encoding="utf-8")
         hooks = {"Stop": [{"hooks": [{"type": "command", "command": "true"}]}]}
         existing = self.account("implementer") / ".claude/settings.json"
-        existing.parent.mkdir()
+        existing.parent.mkdir(exist_ok=True)
         existing.write_text(json.dumps({"statusLine": {"type": "command",
                                                        "command": "/usr/bin/other-line"},
                                         "hooks": hooks}), encoding="utf-8")
@@ -1274,8 +1320,9 @@ class JigNewTest(JigNewCase):
                              {"type": "command", "command": JIG_STATUS_LINE,
                               "refreshInterval": 60})
             self.assertIn(f"{account} statusLine {JIG_STATUS_LINE}\n", result.stdout)
-        for account in (ORCH, "specwriter"):
-            self.assertNotIn("hooks", self.settings(account))
+        self.assertNotIn("hooks", self.settings(ORCH))
+        self.assertEqual(self.settings("specwriter")["hooks"],
+                         jig_unit_state.with_hooks({})["hooks"])
         self.assertEqual(self.settings("implementer")["hooks"], hooks)
         self.assertTrue((existing.parent / "settings.json.bak-new").is_file())
         again = self.run_settings_step()

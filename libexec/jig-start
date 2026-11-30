@@ -11,7 +11,10 @@ is of a spec tag form; then, in the worker account: origin fetched and the branc
 checked out, a clean tree, a fast-forward to origin, HEAD equal to it, every tag of
 the ROLE line on origin, no spec tag on origin when the approved tag is a kickoff tag
 (below), no pre-commit hook other than jig's and no hook path outside the clone in the
-worker's product clone; last, the model the prompt names. A change
+worker's product clone, and each of jig's hooks that record the state of a unit in
+~/.claude/settings.json of the worker account (lib/jig_unit_state.py), a refusal with
+the failure kind settings that names each missing event and the jig upgrade command
+that writes them; last, the model the prompt names. A change
 to impl/orch/updates.log alone does not make the tree unclean: jig orch appends its
 idle lines there, and the orchestrator commits them with its next commit.
 
@@ -42,7 +45,10 @@ give no such folder today, and the check keeps a later change of them from handi
 session a folder that its account must not read. The worker also gets the text of
 lib/jig_trust.py, by which it marks the -dev clone and each folder it passes as
 trusted in Claude Code before the session starts, so that no session waits at a
-dialog that nobody answers. JIG_SSH holds the ssh command, and tests set it. Exits 1 on a refusal; 2 on a usage error.
+dialog that nobody answers. Before it starts the session, the worker writes the line
+"starting <time>" to the unit's state file, ~/ws/reviews/<project>/<ID>-state, in place
+of an old one, and passes its path to Claude Code as JIG_UNIT_STATE, so that the hooks
+write the state of the session there. JIG_SSH holds the ssh command, and tests set it. Exits 1 on a refusal; 2 on a usage error.
 """
 
 import argparse
@@ -67,6 +73,9 @@ HOOK = ROOT / "hooks" / "pre-commit"
 CLONES = ROOT / "lib" / "jig_clones.py"
 # The same for the step that marks a folder as trusted in Claude Code.
 TRUST = ROOT / "lib" / "jig_trust.py"
+# The same for the hooks that record the state of a unit, which the worker checks
+# and whose module writes the unit's first state line.
+UNIT_STATE = ROOT / "lib" / "jig_unit_state.py"
 sys.path.insert(0, str(ROOT / "lib"))
 
 import jig_dirs  # noqa: E402
@@ -150,9 +159,11 @@ def run_worker(account, args, stage, extra, tags, approved_tag):
     target = f"~/ws/prompts/{args.project}/{args.unit}.md"
     clones = base64.b64encode(CLONES.read_bytes()).decode("ascii")
     trust = base64.b64encode(TRUST.read_bytes()).decode("ascii")
+    unit_state = base64.b64encode(UNIT_STATE.read_bytes()).decode("ascii")
     words = ["python3", "-I", "-", args.project, args.role, args.unit, target,
              "--stage", stage, "--account", account, "--effort", args.effort,
-             "--clones", clones, "--trust", trust, *extra]
+             "--clones", clones, "--trust", trust, "--unit-state", unit_state,
+             "--jig-version", own_version(), *extra]
     for tag in tags:
         words += ["--tag", tag]
     if approved_tag:
@@ -163,6 +174,14 @@ def run_worker(account, args, stage, extra, tags, approved_tag):
         sys.exit(1)
     if result.returncode != 0:
         refuse("ssh", f"the worker part exited {result.returncode} in {account}")
+
+
+def own_version():
+    """Return the version of this tree, which a refusal names in the jig upgrade to run."""
+    try:
+        return (ROOT / "VERSION").read_text(encoding="utf-8").strip() or "<version>"
+    except OSError:
+        return "<version>"
 
 
 def remote_command(account, words):
