@@ -11,7 +11,8 @@ usage: jig orch <project> start | stop | status | events [--old | --next [<ID>[:
           it is missing and starts the loop in the background
   stop    ends the loop and the Claude Code session that the loop started, and leaves
           the tmux session with its dead pane; a session that is not the loop's own is
-          left as it is
+          left as it is. Before it signals the loop, it writes orch/stopped, the record
+          that the stop was meant, also when no loop runs
   status  exit 0 when a loop runs, 3 when none does; with the state of the session's
           pane (live, dead or none), whether the session is the loop's own, and the
           last line of its log; then a line with the activity state of the project and
@@ -48,11 +49,15 @@ usage: jig orch <project> start | stop | status | events [--old | --next [<ID>[:
   rollover
           run by the session itself to end its own Claude Code session, so that the
           loop starts the next one as on any exit; first stop every background shell
-          of the session and its watcher. It sends SIGTERM to the pane's process only,
-          prints one line before the signal and does not wait. It refuses, and signals
-          nothing, when no loop runs, when the session is not live or not the loop's
-          own, when the pane's process does not run with the --session-id in
-          orch/session-ids, or when the caller does not run inside that pane
+          of the session and its watcher. It sends SIGTERM to one process: the one,
+          the pane's process or the nearest below it, that runs with the --session-id
+          in orch/session-ids. A wrapper above Claude Code, such as the shell that sg
+          runs for a member of the session group, is never signalled, because it
+          could end while Claude Code went on running. It prints one line before the
+          signal and does not wait. It refuses, and signals nothing, when no loop
+          runs, when the session is not live or not the loop's own, when neither the
+          pane's process nor any process below it runs with that --session-id, or
+          when the caller does not run inside that pane
   wait-on <other> <what>...
           writes the line of <other> in orch/waits: the project waits on <other> for
           <what>; the since of the line is kept when the line holds the same <what>.
@@ -96,11 +101,70 @@ and the tee goes on. Each start gives Claude Code a new --session-id, and the lo
 writes the tmux session ID and that Claude Code session ID to orch/session-ids. The
 session is the loop's own only when both match that file: the tmux ID of the session,
 and the ID after --session-id in the pane's start command. The loop tests this before
-it respawns the pane, and stops, with a line in its log, when the session is not its
-own. On a stop the loop sends SIGTERM to the pane's process, Claude Code, and SIGKILL
-10 s later when it still runs; stop does the same when no loop did it. A session that
-is not the loop's own is never touched, and the third exit in 10 minutes leaves the
-dead pane for the next start.
+it respawns the pane, and stops, with its stop line, when the session is not its own.
+On a stop the loop sends SIGTERM to the process that runs that Claude Code session,
+the pane's process or the nearest below it, and never to a wrapper above it; it waits
+for the end of that process, and sends it SIGKILL 10 s later when it still runs. The
+wrapper then ends by itself and the pane is dead. When no process runs with that
+--session-id, nothing is signalled, with a line in the log. stop does the same when no
+loop did it. A session that is not the loop's own is never touched, and the third exit
+in 10 minutes leaves the dead pane for the next start.
+
+Readings. Each tmux call of the loop has a time limit, JIG_ORCH_TMUX_SECONDS. A
+reading is a reply of tmux within that limit that the loop can parse, and only a
+reading decides whether the session ended: a pane that is dead, or tmux saying that
+the session does not exist or that no server runs. A call that fails in another way,
+passes its limit or gives a line that does not parse is no reading, and so is a record
+in orch/session-ids that cannot be read or does not hold two IDs. At no reading the
+loop starts nothing, respawns nothing, counts no exit and does not stop; it writes one
+line to its log at the first poll of a row of such polls, and when the row has lasted
+3 activity polls it appends "loop: no reading: <call>: <reason>" to the event file
+once for that row, in one write and not through the queue. The rest of such a poll
+goes on: the inbox scan, the reports, the queue and the activity file, which then
+keeps the state of the last poll with a reading, or unit while a unit's lock holds,
+and is never set to down by it. The screen never decides that the session ended or
+runs: a screen with no input bar can be a dialog or a person typing in the pane. A
+live pane whose two IDs match the record stays the loop's own, and after its first
+start the loop never stops itself over such a pane.
+
+A start or a respawn whose tmux reply does not come within the limit may still be
+carried out by a busy server. The loop then keeps the Claude Code session ID that it
+made for that start, which no one else has. At the next reading of a pane whose
+--session-id is that ID, it writes the pane's tmux session ID and that ID to
+orch/session-ids, sets remain-on-exit and the tee, and only then logs the start as
+done; until then the record holds the IDs before that start. A pane that shows another
+ID is judged by the owner test as before, and a later start forgets the ID.
+
+The stop line. When the loop stops itself, for any reason other than jig orch stop,
+it first appends "loop: stopped: <reason>" to the event file, in one write and not
+through the queue, so that the session's watcher wakes; the reason is the text of the
+line "stopped: ..." of its log. The reasons are the third exit in 10 minutes (a start
+that fails counts as an exit), a session that is not its own, a live pane that it did
+not start (only at the reading before its first start), a folder refused before a
+start, a signal when orch/stopped does not exist ("signal <name>"; the session is then
+left running), and an error in the loop's own code ("error: <one line>", with the
+trace in the log). A SIGKILL ends the loop with no line; the loop of jig tells of it.
+
+The record of a stop. jig orch stop writes orch/stopped, one line with the local time,
+before it signals the loop, and also when no loop runs. The loop takes a signal as a
+stop by jig orch stop only when that file exists. A loop removes the file after its
+first write of an activity state other than down, and when it stops itself; start
+removes it when it refuses, except when a loop runs already, because that loop keeps
+the file's rule.
+
+The loop-down line. The loop of the project jig also watches the loops of the other
+projects of the account, the names of the files ~/.config/jig/<project>.conf. Once an
+activity poll, for each such project whose activity file exists, it reads that
+project's orch/stopped first and then its orch/activity, in the home of the
+orchestrator account. The loop of a project is down when its activity file says down,
+does not parse, or was written more than 3 activity polls ago. When it is down and
+the project has no orch/stopped, the loop of jig appends "loop-down: <project> since
+<HH:MM:SS>: <last line of its log>" once for that stop, through its queue; the time is
+the written time of the activity file, or when the file was first found not to parse,
+with the date before it when that is not today, and the log line is "no log" when the
+log cannot be read. The next line for that project comes only after its loop ran
+again. What was told is kept in memory only, so a restarted loop of jig can tell of
+the same stop once more.
 
 Forks of the old session. A session that exits while it still has background work can
 be carried on by Claude Code with Remote Control in a background process, started with
@@ -198,8 +262,9 @@ JIG_SRV names <root> (/srv/jig); JIG_ORCH_POLL the seconds between polls (5);
 JIG_ORCH_REPORT_POLL the seconds between fetches (60); JIG_ORCH_HOURLY the seconds
 between ticks (3600); JIG_ORCH_FORK_WINDOW the seconds after a restart in which the
 loop still looks for forks of the old session (60); JIG_ORCH_ACTIVITY the seconds
-between activity polls (60); JIG_ORCH_STALL_SECONDS the stall time in seconds, in
-place of ORCH_STALL_MINUTES; JIG_ORCH_WAIT the command that events --next runs as
+between activity polls (60); JIG_ORCH_TMUX_SECONDS the time limit of each tmux call
+of the loop and of the commands, in seconds (10); JIG_ORCH_STALL_SECONDS the stall
+time in seconds, in place of ORCH_STALL_MINUTES; JIG_ORCH_WAIT the command that events --next runs as
 jig wait, with <project> <ID> as its arguments (jig-wait of this tree).
 
 Activity. Once an activity poll, the loop writes its project's state to orch/activity:
@@ -251,7 +316,8 @@ model writes into the line can be wrong. A missing file holds no wait.
 Files, under ~/ws/reviews/<project>/: orch/events.log (the event file), orch/supervisor.log,
 orch/loop.lock (the pid of the loop), orch/session-ids (the tmux session ID and the
 Claude Code session ID of the session the loop started last, on one line), orch/announced, orch/reported, orch/reminded,
-orch/activity, orch/waits, orch/waiting (written by the orchestrator),
+orch/activity, orch/waits, orch/waiting (written by the orchestrator), orch/stopped
+(the record of a stop by jig orch stop),
 orch/fetch.err (the error output of the last fetch), out/orch.txt (the tee),
 transcripts/orch/<run>/. In the project's clone: the idle lines in impl/orch/updates.log.
 """
@@ -1488,7 +1554,8 @@ class Orch:
     def open_session(self, pane, folders):
         """Start Claude Code in a new session, or, given the dead pane, in that pane."""
         self.run = datetime.datetime.now().strftime("%Y%m%dT%H%M%S")
-        self.claude_session = str(uuid.uuid4())
+        # A new start replaces one whose pane never showed up.
+        self.claude_session, self.late_start = str(uuid.uuid4()), None
         try:
             worker.set_effort(str(self.clone), MODEL, EFFORT)
         except worker.Refused as error:
@@ -1521,23 +1588,42 @@ class Orch:
         # there would leave the old record, and the next owner test would take the
         # loop's own session for a stranger's.
         if pane is None:
-            made = self.tmux("new-session", "-d", "-P", "-F", "#{session_id}", "-s",
-                             self.session, "-x", "200", "-y", "50", "-c", str(self.clone),
-                             command)
-            how, tmux_id, piped = "start", made.stdout.strip(), False
+            args = ["new-session", "-d", "-P", "-F", "#{session_id}", "-s", self.session,
+                    "-x", "200", "-y", "50", "-c", str(self.clone), command]
+            how, piped = "start", False
         else:
-            made = self.tmux("respawn-pane", "-k", "-t", target, "-c", str(self.clone),
-                             command)
-            how, tmux_id, piped = "respawn", pane.session_id, pane.piped
+            args = ["respawn-pane", "-k", "-t", target, "-c", str(self.clone), command]
+            how, piped = "respawn", pane.piped
+        made = jig_tmux.bounded(args, self.tmux_limit)
+        if made is None:
+            # A busy server can still carry out the call after the limit. The pane then
+            # runs with the Claude Code session ID made above, which no one else has, so
+            # the loop keeps that ID and takes such a pane as its own when a reading
+            # shows it (claim_late_start). Without that, the record would keep the old
+            # IDs, and the loop would take its own session for a stranger's.
+            self.late_start = self.claude_session
+            self.log(f"no reply of tmux to the {how} of session {self.session} within "
+                     f"{self.tmux_limit:g} s; the loop takes the pane as its own once it "
+                     f"runs with Claude Code session {self.claude_session}", tee=True)
+            # Released, a pane that started waits no longer for the channel.
+            self.tmux("wait-for", "-S", channel)
+            return
         if made.returncode != 0:
             self.log(f"cannot {how} session {self.session}: {worker.last_line(made)}",
                      tee=True)
-            # A call that timed out may still have started the pane, which then waits
-            # for the channel; released, it runs, and the next owner test judges it.
             self.tmux("wait-for", "-S", channel)
             return
+        tmux_id = made.stdout.strip() if pane is None else pane.session_id
         # Set before the pane is released: a Claude Code that exits at once would
         # otherwise take the session, and a person's client, with it.
+        self.settle(tmux_id, piped)
+        self.tmux("wait-for", "-S", channel)
+        self.log(f"started session {self.session}, Claude Code session {self.claude_session}"
+                 + (" in the same pane" if how == "respawn" else ""))
+
+    def settle(self, tmux_id, piped):
+        """Keep the pane when it dies, record its IDs, and feed the tee from it."""
+        target = f"={self.session}:"
         option = self.tmux("set-option", "-w", "-t", target, "remain-on-exit", "on")
         if option.returncode != 0:
             self.log(f"cannot set remain-on-exit on session {self.session}: "
@@ -1549,38 +1635,78 @@ class Orch:
         if not piped:
             self.tee.parent.mkdir(parents=True, exist_ok=True)
             self.tmux("pipe-pane", "-o", "-t", target, f"cat >> {shlex.quote(str(self.tee))}")
-        self.tmux("wait-for", "-S", channel)
-        self.log(f"started session {self.session}, Claude Code session {self.claude_session}"
-                 + (" in the same pane" if how == "respawn" else ""))
+
+    def claim_late_start(self, pane):
+        """Finish a start whose tmux reply did not come in time, once a reading shows
+        its pane running with the Claude Code session ID that the loop made for it.
+
+        Until then the record holds the IDs before that start, and the start is not
+        done. A pane that shows another ID is left to the owner test.
+        """
+        if self.late_start is None or pane is None \
+                or pane.claude_session() != self.late_start:
+            return
+        self.late_start = None
+        self.settle(pane.session_id, pane.piped)
+        self.log(f"started session {self.session}, Claude Code session "
+                 f"{self.claude_session}: its pane runs with that ID, after the late "
+                 f"reply of tmux")
 
     def end_claude(self, pane):
         """End Claude Code in the pane: SIGTERM, then SIGKILL when it still runs.
 
-        The pane runs Claude Code itself, because its command execs down to claude; the
-        pane stays, dead, so that an attached client stays too.
+        The signal goes to the process that runs the pane's Claude Code session, which
+        is the pane's process or one below it, never to a wrapper above it: the pane's
+        process can be a shell, such as the one that sg runs for a member of the
+        session group, and a wrapper that is signalled can end while Claude Code goes
+        on running, so that the next start would put a second orchestrator to work on
+        the project. The wait is for the end of that process. Then the wrapper, which
+        has nothing left to run, ends too, and the pane stays, dead, so that an
+        attached client stays.
         """
+        session_id = pane.claude_session()
+        claude = session_process(pane.pid, session_id) if session_id else None
+        if claude is None:
+            # Nothing to end: the Claude Code of the pane has exited already, or has
+            # not started yet. A wrapper is still not signalled.
+            self.log(f"no process at or below pid {pane.pid}, the process of the pane of "
+                     f"{self.session}, runs with --session-id {session_id}; signalled "
+                     f"nothing")
+            return
         try:
-            os.kill(pane.pid, signal.SIGTERM)
+            os.kill(claude, signal.SIGTERM)
         except ProcessLookupError:
             return
-        deadline = time.monotonic() + END_WAIT_SECONDS
-        while time.monotonic() < deadline:
-            now = self.pane()
-            if now is None or now.dead or now.pid != pane.pid:
-                return
-            time.sleep(0.2)
-        try:
-            os.kill(pane.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            return
-        self.log(f"Claude Code in session {self.session} did not end on SIGTERM within "
-                 f"{END_WAIT_SECONDS:.0f} s; sent SIGKILL")
+        # The process has ended when its arguments no longer hold the session ID: an
+        # exited process that is not yet reaped has none, and neither has another
+        # process that later gets the same pid.
+        if not self.until_ended(claude, session_id, END_WAIT_SECONDS):
+            try:
+                os.kill(claude, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            else:
+                self.log(f"Claude Code, pid {claude}, in session {self.session} did not "
+                         f"end on SIGTERM within {END_WAIT_SECONDS:.0f} s; sent SIGKILL")
+                self.until_ended(claude, session_id, 2.0)
+        # The wrapper ends once its child has; the pane is dead soon after.
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             now = self.pane()
             if now is None or now.dead or now.pid != pane.pid:
                 return
             time.sleep(0.1)
+
+    @staticmethod
+    def until_ended(pid, session_id, seconds):
+        """Wait up to seconds for the process to stop running the session; say whether
+        it did."""
+        deadline = time.monotonic() + seconds
+        while runs_session(pid, session_id):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+        return True
 
     def copy_transcript(self):
         found = sorted(pathlib.Path.home().glob(
@@ -2151,6 +2277,8 @@ class Orch:
         # whether the record of a deliberate stop has been cleared after the first write
         # of a state other than down.
         self.blind, self.read_state, self.cleared_stop = None, None, False
+        # The Claude Code session ID of a start whose tmux reply did not come in time.
+        self.late_start = None
         for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(signum, self.stop_request)
         self.loop_started = time.time()
@@ -2225,6 +2353,9 @@ class Orch:
             self.tick()
             self.watch_forks()
             reading = self.read_pane()
+            # Before the owner test, which would otherwise compare the pane of a late
+            # start with the IDs before it.
+            self.claim_late_start(reading.pane)
             if reading.kind == "live" and not started:
                 # jig orch start refuses a live pane, so one here came up after its
                 # check: whoever started it, the loop takes no part in it.
@@ -2301,6 +2432,7 @@ class Orch:
         # The session stays, with its dead pane, so that an attached client stays; a
         # session that is not the loop's own is not touched at all.
         pane = self.pane()
+        self.claim_late_start(pane)
         if pane is not None and not self.ours(pane):
             self.log(f"{self.foreign()}; left it as it is")
         elif pane is not None:

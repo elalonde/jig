@@ -53,12 +53,20 @@ STANDING = "You are the orchestrator of demo.\nRead state.md first.\n"
 SOCKETS = itertools.count(1)
 
 # A tmux that runs the real one on the test's own server. It notes each send-keys call,
-# and, as a session is made, copies the event file as it is at that moment.
+# and, as a session is made, copies the event file as it is at that moment. While the
+# flag file tmux-late is in HOME, the next new-session or respawn-pane is carried out
+# and then gives no reply for 5 s, as from a busy server; the flag is used up by it.
 TMUX_DOUBLE = '''#!/bin/bash
 if [ "$1" = send-keys ]; then printf '%s\\n' "$*" >> "$HOME/tmux-send-keys"; fi
 if [ "$1" = new-session ]; then
     cat "$HOME/ws/reviews/demo/orch/events.log" >> "$HOME/events-at-new-session" 2>/dev/null
     echo "--" >> "$HOME/events-at-new-session"
+fi
+if [ -e "$HOME/tmux-late" ] && { [ "$1" = new-session ] || [ "$1" = respawn-pane ]; }; then
+    rm -f "$HOME/tmux-late"
+    @TMUX@ -L @SOCKET@ "$@"
+    sleep 5 > /dev/null 2>&1
+    exit 0
 fi
 exec @TMUX@ -L @SOCKET@ "$@"
 '''
@@ -112,11 +120,14 @@ class OrchTestCase(TempTestCase):
 
     def base_env(self):
         # The loop reads the lock directory for its activity file: never the host's.
-        return self.env(PATH=f"{self.bin_dir}:{os.environ['PATH']}", JIG_SRV=str(self.srv),
-                        JIG_LOCK_DIR=str(self.tmp / "lock"), JIG_ORCH_POLL=POLL,
-                        JIG_ORCH_REPORT_POLL=getattr(self, "report_poll", REPORT_POLL),
-                        JIG_ORCH_HOURLY=getattr(self, "hourly", "3600"),
-                        JIG_ORCH_FORK_WINDOW=getattr(self, "fork_window", FORK_WINDOW))
+        env = self.env(PATH=f"{self.bin_dir}:{os.environ['PATH']}", JIG_SRV=str(self.srv),
+                       JIG_LOCK_DIR=str(self.tmp / "lock"), JIG_ORCH_POLL=POLL,
+                       JIG_ORCH_REPORT_POLL=getattr(self, "report_poll", REPORT_POLL),
+                       JIG_ORCH_HOURLY=getattr(self, "hourly", "3600"),
+                       JIG_ORCH_FORK_WINDOW=getattr(self, "fork_window", FORK_WINDOW))
+        if hasattr(self, "tmux_seconds"):
+            env["JIG_ORCH_TMUX_SECONDS"] = self.tmux_seconds
+        return env
 
     def orch(self, *args):
         return run([ORCH, PROJECT, *args], env=self.base_env())
@@ -952,6 +963,58 @@ class TestSessionPane(OrchTestCase):
         status = self.orch("status")
         self.assertEqual(status.returncode, 3)
         self.assertIn(f"session {SESSION}: pane live, not its own", status.stdout)
+
+
+class TestLateReplyToAStart(OrchTestCase):
+    """A start or a respawn that tmux carries out after the loop's time limit for it."""
+
+    # Short, so that the late call passes the limit soon; the double replies after 5 s.
+    tmux_seconds = "2"
+
+    def shown(self, *args):
+        return self.tmux(*args).stdout.strip()
+
+    def test_late_respawn_is_claimed_once_its_pane_runs_with_the_new_id(self):
+        # The respawn after an exit gives no reply in time, but its pane runs with the
+        # new Claude Code ID. The loop then records that ID, so that at the next exit it
+        # respawns the pane again and does not stop over a session it takes for a
+        # stranger's.
+        self.start()
+        tmux_id = self.pane()["id"]
+        (self.home / "tmux-late").touch()
+        self.end_claude()
+        self.until(lambda: len(self.calls()) == 2, what="the late respawn")
+        self.until(self.ready, what="the respawned session's input bar")
+        self.until(lambda: "after the late reply of tmux" in self.log(),
+                   what="the claim of the late respawn")
+        self.assertIn("no reply of tmux to the respawn", self.log())
+        second = self.session_ids()[1]
+        self.assertEqual(self.recorded_ids(), f"{tmux_id} {second}\n")
+        self.end_claude()
+        self.until(lambda: len(self.calls()) == 3, what="the respawn after the next exit")
+        self.assertNotIn("not the loop's own", self.log())
+        self.assertTrue(self.loop_runs())
+
+    def test_late_new_session_gets_its_record_option_and_tee_once_it_runs(self):
+        # The first new-session of the loop gives no reply in time, but its pane runs
+        # with the Claude Code ID that the loop made. Once the loop reads that pane, the
+        # record holds the pane's tmux ID and that Claude Code ID, the pane stays when
+        # it dies, and it feeds the tee; an exit then gets a respawn in the same pane.
+        (self.home / "tmux-late").touch()
+        self.start()
+        self.until(lambda: "after the late reply of tmux" in self.log(),
+                   what="the claim of the late start")
+        self.assertIn("no reply of tmux to the start", self.log())
+        first = self.session_ids()[0]
+        self.assertEqual(self.recorded_ids(), f"{self.pane()['id']} {first}\n")
+        target = f"={SESSION}:"
+        self.assertEqual(self.shown("show-options", "-w", "-v", "-t", target,
+                                    "remain-on-exit"), "on")
+        self.assertEqual(self.shown("display-message", "-p", "-t", target,
+                                    "#{pane_pipe}"), "1")
+        self.end_claude()
+        self.until(lambda: len(self.calls()) == 2, what="the respawn after the exit")
+        self.assertEqual(self.new_sessions(), 1)
 
 
 class TestEventFile(OrchTestCase):
@@ -2586,3 +2649,55 @@ class TestRolloverThroughAWrapper(OrchTestCase):
         self.until(lambda: (self.pane() or {"dead": True})["dead"],
                    what="the end of the wrapper")
         self.assertFalse(wrapper_noted.exists())
+
+
+# The same, but one that also outlives the hangup of its terminal, so that only its own
+# signal ends it, and not the end of a wrapper above it.
+HANGUP_PROOF_NOTER = SIGNAL_NOTER.replace(
+    "time.sleep(120)\n", "signal.signal(signal.SIGHUP, signal.SIG_IGN)\ntime.sleep(120)\n")
+
+
+class TestStopThroughAWrapper(OrchTestCase):
+    """jig orch stop when the pane's process is a shell that runs Claude Code as its
+    child, as the shell of sg does for a member of the session group."""
+
+    def test_claude_below_the_wrapper_has_ended_when_stop_returns(self):
+        # No loop runs, so stop itself ends Claude Code in the loop's own session. The
+        # wrapper notes a SIGTERM of its own in another file; it waits for its child, so
+        # a signal to it alone would leave the child running, and the child ignores the
+        # hangup that the end of the wrapper gives. When stop returns, the child has had
+        # the signal and has ended, the wrapper has had none, and the pane is dead.
+        state = self.reviews / "orch"
+        state.mkdir()
+        claude_id = str(uuid.uuid4())
+        claude_noted, wrapper_noted = self.tmp / "claude-signal", self.tmp / "wrapper-signal"
+        child = subprocess.list2cmdline([sys.executable, "-c", HANGUP_PROOF_NOTER,
+                                         str(claude_noted), "--session-id", claude_id])
+        wrapper = f"trap 'echo SIGTERM > {wrapper_noted}' TERM; {child}; sleep 1"
+        result = self.tmux("new-session", "-d", "-s", SESSION, "-x", "80", "-y", "20",
+                           "exec sh -c " + shlex.quote(wrapper))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # A window option, as the loop sets it, so that the pane stays when it dies.
+        self.tmux("set-option", "-w", "-t", f"={SESSION}:", "remain-on-exit", "on")
+        tmux_id = self.pane()["id"]
+        (state / "session-ids").write_text(f"{tmux_id} {claude_id}\n", encoding="utf-8")
+        orch = load_orch()
+        wrapper_pid = self.pane()["pid"]
+        self.until(lambda: orch.session_process(wrapper_pid, claude_id)
+                   not in (None, wrapper_pid), what="the process below the wrapper")
+        claude_pid = orch.session_process(wrapper_pid, claude_id)
+
+        def end_child():
+            # A stop that failed would leave the child running past the test.
+            if orch.runs_session(claude_pid, claude_id):
+                os.kill(claude_pid, signal.SIGKILL)
+
+        self.addCleanup(end_child)
+        result = self.orch("stop")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Claude Code has ended", result.stdout)
+        self.assertFalse(orch.runs_session(claude_pid, claude_id),
+                         "Claude Code below the wrapper still runs after the stop")
+        self.assertTrue(claude_noted.exists())
+        self.assertFalse(wrapper_noted.exists())
+        self.assertTrue(self.pane()["dead"])

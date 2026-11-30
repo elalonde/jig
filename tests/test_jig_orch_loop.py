@@ -286,6 +286,17 @@ class TestStopLine(LoopCase):
 class TestStopLineInProcess(base.OrchTestCase):
     """The stops whose cause a test sets up inside the loop's own process."""
 
+    def setUp(self):
+        super().setUp()
+        # The loop sets its own handlers for these signals and leaves them set, and
+        # make check runs every test in one process. Without the old handlers back, a
+        # Ctrl-C or the SIGTERM at the time cap of a check would only set a flag on a
+        # loop that has ended, and a test run that hangs later would go on.
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            previous = signal.getsignal(signum)
+            if previous is not None:
+                self.addCleanup(signal.signal, signum, previous)
+
     def loop(self, orch):
         return orch.loop(float(base.POLL), 60.0, 3600.0, 0.1, 60.0, None)
 
