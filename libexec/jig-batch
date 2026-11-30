@@ -28,8 +28,7 @@ impl/log/status.log on origin is "end OK", and a "report: <ID>" commit follows i
 newest "log: <ID>". That lets the orchestrator run the same file again after a stop. A
 row starts only when each ID it depends on reported OK in this run or is closed OK, and
 when no hold file exists. For a row that starts: jig start --expected, jig wait until
-the report commit lands (again after a wait that ends on an unchanged screen, or at a
-unit that waits at its input prompt with a commit that is not pushed), then jig report.
+the report commit lands, then jig report.
 The account and role come from the prompt's first line, and jig start takes the model
 from the prompt and copies the inbox directory beside it. The next row starts only when
 jig report passed and the report says OK. A report of NEEDS SPEC blocks only the rows
@@ -96,7 +95,7 @@ the write fails, a line on stderr says so and the exit code stays. The exit code
   5  a hold
   6  a dialog in the session (jig wait 3)
   7  the timeout of 3x the expected time (jig wait 4)
-  8  the session ended without a report (jig wait 6)
+  8  the unit ended or stopped without a report (jig wait 6, 8 or 9)
   9  the worker account could not be reached (jig wait 7)
  10  jig wait refused (jig wait 1, or any code it does not give)
  11  jig start refused
@@ -109,6 +108,7 @@ the write fails, a line on stderr says so and the exit code stays. The exit code
      count
  16  a pre-check or review row reported OK or was skipped, but origin has no findings
      file for it
+ 17  a fault of the state file (jig wait 10)
 """
 
 import argparse
@@ -141,7 +141,7 @@ helpers = closing.helpers
 
 (DONE, REFUSED, USAGE, NEEDS_ERIC, REPORT_FAILED, HOLD, DIALOG, TIMEOUT, ENDED, UNREACHABLE,
  WAIT_REFUSED, START_REFUSED, CLOSE_REFUSED, ROWS_LEFT, ORIGIN, FINDINGS,
- NO_FINDINGS) = range(17)
+ NO_FINDINGS, STATE_FAULT) = range(18)
 
 # The exit codes of jig wait that stop the batch, with what each means.
 WAIT_STOPS = {
@@ -149,13 +149,13 @@ WAIT_STOPS = {
     4: (TIMEOUT, "the timeout of 3x the expected time"),
     6: (ENDED, "the session ended without a report"),
     7: (UNREACHABLE, "the worker account could not be reached"),
+    # jig wait tells a unit that stopped from one in a long check by the unit's state
+    # file, so a stop with no report is final, with or without a commit not pushed.
+    8: (ENDED, "the unit stopped without a report, with a commit that is not pushed"),
+    9: (ENDED, "the unit stopped without a report"),
+    10: (STATE_FAULT, "a fault of the state file"),
 }
 WAIT_REPORT = 0
-WAIT_NO_CHANGE = 5
-# jig wait gives this code when the unit sits at its input prompt with a commit that is
-# not pushed. A healthy unit shows the same screen while a long check runs as a
-# background command before its push, so the batch waits again instead of stopping.
-WAIT_UNPUSHED = 8
 
 MAX_UNITS = 6
 # A row that reports STOPPED starts again, up to this many starts in one run in all, so
@@ -452,11 +452,9 @@ class Batch:
                     self.close_due()
                     return None
             self.child = None
-            # An unchanged screen is normal during long test runs, so it is not shown.
-            if code != WAIT_NO_CHANGE:
-                output.seek(0)
-                sys.stdout.buffer.write(output.read())
-                sys.stdout.flush()
+            output.seek(0)
+            sys.stdout.buffer.write(output.read())
+            sys.stdout.flush()
         return code
 
     def wait_for(self, row):
@@ -466,13 +464,6 @@ class Batch:
                 continue
             if code == WAIT_REPORT:
                 return
-            if code == WAIT_NO_CHANGE:
-                say(f"no change on the screen of {row.unit}; waiting again")
-                continue
-            if code == WAIT_UNPUSHED:
-                say(f"{row.unit} waits at its input prompt with a commit that is not pushed;"
-                    " waiting again")
-                continue
             stop, reason = WAIT_STOPS.get(code, (WAIT_REFUSED, f"jig wait refused, exit {code}"))
             raise Stop(stop, f"stop: {row.unit}: {reason}")
 

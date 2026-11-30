@@ -33,7 +33,9 @@ Exit codes:
   4  at or above the hard limit, 230000 tokens: exit after the current tool call
   2  no reading (none), or a usage error: go on, and run jig ctx again after the
      next step
-JIG_CTX_SOFT and JIG_CTX_HARD set other limits, in tokens.
+JIG_CTX_SOFT and JIG_CTX_HARD set other limits, in tokens, only for jig ctx in the
+session that runs it. jig wait does not read them: the limits of the units it waits for
+are JIG_UNIT_CTX_SOFT and JIG_UNIT_CTX_HARD (see jig wait).
 """
 
 import argparse

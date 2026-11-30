@@ -251,7 +251,7 @@ class JigNewTest(JigNewCase):
         orchestrator = (dev / "impl/orch/ORCHESTRATOR.md").read_text(encoding="utf-8")
         self.assertIn(f"# as {OWNER} on {HOST}", orchestrator)
         self.assertIn("jig wait demo <ID>", orchestrator)
-        self.assertIn("every 10 minutes", orchestrator)
+        self.assertIn("state file", orchestrator)
         self.assertIn("prefs.md", orchestrator)
         self.assertNotIn("demo", (dev / ".gitignore").read_text(encoding="utf-8"))
         for repo, origin in ((dev, f"github-demo-dev:{GITHUB}/demo-dev.git"),
@@ -357,9 +357,10 @@ class JigNewTest(JigNewCase):
         # the whole output of a wait. The standing prompt must say so, say how to give
         # it new arguments, and say why minutes go into one start only: a restart with
         # the minutes of a unit that has ended makes the watcher exit at once. It must
-        # also say when jig wait ends at a unit that sits at its input prompt with a
-        # commit that is not pushed, and that the orchestrator then reads the report and
-        # escalates instead of waiting on that unit again.
+        # also say that jig wait ends at a unit that stopped with no report, with or
+        # without a commit that is not pushed, that the orchestrator then reads the report
+        # or the progress file and escalates, and that no end comes from a screen with no
+        # change.
         text = self.made_text("impl/orch/ORCHESTRATOR.md")
         for rule in ("`jig orch demo events --next [<unit ID>[:<minutes>] ...]`",
                      "While units run, pass the ID of each running unit as a `<unit ID>`: "
@@ -375,14 +376,16 @@ class JigNewTest(JigNewCase):
                      "with no lock, also when the report of that unit is on origin, so a "
                      "watcher that starts again with `<unit ID>:<minutes>` after the end of "
                      "that unit exits at once with that refusal.",
-                     "- A unit that waits at its input prompt with a commit that is not "
-                     "pushed: `jig wait` ends with its own code and a line that says so, "
-                     "at a check with no screen change, the input bar, no running turn, "
-                     "and a commit in the worker's `-dev` clone or product clone that its "
-                     "upstream does not have. Read its report with "
-                     "`jig cat demo <account> <ID>-report.md`, and escalate; do not start "
-                     "`jig wait` on that unit again."):
+                     "- A unit that stopped with no report and a commit that is not pushed "
+                     "(exit 8): first read its report with "
+                     "`jig cat demo <account> <ID>-report.md`.",
+                     "- A unit that stopped with no report (exit 9): first read its progress "
+                     "file with `jig cat demo <account> <ID>-progress.md`.",
+                     "- A fault of the state file (exit 10)",
+                     "Do not start `jig wait` on a unit again after any of these ends."):
             self.assertIn(rule, text)
+        waiting = text.split("## Waiting on a session")[1].split("## Waiting on another")[0]
+        self.assertNotIn("no change", waiting)
         # The form of the older watcher, one unit ID and one line at the end of a wait,
         # is gone.
         self.assertNotIn("--next [<unit ID>]`", text)
@@ -580,13 +583,11 @@ class JigNewTest(JigNewCase):
 
     def test_standing_prompt_closes_a_reporting_worker_after_one_minute(self):
         # A worker that reported is closed 1 minute after its report, in a batch and
-        # outside one, so no sentence about a close names 10 minutes; the check of a
-        # running worker session keeps its 10 minutes.
+        # outside one, so no sentence about a close names 10 minutes.
         text = self.made_text("impl/orch/ORCHESTRATOR.md")
         for sentence in re.split(r"(?<=[.:]) ", text):
             if "10 minutes" in sentence:
                 self.assertNotIn("close", sentence)
-        self.assertIn("Check each running worker session every 10 minutes", text)
         self.assertEqual(len(re.findall(r"\b1 minute (after|later)", text)), 3, text)
 
     def test_standing_prompt_tells_eric_of_a_loop_that_is_down_or_stopped(self):

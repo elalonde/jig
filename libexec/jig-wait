@@ -4,15 +4,17 @@
 usage: jig wait <project> <ID> [--expected <minutes>]
 
   0  the report commit, "log: <ID>", is on origin/<BRANCH> after the unit's last start
-  3  a dialog: the session's normal input bar is missing for 2 polls in a row
-  4  the timeout: 3x the expected time has passed since the session started
-  5  no change: the screen at a check is the screen at the last check
   6  the tmux session ended, and the report commit is not on origin
   7  the worker account could not be reached by ssh for 3 polls in a row
-  8  unpushed: at a check with no change, the session waits at its input bar with no
-     running turn, and its -dev clone or product clone has a commit on its branch that
-     the upstream of that branch does not have
-  1  a refusal: no conf file, or no lock names a session of <ID>
+  3  a dialog: the state file says dialog, or the session's normal input bar is missing
+     for 2 polls in a row
+  8  the unit stopped with no report, and its -dev clone or product clone has a commit
+     on its branch that the upstream of that branch does not have
+  9  the unit stopped with no report, and every commit is pushed
+ 10  a fault of the state file: hooks did not write, no state file, or the state file
+     does not parse
+  4  the timeout: 3x the expected time has passed since the session started
+  1  a refusal: no conf file, no lock names a session of <ID>, or a bad setting
   2  a usage error
 
 The lock that jig start took names the session, its account and its start; the file
@@ -22,33 +24,51 @@ without it; with no lock for <ID> it refuses and writes nothing, even when the r
 is already on origin. Each poll reads the file again, so a new value from another jig
 wait holds for every wait that already runs; a file that holds no valid value keeps
 the last one. The timeout is always 3x the expected time since the session started,
-so a new wait never restarts it. A check comes every JIG_WAIT_CHECK seconds (600)
-and a poll every JIG_WAIT_POLL seconds (30). The first check compares with the screen
-at the start of this wait. What is kept between checks is a hash of the screen without
-the parts that change by themselves, never its text. On a dialog and on no change the
-screen goes to stdout, except for a session in the spec writer's account: its screen can
-show reference text, so only the end line and a line naming tmux attach are printed.
+so a new wait never restarts it. A poll comes every JIG_WAIT_POLL seconds (30).
 
-The end with code 8 is for a unit that stopped before its last push: it would
-otherwise sit at its prompt, with a screen that never changes, until the timeout. A
-screen with no change alone does not show it, because a long test run shows that
-too, and the input bar alone does not, because the bar stays while a turn runs; so
-the screen as it is must also show no running turn (the test of lib/jig_tmux.py).
-The two clones, ~/ws/src/<project>-dev and ~/ws/src/<project> of the worker account,
-are read through ssh, as the screen is; a clone that is missing or has no upstream
-counts as pushed. The screen is printed as for code 5.
+The state file. jig start writes "starting <time>" to ~/ws/reviews/<project>/<ID>-state
+in the worker account, and Claude Code hooks there (lib/jig_unit_state.py) replace that
+line as the session works: "busy <tool> <time>" while a tool call runs, "busy model
+<time>" while the model works between calls, "idle <time>" when the session ends its
+turn, and "dialog <time>" when it asks a question or for a permission. At each poll jig
+wait reads that file over ssh. A read that fails counts as a poll that ssh did not reach.
+The ends above are tested in the order they are listed, so a report always wins.
+
+A dialog line counts at once, except a line written before this wait began: after a
+person answers a permission dialog the line stays until the tool call ends, so such a
+line counts only when the screen also has no input bar.
+
+A unit has stopped with no report when the file says idle, that line is at least 2
+minutes old, this wait has run for 2 minutes, and no poll of those 2 minutes found a
+process left under Claude Code in the session's pane. A command that the session runs
+in the background is such a process, and its end starts a new turn; no hook writes
+when it ends, so the 2 minutes with no process give the new turn the time to write.
+A process that lives as long as the session, such as a local MCP server, keeps this end
+from coming, and the timeout ends the wait instead. The clones read for code 8 are
+~/ws/src/<project>-dev and ~/ws/src/<project> of the worker account; a clone that is
+missing or has no upstream counts as pushed.
+
+The state file is at fault when it still says starting 2 minutes after the time of
+that line (the hooks did not write), when ssh reaches the account and the file is
+missing, or when it holds no line of the forms above. JIG_WAIT_QUIET sets the 2
+minutes, in seconds (120), for all of these.
 
 At each poll of a live session, jig wait also reads the unit's context readout in the
-worker account, as jig ctx <tmux session> reads it there, with the limits of jig ctx:
-200000 and 230000 tokens, or JIG_CTX_SOFT and JIG_CTX_HARD. The first reading at or
-above the soft limit sends the unit a line, as jig send does, to start no new step; the
-first at or above the hard limit sends a line to stop after its last pushed commit; a
-first reading at both sends only the second. This is the fallback of the unit's own run
-of jig ctx after each step. Each line goes at most once for each start of the unit, also
-with two waits at once: the file <lock>.ctx beside the lock names the start and each
-line sent, and is written before the send. Each line sent, or refused, is one line
-"ctx: ..." in ~/ws/reviews/<project>/orch/events.log. No reading, or no ssh, sends
-nothing; the lines never end the wait or change its exit code.
+worker account, as jig ctx <tmux session> reads it there. The limits are those of the
+unit, not of the session that runs jig wait: JIG_UNIT_CTX_SOFT and JIG_UNIT_CTX_HARD,
+200000 and 230000 tokens by default; JIG_CTX_SOFT and JIG_CTX_HARD do not reach jig wait.
+The first reading at or above the soft limit sends the unit a line, as jig send does, to
+start no new step; the first at or above the hard limit sends a line to stop after its
+last pushed commit; a first reading at both sends only the second. This is the fallback
+of the unit's own run of jig ctx after each step. Each line goes at most once for each
+start of the unit, also with two waits at once: the file <lock>.ctx beside the lock
+names the start and each line sent, and is written before the send. Each line sent, or
+refused, is one line "ctx: ..." in ~/ws/reviews/<project>/orch/events.log. No reading,
+or no ssh, sends nothing; the lines never end the wait or change its exit code.
+
+The screen is read only for the dialog test and to be printed at codes 3, 8, 9 and 10,
+except for a session in the spec writer's account: its screen can show reference text,
+so only the end line and a line naming tmux attach are printed.
 
 That exception holds only while the project's clean room is on: the clean room is the
 setting that keeps reference material away from everyone but the spec writer. The
@@ -59,7 +79,6 @@ no value, a line on stderr says so and the screen stays hidden, as with the clea
 
 import datetime
 import fcntl
-import hashlib
 import importlib.machinery
 import importlib.util
 import os
@@ -75,24 +94,40 @@ sys.path.insert(0, str(ROOT / "lib"))
 import jig_context  # noqa: E402
 import jig_profile  # noqa: E402
 import jig_units  # noqa: E402
-from jig_tmux import (DIALOG_POLLS, INPUT_BARS, has_input_bar, non_blank,  # noqa: E402
-                      running_turn)
+from jig_tmux import DIALOG_POLLS, has_input_bar, non_blank  # noqa: E402
 
-(REPORT, REFUSED, USAGE, DIALOG, TIMEOUT, NO_CHANGE, ENDED, UNREACHABLE,
- UNPUSHED) = 0, 1, 2, 3, 4, 5, 6, 7, 8
+(REPORT, REFUSED, USAGE, DIALOG, TIMEOUT, ENDED, UNREACHABLE, UNPUSHED, STOPPED,
+ STATE_FAULT) = 0, 1, 2, 3, 4, 6, 7, 8, 9, 10
 
 TIMEOUT_FACTOR = 3
 POLL_SECONDS = 30.0
-CHECK_SECONDS = 600.0
+# How long a unit must be idle with nothing left running before it counts as stopped,
+# and how long a starting line may stay before it counts as hooks that never wrote.
+QUIET_SECONDS = 120.0
 # The dialog test (the input bar is missing) is in lib/jig_tmux.py, shared with jig orch.
 UNREACHABLE_POLLS = 3
 SCREEN_LINES = 30
 SCREEN_WIDTH = 200
-
-# What moves by itself: spinner lines, a running count, the status lines, digits.
-MOVING_LINE = re.compile("|".join([r"…", r" run [0-9]", *map(re.escape, INPUT_BARS)]))
-DIGITS = re.compile(r"[0-9]")
 WHOLE_MINUTES = re.compile(r"[0-9]+")
+
+# The settings of the unit's context limits. JIG_CTX_SOFT and JIG_CTX_HARD are the
+# limits of the session that runs jig ctx, often the orchestrator's own, which are lower
+# than a unit's; they reach jig wait through the watcher and jig batch, so jig wait
+# must not read them.
+UNIT_LIMITS = ("JIG_UNIT_CTX_SOFT", "JIG_UNIT_CTX_HARD")
+
+# The state words that a state line can start with, and the number of words of each line.
+STATE_WORDS = {"starting": 2, "busy": 3, "idle": 2, "dialog": 2}
+# The process name of Claude Code, as ps shows it.
+CLAUDE_PROCESS = "claude"
+# Read the state file in the worker account: exit 3 says that it does not exist, so that
+# a missing file is told apart from a read that fails.
+READ_STATE = 'if [ -e "$1" ]; then exec cat -- "$1"; fi; exit 3'
+STATE_MISSING = 3
+# The pane's process, then every process of the account, for the test of a process
+# left under Claude Code.
+READ_PROCESSES = ('tmux display-message -p -t "$1" "#{pane_pid}" && '
+                  'exec ps -e -o pid= -o ppid= -o comm=')
 
 # The context readout is read in the unit's account by the code of lib/jig_context.py,
 # sent there on stdin; a line is sent to the unit as jig send sends one.
@@ -122,12 +157,6 @@ def setting(name, default):
         raise jig_units.Refused(f"refused: setting: {name} must be a positive number of "
                                 f"seconds, not {text}")
     return value
-
-
-def screen_hash(screen):
-    kept = [DIGITS.sub("", line).rstrip() for line in screen.splitlines()
-            if not MOVING_LINE.search(line)]
-    return hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest()
 
 
 def report_landed(conf, unit):
@@ -167,6 +196,96 @@ def unpushed_clone(running):
         if code == 0 and out.strip().isdigit() and int(out.strip()) > 0:
             return clone
     return None
+
+
+def state_path(running):
+    """Return the unit's state file as a path from the worker's home, where ssh starts."""
+    return f"ws/reviews/{running.project}/{running.unit}-state"
+
+
+class State:
+    """One line of the state file: its word, the tool of a busy line, and its time."""
+
+    def __init__(self, word, tool, written):
+        self.word = word
+        self.tool = tool
+        self.written = written
+
+    def age(self):
+        return time.time() - self.written.timestamp()
+
+
+def parse_state(text):
+    """Return the State of the file's text, or None when it holds no line of a known form.
+
+    The file holds exactly one line, ended by a newline or not. The time is a local
+    time with its offset, as date -Iseconds writes it; a time without an offset cannot
+    be compared with the clock of this host, so it does not parse.
+    """
+    line = text[:-1] if text.endswith("\n") else text
+    if "\n" in line or "\r" in line:
+        return None
+    words = line.split(" ")
+    if STATE_WORDS.get(words[0]) != len(words) or not all(words):
+        return None
+    try:
+        written = datetime.datetime.fromisoformat(words[-1])
+    except ValueError:
+        return None
+    if written.tzinfo is None:
+        return None
+    return State(words[0], words[1] if words[0] == "busy" else None, written)
+
+
+def read_state(running):
+    """Return ("read", State or None), ("missing", None) or ("failed", None).
+
+    A State of None is a file that does not parse. A read that fails for any other
+    reason than a missing file, ssh among them, is "failed".
+    """
+    code, out, _ = jig_units.run_remote(running.account,
+                                        ["sh", "-c", READ_STATE, "sh", state_path(running)])
+    if code == 0:
+        return "read", parse_state(out)
+    if code == STATE_MISSING:
+        return "missing", None
+    return "failed", None
+
+
+def process_left(running):
+    """Say whether a process other than Claude Code runs under the session's pane.
+
+    The pane's process is Claude Code itself, or a wrapper that started it; the nearest
+    process named claude under the pane counts as Claude Code. Every other process under
+    the pane is left, for example a command that the session runs in the background,
+    whose end starts a new turn. When the processes cannot be read, the answer is that
+    one is left, so that a failed read never ends the wait.
+    """
+    code, out, _ = jig_units.run_remote(
+        running.account, ["sh", "-c", READ_PROCESSES, "sh", f"={running.session}:"])
+    lines = out.splitlines()
+    if code != 0 or not lines or not lines[0].strip().isdigit():
+        return True
+    pane = int(lines[0])
+    names, children = {}, {}
+    for row in lines[1:]:
+        fields = row.split(None, 2)
+        if len(fields) < 3 or not fields[0].isdigit() or not fields[1].isdigit():
+            continue
+        pid, parent = int(fields[0]), int(fields[1])
+        names[pid] = fields[2].strip()
+        children.setdefault(parent, []).append(pid)
+    if pane not in names:
+        return True
+    # Walk the tree under the pane level by level, so that the nearest claude is found.
+    claude = pane if names[pane] == CLAUDE_PROCESS else None
+    level, below = [pane], []
+    while level:
+        level = [child for pid in level for child in children.get(pid, [])]
+        below.extend(level)
+        if claude is None:
+            claude = next((pid for pid in level if names[pid] == CLAUDE_PROCESS), None)
+    return any(pid != claude for pid in below)
 
 
 def context_tokens(running):
@@ -261,7 +380,8 @@ def announce(project, line):
 
 
 class Wait:
-    def __init__(self, conf, running, limits=(jig_context.SOFT_LIMIT, jig_context.HARD_LIMIT)):
+    def __init__(self, conf, running, limits=(jig_context.SOFT_LIMIT, jig_context.HARD_LIMIT),
+                 quiet=QUIET_SECONDS):
         self.conf = conf
         self.running = running
         # True when the screen must not be printed: a session in the spec account while
@@ -269,6 +389,13 @@ class Wait:
         self.spec = (jig_units.is_spec_account(conf, running.account)
                      and jig_profile.clean_room_on(conf))
         self.began = time.monotonic()
+        # A state line carries whole seconds, so the start is cut to whole seconds too:
+        # a dialog line written in the second this wait began is not older than it.
+        self.began_wall = int(time.time())
+        self.quiet = quiet
+        # The monotonic time of the last poll that found a process left under Claude
+        # Code, or could not tell; None while no poll did.
+        self.last_busy_poll = None
         self.soft, self.hard = limits
         # Once the hard line went to this start, no line can go any more, so the
         # readout is not read again.
@@ -324,55 +451,84 @@ class Wait:
         sys.stdout.flush()
         return code
 
-    def run(self, poll, check):
+    def stopped(self, state):
+        """Say whether the unit stopped with no report: idle for the quiet time, by its
+        line and by every poll of this wait in that time, with no process left."""
+        if state is None or state.word != "idle":
+            return False
+        now = time.monotonic()
+        if process_left(self.running):
+            self.last_busy_poll = now
+            return False
+        if now - self.began < self.quiet or state.age() < self.quiet:
+            return False
+        return self.last_busy_poll is None or now - self.last_busy_poll >= self.quiet
+
+    def state_fault(self, outcome, state):
+        """Return the line of a fault of the state file, or None."""
+        if outcome == "missing":
+            return "no state file"
+        if outcome != "read":
+            return None
+        if state is None:
+            return "the state file does not parse"
+        if state.word == "starting" and state.age() >= self.quiet:
+            return "hooks did not write"
+        return None
+
+    def run(self, poll):
         running = self.running
-        last = None
-        next_check = self.began + check
         no_bar = unreachable = 0
         while True:
             if report_landed(self.conf, running.unit):
                 return self.end(REPORT, "the report commit is on origin")
-            state, screen = capture(running)
-            if state == "unreachable":
-                unreachable += 1
-                if unreachable >= UNREACHABLE_POLLS:
-                    return self.end(UNREACHABLE, f"{running.account} cannot be reached by ssh")
-            elif state == "ended":
+            live, screen = capture(running)
+            outcome, state = read_state(running) if live == "live" else ("failed", None)
+            if live == "ended":
                 if report_landed(self.conf, running.unit):
                     return self.end(REPORT, "the report commit is on origin")
                 return self.end(ENDED, f"session {running.session} ended with no report")
-            else:
-                unreachable = 0
-                no_bar = 0 if has_input_bar(screen) else no_bar + 1
-                if no_bar >= DIALOG_POLLS:
+            # A state file that cannot be read counts as an account that ssh cannot reach.
+            unreachable = unreachable + 1 if outcome == "failed" else 0
+            if unreachable >= UNREACHABLE_POLLS:
+                return self.end(UNREACHABLE, f"{running.account} cannot be reached by ssh, "
+                                             f"or its state file cannot be read")
+            if live == "live":
+                bar = has_input_bar(screen)
+                no_bar = 0 if bar else no_bar + 1
+                if no_bar >= DIALOG_POLLS or self.dialog(state, bar):
                     return self.end(DIALOG, f"a dialog in session {running.session}", screen)
+                if outcome != "read":
+                    # Nothing is known of the processes at this poll, so it must not
+                    # count as a poll with none left.
+                    self.last_busy_poll = time.monotonic()
+                elif self.stopped(state):
+                    clone = unpushed_clone(running)
+                    if clone:
+                        return self.end(UNPUSHED, f"session {running.session} waits at "
+                                                  f"its input prompt with a commit that "
+                                                  f"is not pushed in ~/{clone}", screen)
+                    return self.end(STOPPED, "the unit stopped with no report", screen)
+                fault = self.state_fault(outcome, state)
+                if fault:
+                    return self.end(STATE_FAULT, f"{fault}: ~/{state_path(running)}", screen)
                 self.check_context()
-                digest = screen_hash(screen)
-                if last is None:
-                    last = digest
-                elif time.monotonic() >= next_check:
-                    if digest == last:
-                        # The running-turn test reads the screen as it is, with the
-                        # spinner line that the hash leaves out.
-                        clone = None
-                        if has_input_bar(screen) and not running_turn(screen):
-                            clone = unpushed_clone(running)
-                        if clone:
-                            return self.end(UNPUSHED, f"session {running.session} waits at "
-                                                      f"its input prompt with a commit that "
-                                                      f"is not pushed in ~/{clone}", screen)
-                        return self.end(NO_CHANGE, f"no change in session {running.session} "
-                                                   f"since the last check", screen)
-                    last = digest
-                    next_check = time.monotonic() + check
-                    print(f"jig wait: {running.unit}: check ok after "
-                          f"{round(time.monotonic() - self.began)}s", flush=True)
+            else:
+                self.last_busy_poll = time.monotonic()
             # Another jig wait may have put a new value beside the lock since the last poll.
             running.expected = jig_units.read_expected(running.lock) or running.expected
             if time.time() >= deadline(running):
                 return self.end(TIMEOUT, f"timeout: {TIMEOUT_FACTOR}x {running.expected} "
                                          f"minutes since the start at {running.start.isoformat()}")
             time.sleep(poll)
+
+    def dialog(self, state, bar):
+        """Say whether the state line shows a dialog. A line from before this wait can be
+        the line of a dialog that a person answered while the tool call still runs, so it
+        counts only when the screen agrees."""
+        if state is None or state.word != "dialog":
+            return False
+        return state.written.timestamp() >= self.began_wall or not bar
 
 
 def deadline(running):
@@ -409,9 +565,9 @@ def main(argv):
     project, unit, expected = parsed
     try:
         poll = setting("JIG_WAIT_POLL", POLL_SECONDS)
-        check = setting("JIG_WAIT_CHECK", CHECK_SECONDS)
+        quiet = setting("JIG_WAIT_QUIET", QUIET_SECONDS)
         try:
-            limits = jig_context.limits()
+            limits = jig_context.limits(UNIT_LIMITS)
         except ValueError as error:
             raise jig_units.Refused(f"refused: setting: {error}") from None
         conf = jig_units.read_conf(project)
@@ -440,7 +596,7 @@ def main(argv):
     except jig_units.Refused as error:
         print(f"jig wait: {error}", file=sys.stderr)
         return REFUSED
-    return Wait(conf, running, limits).run(poll, check)
+    return Wait(conf, running, limits, quiet).run(poll)
 
 
 if __name__ == "__main__":

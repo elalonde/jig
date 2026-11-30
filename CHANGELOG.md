@@ -5,6 +5,88 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.12
+
+What changed: the state of a unit now comes from Claude Code hooks, and `jig
+wait` compares no screens. `jig start` writes `starting <time>` to the unit's
+state file, `~/ws/reviews/<project>/<ID>-state` in the worker account, and
+passes its path to Claude Code as `JIG_UNIT_STATE`. The hooks of
+`lib/jig_unit_state.py`, on 7 events, replace that line with `busy <tool>
+<time>`, `busy model <time>`, `idle <time>` or `dialog <time>`. `jig start`
+refuses with the failure kind `settings` when the worker's
+`~/.claude/settings.json` lacks a hook of jig, and names each missing event
+and the `jig upgrade` that writes them. `jig new-account` and `jig upgrade
+<project> <version>` write the hooks and keep every other key and hook.
+
+`jig wait` reads the state file at each poll and ends, in this order: the
+report on origin (exit 0), the session end (6), an account that ssh does not
+reach, or a state file that cannot be read, for 3 polls (7), a dialog by the
+state file or by a missing input bar at 2 polls (3), a unit idle for 2 minutes
+with no process left under Claude Code, with a commit that is not pushed (8)
+or without one (9, new), a fault of the state file (10, new: hooks did not
+write, no state file, or the state file does not parse), and the timeout (4).
+A busy unit, also in a long check that prints nothing, does not end it. The
+screen check every 10 minutes, its setting `JIG_WAIT_CHECK` and exit 5 are
+gone. `JIG_WAIT_QUIET` sets the 2 minutes, for tests. The limits of a waited
+unit's context come from `JIG_UNIT_CTX_SOFT` and `JIG_UNIT_CTX_HARD`, 200000
+and 230000 by default; `JIG_CTX_SOFT` and `JIG_CTX_HARD` set only `jig ctx`.
+`jig batch` stops at exits 8 and 9 of `jig wait` with its exit 8, and at exit
+10 with its new exit 17; it no longer waits again at exit 8 or 5. The part
+"Waiting on a session" of the `ORCHESTRATOR.md` template of `jig new` names
+these ends and the act at each.
+
+Files and formats: new file `lib/jig_unit_state.py`. Changed files:
+`libexec/jig-start`, `libexec/jig-start-worker`, `libexec/jig-new-account`,
+`libexec/jig-new`, `libexec/jig-upgrade`, `libexec/jig-wait`,
+`libexec/jig-batch`, `lib/jig_context.py`, the usage text of `libexec/jig-ctx`,
+`templates/new/dev/impl/orch/ORCHESTRATOR.md`, and the tests of these tools.
+New format: the state file, one line. `~/.claude/settings.json` of each role
+account gains the hooks of jig. The exit codes of `jig wait` (5 gone; 9 and 10
+new) and of `jig batch` (17 new; 8 also for exits 8 and 9 of `jig wait`)
+change. The ledger, the trace and the conf file are unchanged.
+
+Migration: a host and its projects move from 0.10.11 to 0.10.12 in this order.
+A host still on 0.10.10 or older first takes the migrations of the versions
+between. `jig start` of 0.10.12 refuses a worker account with no hooks, so each
+project gets its hooks at its upgrade, before its next unit.
+
+1. At a batch boundary of jig, as the orchestrator account, run `jig upgrade
+   0.10.12`. It installs 0.10.12 under `/opt/jig/0.10.12/` and points
+   `/opt/jig/current` to it.
+2. Then run `jig upgrade jig 0.10.12`. It runs from 0.10.12, sets
+   `JIG_VERSION` of jig and writes the hooks into each role account of jig.
+   Two commands are needed because `jig upgrade` runs from `current`, and the
+   `jig upgrade` of 0.10.11 writes no hooks.
+3. Tell the orchestrator of each other running project. Each runs `jig
+   upgrade <project> 0.10.12` at a batch boundary of its own project, since
+   the command refuses while a lock of the project exists. `current` is then
+   0.10.12, so one command is enough. A shared account gets the hooks once; a
+   second write adds no copy.
+4. Check: the first unit of each project after its upgrade starts with no
+   refusal for a missing hook, and its state file holds a line other than
+   `starting` within 2 minutes. The orchestrator of that project reads it with
+   `jig cat <project> <account> <ID>-state`.
+5. Each orchestrator drops the prefix `JIG_CTX_SOFT=200000
+   JIG_CTX_HARD=230000` in front of its watcher and of `jig batch`: `jig wait`
+   no longer reads these settings.
+6. Each orchestrator puts the text of the part "Waiting on a session" of the
+   template into its own `ORCHESTRATOR.md`, because `jig upgrade` does not
+   change the files of a project's `-dev` repo: the ends of 0.10.12 and the
+   escalation at each, and no screen with no change.
+7. Each orchestrator runs no `jig wait` again after an end at a unit with no
+   report (exit 8 or 9); it escalates.
+
+The loops need no restart: the change is in `jig wait`, `jig start` and `jig
+batch`, which the dispatcher runs from the pinned version.
+
+Requested by: Eric, 2026-11-30, who approved this design, after about 37 wakes
+a day of the orchestrators from a `jig wait` that ended on a screen with no
+change at a unit that was not stuck; and the orchestrator's backlog, for the
+unit limits, after units got false context lines at the orchestrator's own
+limits.
+
+Units: 0 minor, 2 patch
+
 ## 0.10.11
 
 What changed: `jig orch <project> stop` ends the Claude Code process below

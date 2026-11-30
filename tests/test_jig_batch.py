@@ -267,32 +267,6 @@ class BatchRunTest(BatchCase):
         self.assertTrue(missing.is_dir())
         self.assertFalse((missing / "jig").exists())
 
-    def test_an_unchanged_screen_runs_jig_wait_again_without_showing_the_screen(self):
-        # Two waits end with no change on the screen; the third sees the report. The
-        # batch goes on and does not print the unchanged screens.
-        self.control("codes/wait-u1", "5 5 0")
-        result = self.batch(self.row("u1"))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.calls(), ["start u1", "wait u1", "wait u1", "wait u1",
-                                        "report u1", "close u1"])
-        self.assertEqual(result.stdout.count("no change on the screen of u1"), 2)
-        self.assertNotIn("screen of u1 after exit", result.stdout)
-
-    def test_a_unit_at_its_prompt_with_a_commit_not_pushed_is_waited_for_again(self):
-        # The first wait on u1 ends because u1 sits at its input prompt with a commit that
-        # is not pushed, as a healthy unit does while a long check runs in the background;
-        # the second wait sees the report. The batch does not stop: it shows what jig wait
-        # printed, says that it waits again, and starts u2 after u1 reported.
-        self.control("codes/wait-u1", "8 0")
-        result = self.batch(self.row("u1"), self.row("u2"))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.calls(), ["start u1", "wait u1", "wait u1", "report u1",
-                                        "close u1"] + self.one_unit("u2"))
-        self.assertIn("screen of u1 after exit 8", result.stdout)
-        self.assertEqual(result.stdout.count(
-            "u1 waits at its input prompt with a commit that is not pushed; waiting again"), 1)
-        self.assertNotIn("stop:", result.stdout)
-
 
 class BatchStopTest(BatchCase):
 
@@ -360,6 +334,28 @@ class BatchStopTest(BatchCase):
 
     def test_an_unreachable_account_stops_the_batch(self):
         self.check_wait_stop(7, 9, "the worker account could not be reached")
+
+    def test_a_unit_that_stopped_with_a_commit_not_pushed_stops_the_batch(self):
+        # The state file told jig wait that the unit is idle with nothing left running,
+        # so the batch does not wait again, and shows what jig wait printed.
+        result = self.check_wait_stop(8, 8, "the unit stopped without a report, with a "
+                                            "commit that is not pushed")
+        self.assertIn("screen of u1 after exit 8", result.stdout)
+
+    def test_a_unit_that_stopped_with_no_report_stops_the_batch(self):
+        result = self.check_wait_stop(9, 8, "the unit stopped without a report")
+        self.assertIn("screen of u1 after exit 9", result.stdout)
+
+    def test_a_fault_of_the_state_file_stops_the_batch_with_its_own_code(self):
+        result = self.check_wait_stop(10, 17, "a fault of the state file")
+        self.assertIn("screen of u1 after exit 10", result.stdout)
+
+    def test_help_names_the_stops_on_the_state_of_a_unit(self):
+        result = run([self.tree / "libexec" / "jig-batch", "--help"], env=self.base_env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("  8  the unit ended or stopped without a report (jig wait 6, 8 or 9)",
+                      result.stdout)
+        self.assertIn(" 17  a fault of the state file (jig wait 10)", result.stdout)
 
     def test_a_refusal_by_jig_wait_stops_the_batch(self):
         self.check_wait_stop(1, 10, "jig wait refused, exit 1")
@@ -887,13 +883,18 @@ class BatchExpectedTest(BatchCase):
     """The tree holds the real jig wait in place of its double, so the batch waits on a
     lock in the lock directory and polls the fixture screen, as it does for a unit."""
 
-    # Short polls, and a screen check that never comes during a test.
-    FAST_WAIT = {"JIG_WAIT_POLL": "0.05", "JIG_WAIT_CHECK": "600"}
+    # Short polls.
+    FAST_WAIT = {"JIG_WAIT_POLL": "0.05"}
 
     def setUp(self):
         super().setUp()
         shutil.copy(ROOT / "libexec" / "jig-wait", self.tree / "libexec" / "jig-wait")
         self.set_screen("implementer", NORMAL_SCREEN)
+        # The state file that the hooks keep while a tool call runs, so the wait waits on.
+        state = self.account("implementer") / "ws" / "reviews" / "jig" / "u1-state"
+        state.parent.mkdir(parents=True)
+        now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+        state.write_text(f"busy Bash {now}\n", encoding="utf-8")
 
     def lock_started(self, seconds_ago, expected):
         start = datetime.datetime.now().astimezone() - datetime.timedelta(seconds=seconds_ago)

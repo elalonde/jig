@@ -24,7 +24,8 @@ import time
 DEFAULT_DIR = "/run/jig/ctx"
 
 # The limits in tokens, for every session: at the soft one a session starts no new
-# step, at the hard one it stops. JIG_CTX_SOFT and JIG_CTX_HARD set others.
+# step, at the hard one it stops. JIG_CTX_SOFT and JIG_CTX_HARD set others for jig ctx,
+# JIG_UNIT_CTX_SOFT and JIG_UNIT_CTX_HARD for jig wait.
 SOFT_LIMIT = 200000
 HARD_LIMIT = 230000
 
@@ -57,14 +58,18 @@ def context_dir():
     return pathlib.Path(os.environ.get("JIG_CTX_DIR") or DEFAULT_DIR)
 
 
-def limits():
+def limits(names=("JIG_CTX_SOFT", "JIG_CTX_HARD")):
     """Return the soft and the hard limit, from the environment or the defaults.
+
+    names are the two settings to read, soft first. jig ctx reads its own; jig wait
+    reads two others, because the limits of the session that waits are not the limits
+    of the unit it waits for.
 
     A value that is not a whole number raises ValueError with a message that names it,
     so that a typing error does not quietly fall back to the default.
     """
     found = []
-    for name, default in (("JIG_CTX_SOFT", SOFT_LIMIT), ("JIG_CTX_HARD", HARD_LIMIT)):
+    for name, default in zip(names, (SOFT_LIMIT, HARD_LIMIT)):
         value = os.environ.get(name)
         if value and not value.isdigit():
             raise ValueError(f"{name} must be a whole number of tokens, not {value!r}")

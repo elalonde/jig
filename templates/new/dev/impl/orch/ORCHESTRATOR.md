@@ -143,28 +143,33 @@ never alone. In `updates.log` the first line of each entry starts with
 
 ## Waiting on a session
 
-Check each running worker session every 10 minutes, by machine:
+Wait on each running worker session by machine:
 `jig wait @PROJECT@ <ID>`, which your watcher runs when you pass it the unit
-ID (Session rules, below). It uses no model and costs no tokens. It ends when
-the report commit reaches origin, the session ends, the screen shows no
-change, a dialog shows, or 3 times the expected duration passes. Its end at
-the report gives no line, because the line `report: <ID> <status>` wakes you;
+ID (Session rules, below). It uses no model and costs no tokens. It reads the
+unit's state file, which hooks of Claude Code in the worker account write, and
+compares no screens. It ends when the report commit reaches origin, the
+session ends, a dialog shows, the unit stopped with no report, the state file
+is at fault, or 3 times the expected duration passes. A unit that is busy,
+also in a long check that prints nothing, does not end it. Its end at the
+report gives no line, because the line `report: <ID> <status>` wakes you;
 each other end gives the whole output of the wait, then the line
 `jig wait <ID> exit <code>: <last line>`.
 
-- A screen with no change: start the watcher with the unit ID again, or
-  escalate. It is not by itself an escalation.
+Each end other than the report and the session end is an escalation:
+
+- A dialog (exit 3) or the timeout (exit 4).
+- A unit that stopped with no report and a commit that is not pushed (exit 8):
+  first read its report with `jig cat @PROJECT@ <account> <ID>-report.md`.
+- A unit that stopped with no report (exit 9): first read its progress file
+  with `jig cat @PROJECT@ <account> <ID>-progress.md`.
+- A fault of the state file (exit 10): the hooks did not write, the file is
+  missing, or it does not parse. The line names which.
+
+Do not start `jig wait` on a unit again after any of these ends.
+
 - With the clean room on, a session in the @SPEC@ account: `jig wait` prints
-  no screen, because that screen can show reference text. At a screen with no
-  change, start the watcher with the unit ID once more; when that wait also
-  ends with no change, escalate.
-- A dialog, or a timeout, is an escalation.
-- A unit that waits at its input prompt with a commit that is not pushed:
-  `jig wait` ends with its own code and a line that says so, at a check with
-  no screen change, the input bar, no running turn, and a commit in the
-  worker's `-dev` clone or product clone that its upstream does not have.
-  Read its report with `jig cat @PROJECT@ <account> <ID>-report.md`, and
-  escalate; do not start `jig wait` on that unit again.
+  no screen, because that screen can show reference text, and prints a line
+  that names `tmux attach` instead.
 
 ## Waiting on another project
 
@@ -253,8 +258,9 @@ validation passed. It closes the reporting worker with `jig close` before the
 next start in the same account, and otherwise 1 minute after the report.
 Every report commit also wakes you: the supervisor appends
 `report: <ID> <status>` to the event file, and your watcher prints it. In a batch, pass the
-running unit's ID to the watcher, which runs `jig wait` on it; an end with no change does not
-stop `jig batch`. A rerun of the
+running unit's ID to the watcher, which runs `jig wait` on it; `jig batch`
+stops at a unit that stopped with no report (its exit 8) and at a fault of the
+state file (its exit 17), as at the other ends of `jig wait`. A rerun of the
 same file skips the rows that are closed OK already.
 
 - Pre-check rows: a pre-check unit is a read-only session that checks a unit's

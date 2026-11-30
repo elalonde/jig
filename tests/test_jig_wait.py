@@ -7,7 +7,7 @@ import unittest
 
 from tests.support import NO_CLEAN_ROOM, ROOT
 from tests.test_jig_ctx import context_file
-from tests.units_support import DIALOG_SCREEN, NORMAL_SCREEN, UnitsTestCase
+from tests.units_support import DIALOG_SCREEN, NORMAL_SCREEN, TMUX_DOUBLE, UnitsTestCase
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -23,23 +23,17 @@ MODE_BARS = (
 )
 RULE = "─" * 40
 
-# Short settings: a check every 0.4 s and a poll every 0.05 s.
-FAST = {"JIG_WAIT_POLL": "0.05", "JIG_WAIT_CHECK": "0.4"}
-# A check that never comes during a test, for the ends that must come before it.
-NO_CHECK = {"JIG_WAIT_POLL": "0.05", "JIG_WAIT_CHECK": "600"}
+# A poll every 0.05 s.
+FAST = {"JIG_WAIT_POLL": "0.05"}
 
-(REPORT, REFUSED, USAGE, DIALOG, TIMEOUT, NO_CHANGE, ENDED, UNREACHABLE,
- UNPUSHED) = 0, 1, 2, 3, 4, 5, 6, 7, 8
+(REPORT, REFUSED, USAGE, DIALOG, TIMEOUT, ENDED, UNREACHABLE, UNPUSHED, STOPPED,
+ STATE_FAULT) = 0, 1, 2, 3, 4, 6, 7, 8, 9, 10
+EXIT_CODES = (REPORT, REFUSED, USAGE, DIALOG, TIMEOUT, ENDED, UNREACHABLE, UNPUSHED, STOPPED,
+              STATE_FAULT)
 
 # A screen that differs at every capture, in its letters.
 CHANGING_SCREEN = """printf '● step %s\\n' "$(printf 'x%.0s' $(seq 1 "$1"))"
 printf '> \\n  ⏵⏵ auto mode on (shift+tab to cycle)\\n'
-"""
-
-# A screen whose only changes are digits, a spinner line and the line under the bar.
-SELF_MOVING_SCREEN = """printf '● Running the tests, %s passed\\n' "$1"
-printf '✻ Thinking… (%ss · esc to interrupt)\\n' "$1"
-printf '> \\n  ⏵⏵ auto mode on · ctx %sk\\n' "$1"
 """
 
 # The bar is missing for one capture only, as when a pasted text hides it.
@@ -47,8 +41,57 @@ PASTE_THEN_NORMAL = """if [ "$1" = 1 ]; then printf '[Pasted text #1 +40 lines]\
 else printf '● working %s\\n> \\n  ⏵⏵ auto mode on\\n' "$(printf 'y%.0s' $(seq 1 "$1"))"; fi
 """
 
+# The tmux double of tests/units_support.py, which also gives the process of the pane:
+# 100, the process that the ps double lists as Claude Code.
+WAIT_TMUX_DOUBLE = TMUX_DOUBLE.replace(
+    "    capture-pane) screen ;;", "    display-message) echo 100 ;;\n    capture-pane) screen ;;")
 
-class JigWaitTest(UnitsTestCase):
+# Stands in for ps -e -o pid= -o ppid= -o comm= in a worker account: the rows come from
+# processes.sh, given the count of the call, or else Claude Code alone in the pane.
+PS_DOUBLE = """#!/bin/bash
+n=$(( $(cat "$HOME/ps-calls" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$HOME/ps-calls"
+if [ -f "$HOME/processes.sh" ]; then bash "$HOME/processes.sh" "$n"
+else echo "100 1 claude"; fi
+"""
+
+# Claude Code in the pane, with a command that it runs in the background.
+WITH_CHILD = 'echo "100 1 claude"; echo "200 100 bash"\n'
+
+
+def stamp(seconds_ago=0):
+    """Return a state line's time, seconds_ago before now, as date -Iseconds writes it."""
+    moment = datetime.datetime.now().astimezone() - datetime.timedelta(seconds=seconds_ago)
+    return moment.isoformat(timespec="seconds")
+
+
+class WaitCase(UnitsTestCase):
+    """Worker homes in which each lock comes with a state file that says busy, as the
+    hooks write it while a tool call runs, so that only a test of the state file sees
+    another state."""
+
+    def setUp(self):
+        super().setUp()
+        self.script("tmux", WAIT_TMUX_DOUBLE)
+        self.script("ps", PS_DOUBLE)
+
+    def write_lock(self, account="implementer", session="jig-impl-demo", **values):
+        start = super().write_lock(account, session, **values)
+        unit = session.rsplit("-", 1)[1]
+        if not self.state_file(account, unit).exists():
+            self.set_state(account, f"busy Bash {stamp()}", unit)
+        return start
+
+    def state_file(self, account="implementer", unit="demo"):
+        return self.account(account) / "ws" / "reviews" / "jig" / f"{unit}-state"
+
+    def set_state(self, account, text, unit="demo"):
+        path = self.state_file(account, unit)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+
+class JigWaitTest(WaitCase):
 
     def wait(self, settings=FAST, unit="demo"):
         began = time.monotonic()
@@ -60,7 +103,7 @@ class JigWaitTest(UnitsTestCase):
         self.set_screen("implementer", NORMAL_SCREEN)
         self.push_subject("status: demo start")
         self.push_subject("log: demo")
-        result, _ = self.wait(NO_CHECK)
+        result, _ = self.wait(FAST)
         self.assertEqual(result.returncode, REPORT, result.stdout + result.stderr)
         self.assertIn("report commit", result.stdout)
 
@@ -71,7 +114,7 @@ class JigWaitTest(UnitsTestCase):
         self.set_screen_script("implementer", CHANGING_SCREEN + (
             f'[ "$1" = 4 ] && git -C {self.seed} commit -q --no-verify --allow-empty '
             f'-m "log: demo" && git -C {self.seed} push -q origin master; true\n'))
-        result, _ = self.wait(NO_CHECK)
+        result, _ = self.wait(FAST)
         self.assertEqual(result.returncode, REPORT, result.stdout + result.stderr)
 
     def test_wait_does_not_take_a_report_from_before_the_last_start(self):
@@ -80,14 +123,14 @@ class JigWaitTest(UnitsTestCase):
         self.end_session_after("implementer", 3)
         self.push_subject("log: demo")
         self.push_subject("status: demo start")
-        result, _ = self.wait(NO_CHECK)
+        result, _ = self.wait(FAST)
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_wait_ends_on_session_end(self):
         self.write_lock()
         self.set_screen_script("implementer", CHANGING_SCREEN)
         self.end_session_after("implementer", 3)
-        result, _ = self.wait(NO_CHECK)
+        result, _ = self.wait(FAST)
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
         self.assertIn("ended", result.stdout)
 
@@ -95,7 +138,7 @@ class JigWaitTest(UnitsTestCase):
         started = datetime.datetime.now().astimezone() - datetime.timedelta(minutes=4)
         self.write_lock(start=started, expected=1)
         self.set_screen_script("implementer", CHANGING_SCREEN)
-        result, _ = self.wait(NO_CHECK)
+        result, _ = self.wait(FAST)
         self.assertEqual(result.returncode, TIMEOUT, result.stdout + result.stderr)
         self.assertIn("timeout", result.stdout)
 
@@ -104,13 +147,13 @@ class JigWaitTest(UnitsTestCase):
         self.write_lock(start=started, expected=1)
         self.set_screen_script("implementer", CHANGING_SCREEN)
         self.end_session_after("implementer", 4)
-        result, _ = self.wait(NO_CHECK)
+        result, _ = self.wait(FAST)
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_wait_reports_a_dialog_at_once(self):
         self.write_lock()
         self.set_screen("implementer", DIALOG_SCREEN)
-        result, elapsed = self.wait(NO_CHECK)
+        result, elapsed = self.wait(FAST)
         self.assertEqual(result.returncode, DIALOG, result.stdout + result.stderr)
         self.assertLess(elapsed, 30)
         self.assertIn("Do you want to proceed?", result.stdout)
@@ -124,7 +167,7 @@ class JigWaitTest(UnitsTestCase):
                 self.set_screen("implementer", f"● Running the tests\n\n{RULE}\n>\n{RULE}\n{bar}\n")
                 # Four polls in which a missing bar would have been a dialog, then the end.
                 self.end_session_after("implementer", 6)
-                result, _ = self.wait(NO_CHECK)
+                result, _ = self.wait(FAST)
                 self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_dialog_test_finds_each_bar_and_no_bar_on_a_dialog(self):
@@ -137,43 +180,23 @@ class JigWaitTest(UnitsTestCase):
         self.write_lock()
         self.set_screen_script("implementer", PASTE_THEN_NORMAL)
         self.end_session_after("implementer", 5)
-        result, _ = self.wait(NO_CHECK)
+        result, _ = self.wait(FAST)
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
-
-    def test_wait_ends_on_a_screen_with_no_change(self):
-        self.write_lock()
-        self.set_screen("implementer", NORMAL_SCREEN)
-        result, _ = self.wait()
-        self.assertEqual(result.returncode, NO_CHANGE, result.stdout + result.stderr)
-        self.assertIn("Running the tests", result.stdout)
-
-    def test_wait_does_not_end_on_a_screen_that_changes(self):
-        self.write_lock()
-        self.set_screen_script("implementer", CHANGING_SCREEN)
-        # About 2 s of polls: several checks pass before the session ends.
-        self.end_session_after("implementer", 40)
-        result, _ = self.wait()
-        self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
-        self.assertIn("check ok", result.stdout)
-
-    def test_wait_leaves_out_digits_spinner_lines_and_the_bar_line(self):
-        self.write_lock()
-        self.set_screen_script("implementer", SELF_MOVING_SCREEN)
-        result, _ = self.wait()
-        self.assertEqual(result.returncode, NO_CHANGE, result.stdout + result.stderr)
 
     def test_wait_prints_no_screen_for_the_specwriter_account(self):
         self.write_lock(account="specwriter", session="jig-spec-demo")
         self.set_screen("specwriter", "REFERENCE TEXT\n" + NORMAL_SCREEN)
+        # A state file that does not parse ends the wait with the screen.
+        self.set_state("specwriter", "not a state line\n")
         result, _ = self.wait()
-        self.assertEqual(result.returncode, NO_CHANGE, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
         self.assertNotIn("REFERENCE TEXT", result.stdout + result.stderr)
         self.assertIn("tmux attach -t jig-spec-demo", result.stdout)
 
     def test_wait_prints_no_dialog_screen_for_the_specwriter_account(self):
         self.write_lock(account="specwriter", session="jig-rev-demo")
         self.set_screen("specwriter", "REFERENCE TEXT\n" + DIALOG_SCREEN)
-        result, _ = self.wait(NO_CHECK)
+        result, _ = self.wait(FAST)
         self.assertEqual(result.returncode, DIALOG, result.stdout + result.stderr)
         self.assertNotIn("REFERENCE TEXT", result.stdout + result.stderr)
         self.assertNotIn("proceed", result.stdout + result.stderr)
@@ -183,16 +206,20 @@ class JigWaitTest(UnitsTestCase):
         self.write_conf("jig", SPEC_ACCOUNT="writer2")
         self.write_lock(account="writer2", session="jig-spec-demo")
         self.set_screen("writer2", "REFERENCE TEXT\n" + NORMAL_SCREEN)
+        # A state file that does not parse ends the wait with the screen.
+        self.set_state("writer2", "not a state line\n")
         result, _ = self.wait()
-        self.assertEqual(result.returncode, NO_CHANGE, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
         self.assertNotIn("REFERENCE TEXT", result.stdout + result.stderr)
 
     def test_wait_prints_no_screen_for_the_specwriter_account_with_the_clean_room_on(self):
         self.set_profile("clean room: on")
         self.write_lock(account="specwriter", session="jig-spec-demo")
         self.set_screen("specwriter", "REFERENCE TEXT\n" + NORMAL_SCREEN)
+        # A state file that does not parse ends the wait with the screen.
+        self.set_state("specwriter", "not a state line\n")
         result, _ = self.wait()
-        self.assertEqual(result.returncode, NO_CHANGE, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
         self.assertNotIn("REFERENCE TEXT", result.stdout + result.stderr)
         self.assertIn("tmux attach -t jig-spec-demo", result.stdout)
         self.assertEqual(result.stderr, "")
@@ -201,8 +228,10 @@ class JigWaitTest(UnitsTestCase):
         self.set_profile("clean room: off")
         self.write_lock(account="specwriter", session="jig-spec-demo")
         self.set_screen("specwriter", "REFERENCE TEXT\n" + NORMAL_SCREEN)
+        # A state file that does not parse ends the wait with the screen.
+        self.set_state("specwriter", "not a state line\n")
         result, _ = self.wait()
-        self.assertEqual(result.returncode, NO_CHANGE, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
         self.assertIn("REFERENCE TEXT", result.stdout)
         self.assertNotIn("tmux attach", result.stdout)
         self.assertEqual(result.stderr, "")
@@ -215,8 +244,10 @@ class JigWaitTest(UnitsTestCase):
                     self.set_profile(*lines)
                 self.write_lock(account="specwriter", session="jig-spec-demo")
                 self.set_screen("specwriter", "REFERENCE TEXT\n" + NORMAL_SCREEN)
+                # A state file that does not parse ends the wait with the screen.
+                self.set_state("specwriter", "not a state line\n")
                 result, _ = self.wait()
-                self.assertEqual(result.returncode, NO_CHANGE, result.stdout + result.stderr)
+                self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
                 self.assertNotIn("REFERENCE TEXT", result.stdout + result.stderr)
                 self.assertIn("tmux attach -t jig-spec-demo", result.stdout)
                 self.assertEqual(result.stderr.splitlines(), [NO_CLEAN_ROOM])
@@ -224,40 +255,43 @@ class JigWaitTest(UnitsTestCase):
     def test_wait_reads_no_profile_for_a_session_in_another_account(self):
         self.write_lock()
         self.set_screen("implementer", "REFERENCE TEXT\n" + NORMAL_SCREEN)
+        # A state file that does not parse ends the wait with the screen.
+        self.set_state("implementer", "not a state line\n")
         result, _ = self.wait()
-        self.assertEqual(result.returncode, NO_CHANGE, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
         self.assertIn("REFERENCE TEXT", result.stdout)
         self.assertEqual(result.stderr, "")
 
     def test_wait_reaches_the_lock_account_by_ssh(self):
         self.write_lock()
         self.set_screen("implementer", DIALOG_SCREEN)
-        self.wait(NO_CHECK)
+        self.wait(FAST)
         self.assertEqual(set(self.ssh_targets()), {"implementer@localhost"})
 
     def test_wait_ends_when_the_account_cannot_be_reached(self):
         self.write_lock()
         (self.fake / "ssh-fails").write_text("", encoding="utf-8")
-        result, _ = self.wait(NO_CHECK)
+        result, _ = self.wait(FAST)
         self.assertEqual(result.returncode, UNREACHABLE, result.stdout + result.stderr)
 
     def test_wait_refuses_without_a_lock_for_the_unit(self):
         self.write_lock(session="jig-impl-other")
-        result, _ = self.wait(NO_CHECK)
+        result, _ = self.wait(FAST)
         self.assertEqual(result.returncode, REFUSED, result.stdout + result.stderr)
         self.assertIn("no lock", result.stderr)
 
     def test_wait_without_a_lock_ends_on_a_report_already_on_origin(self):
         self.push_subject("log: demo")
-        result, _ = self.wait(NO_CHECK)
+        result, _ = self.wait(FAST)
         self.assertEqual(result.returncode, REPORT, result.stdout + result.stderr)
 
     def test_wait_usage_names_every_exit_code(self):
         result = self.tool("wait", "jig")
         self.assertEqual(result.returncode, USAGE)
         self.assertIn("usage: jig wait <project> <ID> [--expected <minutes>]", result.stderr)
-        for code in range(9):
-            self.assertRegex(result.stderr, rf"(?m)^  {code}  ")
+        for code in EXIT_CODES:
+            self.assertRegex(result.stderr, rf"(?m)^ *{code}  ")
+        self.assertNotRegex(result.stderr, r"(?m)^ *5  ")
 
     def test_wait_refuses_a_setting_that_is_not_a_positive_number(self):
         self.write_lock()
@@ -266,43 +300,99 @@ class JigWaitTest(UnitsTestCase):
 
 
 
-class WaitUnpushedTest(UnitsTestCase):
-    """The end of a wait on a unit that waits at its prompt with a commit not pushed.
+class WaitStateTest(WaitCase):
+    """The ends of a wait that come from the unit's state file.
 
     The worker account holds the two clones of the project beside each other, cloned
-    from the fixture origin; a test adds a commit to one of them and does not push it.
+    from the fixture origin, for the test of a commit that is not pushed. The pane's
+    process is Claude Code, and the ps double lists what each test gives it. The quiet
+    time, 2 minutes in use, is a fraction of a second here, except where a test sets a
+    line's time against the 2 minutes themselves.
     """
 
-    # A check every 0.2 s and a poll every 0.02 s.
-    QUICK = {"JIG_WAIT_POLL": "0.02", "JIG_WAIT_CHECK": "0.2"}
-    # A turn at work: the spinner line just above the input box.
-    RUNNING_SCREEN = NORMAL_SCREEN.replace(
-        "● Running the tests\n", "● Running the tests\n✽ Ruminating… (18s · ↓ 1.2k tokens)\n")
+    QUIET = 0.3
 
     def setUp(self):
         super().setUp()
         self.write_lock()
+        self.set_screen("implementer", NORMAL_SCREEN)
         src = self.account("implementer") / "ws" / "src"
         src.mkdir(parents=True)
         self.clones = {name: src / name for name in ("jig-dev", "jig")}
         for path in self.clones.values():
             self.ok(["git", "clone", "-q", "-b", "master", self.origin, path])
 
-    def commit_in(self, name):
-        self.ok(["git", "-C", self.clones[name], "commit", "-q", "--no-verify",
-                 "--allow-empty", "-m", "a report that is not pushed"])
+    def state(self, text):
+        self.set_state("implementer", text + "\n")
 
-    def wait(self):
-        return self.tool("wait", "jig", "demo", **self.QUICK)
+    def processes(self, script):
+        (self.account("implementer") / "processes.sh").write_text(script, encoding="utf-8")
 
-    def test_unchanged_screen_at_the_bar_with_an_unpushed_commit_ends_with_its_own_code(self):
-        # The same screen at the check, the input bar and no running turn: an unpushed
-        # commit in either clone ends the wait with code 8, its line and the screen.
+    def wait(self, quiet=QUIET):
+        settings = dict(FAST, JIG_WAIT_QUIET=str(quiet)) if quiet else FAST
+        began = time.monotonic()
+        result = self.tool("wait", "jig", "demo", **settings)
+        return result, time.monotonic() - began
+
+    def test_a_busy_line_that_stays_past_ten_minutes_gives_no_end(self):
+        # A long check prints nothing and writes no new line: the wait runs on until
+        # the session ends.
+        self.state(f"busy Bash {stamp(1200)}")
+        self.end_session_after("implementer", 12)
+        result, _ = self.wait()
+        self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
+
+    def test_a_dialog_line_ends_the_wait_at_the_next_poll_with_the_screen(self):
+        self.state(f"dialog {stamp()}")
+        result, elapsed = self.wait()
+        self.assertEqual(result.returncode, DIALOG, result.stdout + result.stderr)
+        self.assertLess(elapsed, 10)
+        self.assertIn("Running the tests", result.stdout)
+
+    def test_a_screen_with_no_input_bar_for_two_polls_is_a_dialog_while_the_file_says_busy(self):
+        self.set_screen("implementer", DIALOG_SCREEN)
+        result, _ = self.wait()
+        self.assertEqual(result.returncode, DIALOG, result.stdout + result.stderr)
+        self.assertIn("Do you want to proceed?", result.stdout)
+
+    def test_a_dialog_line_from_before_the_wait_with_the_input_bar_gives_no_end(self):
+        # A person answered the dialog and the tool call still runs: the line stays.
+        self.state(f"dialog {stamp(600)}")
+        self.end_session_after("implementer", 8)
+        result, _ = self.wait()
+        self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
+
+    def test_a_dialog_line_from_before_the_wait_counts_when_the_bar_is_missing(self):
+        # The bar is missing at the first poll only, which alone is no dialog.
+        self.state(f"dialog {stamp(600)}")
+        self.set_screen_script("implementer", PASTE_THEN_NORMAL)
+        result, _ = self.wait()
+        self.assertEqual(result.returncode, DIALOG, result.stdout + result.stderr)
+
+    def test_idle_with_no_process_left_for_the_quiet_time_ends_as_stopped(self):
+        # The line is old, so only the wait's own quiet time holds the end back.
+        self.state(f"idle {stamp(180)}")
+        result, elapsed = self.wait(quiet=1.0)
+        self.assertEqual(result.returncode, STOPPED, result.stdout + result.stderr)
+        self.assertGreaterEqual(elapsed, 1.0)
+        self.assertIn("the unit stopped with no report", result.stdout)
+        self.assertIn("Running the tests", result.stdout)
+
+    def test_idle_under_a_wrapper_of_claude_code_ends_as_stopped(self):
+        # The pane's process started Claude Code and waits for it: no process is left.
+        self.state(f"idle {stamp(180)}")
+        self.processes('echo "100 1 sg"; echo "101 100 claude"\n')
+        result, _ = self.wait()
+        self.assertEqual(result.returncode, STOPPED, result.stdout + result.stderr)
+
+    def test_idle_with_an_unpushed_commit_ends_with_its_own_code(self):
+        # A commit that is not pushed in either clone gives code 8, its line, the screen.
+        self.state(f"idle {stamp(180)}")
         for name in ("jig-dev", "jig"):
             with self.subTest(name):
-                self.set_screen("implementer", NORMAL_SCREEN)
-                self.commit_in(name)
-                result = self.wait()
+                self.ok(["git", "-C", self.clones[name], "commit", "-q", "--no-verify",
+                         "--allow-empty", "-m", "a report that is not pushed"])
+                result, _ = self.wait()
                 self.assertEqual(result.returncode, UNPUSHED, result.stdout + result.stderr)
                 self.assertIn("waits at its input prompt with a commit that is not pushed "
                               f"in ~/ws/src/{name} ", result.stdout)
@@ -310,36 +400,81 @@ class WaitUnpushedTest(UnitsTestCase):
                 self.ok(["git", "-C", self.clones[name], "reset", "-q", "--hard",
                          "origin/master"])
 
-    def test_unchanged_screen_with_every_commit_pushed_ends_as_no_change(self):
-        self.set_screen("implementer", NORMAL_SCREEN)
-        result = self.wait()
-        self.assertEqual(result.returncode, NO_CHANGE, result.stdout + result.stderr)
-
-    def test_unchanged_screen_with_a_running_turn_ends_as_no_change(self):
-        # A unit that runs a long command between its commit and its push shows the
-        # same screen at each check, with its spinner line: that is no stop.
-        self.set_screen("implementer", self.RUNNING_SCREEN)
-        self.commit_in("jig-dev")
-        result = self.wait()
-        self.assertEqual(result.returncode, NO_CHANGE, result.stdout + result.stderr)
-
-    def test_changed_screen_with_an_unpushed_commit_does_not_end_the_wait(self):
-        # Checks pass while the screen changes, until the session ends.
-        self.set_screen_script("implementer", CHANGING_SCREEN)
-        self.end_session_after("implementer", 14)
-        self.commit_in("jig-dev")
-        result = self.wait()
+    def test_idle_with_a_process_left_under_claude_code_gives_no_end(self):
+        # A check runs in the background, so a new turn comes when it ends.
+        self.state(f"idle {stamp(180)}")
+        self.processes(WITH_CHILD)
+        self.end_session_after("implementer", 30)
+        result, _ = self.wait()
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
-        self.assertIn("check ok", result.stdout)
 
-    def test_dialog_with_an_unpushed_commit_is_a_dialog(self):
-        self.set_screen("implementer", DIALOG_SCREEN)
-        self.commit_in("jig")
-        result = self.wait()
-        self.assertEqual(result.returncode, DIALOG, result.stdout + result.stderr)
+    def test_a_process_that_ended_inside_the_quiet_time_holds_the_end_back(self):
+        # The background command runs for the first 1.5 s of the wait, past the wait's
+        # own quiet time of 1 s; the end comes a full quiet time after its last sight.
+        self.state(f"idle {stamp(180)}")
+        self.processes('''now=$(date +%s.%N)
+[ -f "$HOME/first-ps" ] || echo "$now" > "$HOME/first-ps"
+echo "100 1 claude"
+if awk -v a="$(cat "$HOME/first-ps")" -v b="$now" 'BEGIN { exit !(b - a < 1.5) }'; then
+    echo "200 100 bash"; echo "$now" > "$HOME/last-child"
+fi
+''')
+        result, _ = self.wait(quiet=1.0)
+        ended = time.time()
+        self.assertEqual(result.returncode, STOPPED, result.stdout + result.stderr)
+        last = float((self.account("implementer") / "last-child").read_text(encoding="utf-8"))
+        self.assertGreaterEqual(ended - last, 0.9)
+
+    def test_a_starting_line_two_minutes_old_is_a_fault_of_the_hooks(self):
+        self.state(f"starting {stamp(130)}")
+        result, _ = self.wait(quiet=None)
+        self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
+        self.assertIn("hooks did not write", result.stdout)
+        self.assertIn("Running the tests", result.stdout)
+
+    def test_a_starting_line_younger_than_two_minutes_gives_no_end(self):
+        self.state(f"starting {stamp(60)}")
+        self.end_session_after("implementer", 6)
+        result, _ = self.wait(quiet=None)
+        self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
+
+    def test_a_missing_state_file_is_a_fault(self):
+        self.state_file().unlink()
+        result, _ = self.wait()
+        self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
+        self.assertIn("no state file: ~/ws/reviews/jig/demo-state", result.stdout)
+
+    def test_a_state_file_that_does_not_parse_is_a_fault(self):
+        for text in ("", "busy", f"busy {stamp()}", f"idle Bash {stamp()}", "idle yesterday",
+                     f"sleeping {stamp()}", f"idle {stamp()}\nidle {stamp()}",
+                     f"idle {stamp()[:19]}", f"idle  {stamp()}"):
+            with self.subTest(text):
+                self.state(text)
+                result, _ = self.wait()
+                self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
+                self.assertIn("the state file does not parse", result.stdout)
+
+    def test_a_state_file_that_cannot_be_read_counts_as_an_account_out_of_reach(self):
+        self.state_file().chmod(0)
+        result, _ = self.wait()
+        self.assertEqual(result.returncode, UNREACHABLE, result.stdout + result.stderr)
+
+    def test_the_report_on_origin_ends_the_wait_in_each_state(self):
+        self.push_subject("status: demo start")
+        self.push_subject("log: demo")
+        self.processes(WITH_CHILD)
+        for text in (f"busy Bash {stamp()}", f"dialog {stamp()}", f"idle {stamp(180)}",
+                     f"starting {stamp(180)}", "not a state line", None):
+            with self.subTest(text):
+                if text is None:
+                    self.state_file().unlink()
+                else:
+                    self.state(text)
+                result, _ = self.wait()
+                self.assertEqual(result.returncode, REPORT, result.stdout + result.stderr)
 
 
-class WaitExpectedTest(UnitsTestCase):
+class WaitExpectedTest(WaitCase):
     """jig wait --expected puts a new expected time beside the lock of a running unit."""
 
     def expected_file(self):
@@ -349,7 +484,7 @@ class WaitExpectedTest(UnitsTestCase):
         """Start a jig wait that keeps running, and return once it has polled the screen."""
         process = subprocess.Popen(
             [ROOT / "libexec" / "jig-wait", "jig", "demo", *extra],
-            env=self.base_env(**NO_CHECK), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=self.base_env(**FAST), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True)
         self.addCleanup(self.stop, process)
         for _ in range(200):
@@ -381,7 +516,7 @@ class WaitExpectedTest(UnitsTestCase):
         # value counts from the session start, not from either wait.
         self.lock_from_minutes_ago(4, 5)
         running = self.start_wait()
-        result = self.tool("wait", "jig", "demo", "--expected", "1", **NO_CHECK)
+        result = self.tool("wait", "jig", "demo", "--expected", "1", **FAST)
         self.assertEqual(result.returncode, TIMEOUT, result.stdout + result.stderr)
         self.assertIn("expected 1 minutes", result.stdout)
         self.assertEqual(self.expected_file().read_text(encoding="utf-8"), "1\n")
@@ -394,7 +529,7 @@ class WaitExpectedTest(UnitsTestCase):
         # new value still replaces it, readable by the group as jig start leaves it.
         self.lock_from_minutes_ago(4, 5)
         self.expected_file().chmod(0o444)
-        result = self.tool("wait", "jig", "demo", "--expected", "1", **NO_CHECK)
+        result = self.tool("wait", "jig", "demo", "--expected", "1", **FAST)
         self.assertEqual(result.returncode, TIMEOUT, result.stdout + result.stderr)
         self.assertEqual(self.expected_file().read_text(encoding="utf-8"), "1\n")
         self.assertEqual(stat.S_IMODE(self.expected_file().stat().st_mode), 0o664)
@@ -420,7 +555,7 @@ class WaitExpectedTest(UnitsTestCase):
         self.write_lock(session="jig-impl-other")
         self.push_subject("log: demo")
         before = self.expected_file().read_text(encoding="utf-8")
-        result = self.tool("wait", "jig", "demo", "--expected", "60", **NO_CHECK)
+        result = self.tool("wait", "jig", "demo", "--expected", "60", **FAST)
         self.assertEqual(result.returncode, REFUSED, result.stdout + result.stderr)
         self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
         self.assertIn("no lock", result.stderr)
@@ -473,7 +608,7 @@ HARD_LINE = ("jig: your context is {} tokens, at or above the hard limit of 2300
              "if steps are left.")
 
 
-class WaitContextTest(UnitsTestCase):
+class WaitContextTest(WaitCase):
     """jig wait sends a running unit one line at each context limit, once for each start."""
 
     def setUp(self):
@@ -500,9 +635,9 @@ class WaitContextTest(UnitsTestCase):
     def mark(self):
         return self.lines(self.lock_dir / "jig-implementer.ctx")
 
-    def start_wait(self):
+    def start_wait(self, **settings):
         process = subprocess.Popen(
-            [ROOT / "libexec" / "jig-wait", "jig", "demo"], env=self.base_env(**NO_CHECK),
+            [ROOT / "libexec" / "jig-wait", "jig", "demo"], env=self.base_env(**FAST, **settings),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.stop, process)
         return process
@@ -512,12 +647,12 @@ class WaitContextTest(UnitsTestCase):
             process.kill()
         process.communicate()
 
-    def polled(self, *processes, calls=3):
+    def polled(self, *processes, calls=4):
         """Return once each wait has made a few ssh calls from now on.
 
-        A poll reads the screen and then the readout, so three calls of one wait hold a
-        read of the readout as it is now, and the call after it: the line that read
-        decided on has been sent. The cap is long, so that only a hung wait reaches it.
+        A poll reads the screen, the state file and then the readout, so four calls of
+        one wait hold a read of the readout as it is now, and the call after it: the line
+        that read decided on has been sent. The cap is long, so that only a hung wait reaches it.
         """
         callers = self.fake / "callers"
         callers.write_text("", encoding="utf-8")
@@ -622,9 +757,28 @@ class WaitContextTest(UnitsTestCase):
         self.assertEqual(len(self.events()), 2, self.events())
 
     def test_a_limit_that_is_not_a_number_is_refused(self):
-        result = self.tool("wait", "jig", "demo", JIG_CTX_SOFT="200k", **NO_CHECK)
-        self.assertEqual(result.returncode, REFUSED, result.stdout + result.stderr)
-        self.assertIn("JIG_CTX_SOFT", result.stderr)
+        for name in ("JIG_UNIT_CTX_SOFT", "JIG_UNIT_CTX_HARD"):
+            with self.subTest(name):
+                result = self.tool("wait", "jig", "demo", **{name: "200k"}, **FAST)
+                self.assertEqual(result.returncode, REFUSED, result.stdout + result.stderr)
+                self.assertIn(name, result.stderr)
+
+    def test_the_limits_of_jig_ctx_do_not_reach_jig_wait(self):
+        # The orchestrator's own lower limits are in the environment of each wait it
+        # starts; a unit at 199999 tokens is still under the unit limits.
+        self.readout(199999)
+        process = self.start_wait(JIG_CTX_SOFT="150000", JIG_CTX_HARD="180000")
+        self.polled(process)
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.events(), [])
+        self.ends_on_the_report(process)
+
+    def test_the_unit_limits_come_from_their_own_settings(self):
+        self.readout(160000)
+        process = self.start_wait(JIG_UNIT_CTX_SOFT="150000", JIG_UNIT_CTX_HARD="170000")
+        self.polled(process)
+        self.assertEqual(self.sent(), [SOFT_LINE.format(160000).replace("200000", "150000")])
+        self.ends_on_the_report(process)
 
 
 if __name__ == "__main__":
