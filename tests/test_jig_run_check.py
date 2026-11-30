@@ -3,6 +3,7 @@ import importlib.util
 import os
 import pathlib
 import pwd
+import re
 import shlex
 import signal
 import subprocess
@@ -35,7 +36,12 @@ ROWS = [
 
 # The heavy rows of the slot tests, in both fixture projects. Each writes into the root
 # of its -dev clone, so that a test can read when its command ran.
-TIMED = "date +%s.%N > started.txt; sleep 1.2; date +%s.%N > ended.txt"
+# A build that notes when it starts and ends, and runs until the test creates the file
+# go in its root, so that the test, not the speed of the host, decides when it ends.
+TIMED = ("date +%s.%N > started.txt; while [ ! -e go ]; do sleep 0.05; done; "
+         "date +%s.%N > ended.txt")
+# The start of the line that a heavy row prints on stderr when it has to wait.
+WAITING = "every heavy slot is held, waiting"
 HEAVY_ROWS = [
     ("build", TIMED, ACCOUNT, "60", "heavy"),
     ("capped", "sleep 60 & echo $! > child.pid; wait", ACCOUNT, "1", "heavy"),
@@ -548,12 +554,40 @@ class RunCheckHeavyCase(RunCheckCase):
             time.sleep(0.05)
         self.fail(f"{path} did not appear")
 
+    def wait_until_waiting(self, out):
+        """Wait until the run that start began says that it waits for a slot."""
+        err = pathlib.Path(f"{out}.err")
+        for _ in range(600):
+            if err.exists() and WAITING in err.read_text(encoding="utf-8"):
+                return
+            time.sleep(0.05)
+        self.fail(f"jig run-check never said that it waits: {out}")
+
     def two_builds(self):
-        """Start the heavy row build of both projects at once; return both results."""
-        first = self.start("jig-impl-one", "jig", "build")
-        second = self.start("demo-impl-two", "demo", "build")
-        results = {"jig": self.finish(first), "demo": self.finish(second)}
-        return results, {"jig": self.times(self.dev), "demo": self.times(self.other)}
+        """Start the heavy row build of both projects at once; return both results.
+
+        The builds end only once both run, or one runs and the other says that it
+        waits; a fixed run time would let a slow start on a loaded host come after
+        the first build had already ended, so that nothing was left to wait for.
+        """
+        roots = {"jig": self.dev, "demo": self.other}
+        runs = {"jig": self.start("jig-impl-one", "jig", "build"),
+                "demo": self.start("demo-impl-two", "demo", "build")}
+        for _ in range(600):
+            started = [name for name, root in roots.items()
+                       if (root / "started.txt").exists()]
+            waiting = [name for name, out in runs.items()
+                       if pathlib.Path(f"{out}.err").exists()
+                       and WAITING in pathlib.Path(f"{out}.err").read_text(encoding="utf-8")]
+            if len(started) == 2 or (started and waiting):
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("the two builds neither both ran nor had one waiting with its wait line")
+        for root in roots.values():
+            (root / "go").touch()
+        results = {name: self.finish(out) for name, out in runs.items()}
+        return results, {name: self.times(root) for name, root in roots.items()}
 
 
 class RunCheckHeavyTest(RunCheckHeavyCase):
@@ -618,11 +652,15 @@ class RunCheckHeavyTest(RunCheckHeavyCase):
 
     def test_a_waiter_keeps_the_holders_text_and_names_its_holder(self):
         # The test holds the only slot with a holder line. While the row waits and polls,
-        # the line stays as it was; the row's wait line names that holder.
+        # the line stays as it was; the row's wait line names that holder. The slot is
+        # let go only once the row says that it waits, so a slow start cannot find it
+        # free; the short pause after that gives the row a few polls of a tenth of a
+        # second, and fewer polls on a busy host make the check weaker, never wrong.
         text = "demo\tab12\tbuild\tsomeone\t-\t1\n"
         release = self.hold(text)
         waiting = self.start("jig-impl-demo", "jig", "quick")
-        time.sleep(0.8)
+        self.wait_until_waiting(waiting)
+        time.sleep(0.3)
         self.assertEqual((self.heavy / "1").read_text(encoding="utf-8"), text)
         release()
         result = self.finish(waiting)
@@ -630,20 +668,31 @@ class RunCheckHeavyTest(RunCheckHeavyCase):
         self.assertIn("slot 1: project demo, unit ab12, row build", result[2])
 
     def test_a_slot_with_no_usable_text_is_named_by_a_question_mark(self):
-        self.release_later(self.hold(""), 0.5)
-        result = self.in_session("jig-impl-demo", "jig", "quick")
+        # The test holds the only slot with an empty holder line and lets it go once
+        # the row says that it waits; the wait line names the holder as a question mark.
+        release = self.hold("")
+        waiting = self.start("jig-impl-demo", "jig", "quick")
+        self.wait_until_waiting(waiting)
+        release()
+        result = self.finish(waiting)
         self.assertEqual(result[0], 0, result)
-        self.assertIn("every heavy slot is held, waiting: slot 1: ?", result[2])
+        self.assertIn(f"{WAITING}: slot 1: ?", result[2])
 
     def test_the_cap_of_a_waiting_row_counts_only_after_its_wait(self):
-        # The row's cap is one second, and it waits about two for the slot: it still
-        # passes, and its output names the wait before the wall time.
-        self.release_later(self.hold(), 2)
-        result = self.in_session("jig-impl-demo", "jig", "quick")
+        # The row's cap is one second, and the slot is let go two seconds after the row
+        # says that it waits: it still passes, and its output names a wait of at least
+        # two seconds before the wall time. A busy host can only make the wait longer.
+        release = self.hold()
+        waiting = self.start("jig-impl-demo", "jig", "quick")
+        self.wait_until_waiting(waiting)
+        self.release_later(release, 2)
+        result = self.finish(waiting)
         self.assertEqual(result[0], 0, result)
         lines = self.output("quick").splitlines()
         self.assertEqual(lines[0], "quick ran")
-        self.assertIn(lines[-2], ("wait: 2s", "wait: 3s"))
+        waited = re.fullmatch(r"wait: ([0-9]+)s", lines[-2])
+        self.assertIsNotNone(waited, lines)
+        self.assertGreaterEqual(int(waited.group(1)), 2, lines)
         self.assertRegex(lines[-1], r"^wall: [0-9]+s$")
 
     def test_a_row_that_did_not_wait_has_no_wait_line(self):

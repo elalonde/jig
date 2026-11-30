@@ -18,6 +18,7 @@ import json
 import os
 import pwd
 import re
+import resource
 import shutil
 import stat
 import subprocess
@@ -59,6 +60,36 @@ def in_zone(test):
 def clock(ts):
     """The expected local reset time of a sample on the real clock."""
     return time.strftime("%I:%M%p %Z", time.localtime(ts + FIVE_LEFT))
+
+
+def child_cpu(action):
+    """Return the CPU seconds, user and system, that the children run by action used.
+
+    getrusage counts in microseconds, where os.times counts in ticks of ten
+    milliseconds, too coarse for runs of a few hundredths of a second.
+    """
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    action()
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
+
+
+# Runs the script named by its first argument as the main module, with an audit hook
+# that records each process it starts, and writes one event name per line to the file
+# named by its second argument when the script ends.
+COUNT_STARTS = """\
+import runpy, sys
+script, out = sys.argv[1:3]
+starts = []
+STARTS = {"os.exec", "os.fork", "os.forkpty", "os.posix_spawn", "os.spawn",
+          "os.system", "subprocess.Popen"}
+sys.addaudithook(lambda event, args: starts.append(event) if event in STARTS else None)
+try:
+    runpy.run_path(script, run_name="__main__")
+finally:
+    with open(out, "w") as stream:
+        stream.write("".join(event + "\\n" for event in starts))
+"""
 
 
 def sample(five=23.5, week=41.2, week_left_days=3.5, rate_limits=True, now=NOW):
@@ -587,23 +618,40 @@ class LinesTest(StatuslineTestCase):
 
     def test_fast_enough_for_a_refresh(self):
         # Claude Code waits for the status line on each refresh, so a run with every
-        # file present uses under a tenth of a second of CPU at its best of five. The
-        # CPU time of the finished child and its own children is measured, not the
-        # time on the clock, which a loaded host stretches.
+        # file present, outside tmux, must stay cheap. Two measures guard it, and
+        # neither depends on the load of the host.
+        #
+        # The run starts no process at all: a Python audit hook counts every fork,
+        # exec and subprocess while the tool runs. One extra process per refresh costs
+        # only a few milliseconds of CPU, too little to tell apart from the spread of
+        # the timings, so the count is what catches it.
+        #
+        # The CPU time of the run, its own and its children's, stays under eight bare
+        # starts of the same Python. A loaded host stretches CPU time too, because busy
+        # neighbours share the cores and their caches, so an absolute limit fails there;
+        # the bare start is measured in the same rounds, stretches alike, and keeps the
+        # ratio near four, idle or with twenty busy processes on six cores. Eight is
+        # twice that, so a run that does twice its work fails.
         self.write_failing_health()
         self.write_policy("Sonnet")
         (self.dir / "PHASE").write_text("2\n")
         stdin = json.dumps(dict(sample(now=self.now), cwd=str(self.dir)))
         env = self.tool_env()
-        best = None
-        for _ in range(5):
-            before = os.times()
-            run([TOOL], env=env, stdin=stdin)
-            after = os.times()
-            took = (after.children_user - before.children_user
-                    + after.children_system - before.children_system)
-            best = took if best is None else min(best, took)
-        self.assertLess(best, 0.1, f"{best * 1000:.0f} ms of CPU")
+        count = self.tmp / "processes"
+        result = run([sys.executable, "-IS", "-c", COUNT_STARTS, TOOL, count],
+                     env=env, stdin=stdin)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(count.read_text().split(), [], "processes started by one run")
+        bare = [sys.executable, "-IS", "-c", "pass"]
+        best_tool = best_bare = None
+        for _ in range(7):
+            took = child_cpu(lambda: run([TOOL], env=env, stdin=stdin))
+            best_tool = took if best_tool is None else min(best_tool, took)
+            took = child_cpu(lambda: run(bare, env=env))
+            best_bare = took if best_bare is None else min(best_bare, took)
+        self.assertLess(best_tool, 8 * best_bare,
+                        f"{best_tool * 1000:.1f} ms of CPU against "
+                        f"{best_bare * 1000:.1f} ms for a bare start")
 
 
 class HostConfigTest(StatuslineTestCase):
