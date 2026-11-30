@@ -36,12 +36,14 @@ _loader.exec_module(release)
 # tree holds a file named break-check, so that a test can break the clean-clone proof.
 # check also stands in for lint A: in a git clone it needs the private terms file that
 # LINT_TERMS names, and in the unpacked source archive, which is no clone, it must pass
-# with no such file named at all.
+# with no such file named at all. In the unpacked archive it also stands for a build
+# that fails when a compiler wrapper is set, as sccache does with no network.
 MAKEFILE = """\
 .PHONY: check version-bump package package-check source-archive
 check:
 \ttest ! -e break-check
-\tif [ -e .git ]; then test -r "$$LINT_TERMS"; else test -z "$$LINT_TERMS"; fi
+\tif [ -e .git ]; then test -r "$$LINT_TERMS"; \\
+\telse test -z "$$LINT_TERMS" && test -z "$$RUSTC_WRAPPER"; fi
 version-bump:
 \tprintf '%s\\n' "$(VERSION)" > VERSION
 package:
@@ -306,6 +308,14 @@ class PreparePassTest(ReleaseCase):
         # unpacked source archive only with none named: prepare passes, so the clone got
         # the -dev clone's terms.txt and the offline build got no LINT_TERMS at all.
         self.extra_env = {"LINT_TERMS": str(self.tmp / "no-such-terms.txt")}
+        result = self.prepare()
+        self.assertEqual(result[0], 0, result)
+
+    def test_the_offline_build_gets_no_compiler_wrapper(self):
+        # The caller's environment sets RUSTC_WRAPPER, as a host with sccache does. The
+        # product's check fails in the unpacked source archive when it is set, so
+        # prepare passes only when the offline build got no RUSTC_WRAPPER.
+        self.extra_env = {"RUSTC_WRAPPER": "sccache"}
         result = self.prepare()
         self.assertEqual(result[0], 0, result)
 

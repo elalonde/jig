@@ -48,7 +48,9 @@ and prepare exits 1, so that publish never finds a partial set of files.
     LINT_TERMS=<REPO>/terms.txt, because the clone has no -dev clone beside it,
     where lint A looks for the private terms by default, and a check without them
     fails. The offline build runs without LINT_TERMS, to prove that the archive
-    builds without the private file. The files that package and source-archive
+    builds without the private file, and without RUSTC_WRAPPER, because a
+    compiler wrapper such as sccache cannot reach its server with no network.
+    The files that package and source-archive
     wrote into dist/ are copied into the staging directory
     ~/ws/reviews/<project>/release/<X.Y.Z>/.
   the release files: README.md, LICENSE, THIRD-PARTY-NOTICES and SOURCE-OFFER are in
@@ -666,7 +668,10 @@ class Prepare:
         build = entries[0] if len(entries) == 1 and entries[0].is_dir() else target
         # Whoever builds the published archive has no private terms file, so the
         # build must pass without one even when the caller's environment names it.
-        bare = {key: value for key, value in os.environ.items() if key != "LINT_TERMS"}
+        # A compiler wrapper such as sccache is dropped as well: the build has no
+        # network, so the wrapper cannot reach its server and every compile fails.
+        bare = {key: value for key, value in os.environ.items()
+                if key not in ("LINT_TERMS", "RUSTC_WRAPPER")}
         self.make(build, wrapper=("unshare", "-rn"), env=bare)
 
     def release_files(self):
