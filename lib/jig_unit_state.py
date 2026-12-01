@@ -40,12 +40,26 @@ STATE_VARIABLE = "JIG_UNIT_STATE"
 QUESTION_TOOL = "AskUserQuestion"
 # The hook command names the installed jig through current, as the status line
 # does, because one settings file serves every project of the account.
+#
+# Keep this path, the table HOOKS and the lines of state_line in their present
+# form. The hooks run the newest installed jig, while each project's jig wait and
+# jig start run the version that the project pins. So every older installed jig
+# reads what this file writes as soon as an upgrade moves current, also in the
+# middle of a unit of a project that has not upgraded yet. A changed form makes
+# those jig wait runs fail to parse the state file, and each of them ends its
+# wait with a fault of the state file. A file that is no longer at this path is
+# worse: the hook command itself fails, and a failed hook at the start of a tool
+# call blocks that call in every session of the account.
 COMMAND = "python3 -I /opt/jig/current/lib/jig_unit_state.py"
 # An entry of the settings whose command names this file belongs to jig.
 MARK = "jig_unit_state.py"
 TIMEOUT_SECONDS = 10
 # Each Claude Code event jig hooks, the matcher of its entry, and the word it runs
 # with. Tool events take the matcher "*" for every tool; the others take none.
+# Every older installed jig reads the lines these events write as soon as an
+# upgrade moves current, and its jig start checks the settings for these words;
+# a changed word makes those jig wait runs fail to parse the state file, and an
+# older jig start refuses a unit for hooks it cannot find.
 HOOKS = (
     ("PreToolUse", "*", "tool"),
     ("PostToolUse", "*", "model"),
@@ -82,6 +96,10 @@ def tool_name(hook_input):
 
 def state_line(word, hook_input, time):
     """Return the line that a hook word writes, or None for a word that is not jig's."""
+    # Every older installed jig reads these lines as soon as an upgrade moves
+    # current, and its jig wait accepts only these words, each with this number of
+    # fields. A new word or one more field makes those jig wait runs fail to parse
+    # the state file, at every unit of a project that has not upgraded yet.
     if word == "tool":
         name = tool_name(hook_input)
         return f"dialog {time}" if name == QUESTION_TOOL else f"busy {name} {time}"
