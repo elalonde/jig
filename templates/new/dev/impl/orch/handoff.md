@@ -13,7 +13,15 @@ exit 3) or the hard context limit (exit 4). No rollover yet.
 
 What this session was doing when it stopped: the step, the unit or brief it
 concerned, and how far it got. Name each file that holds the work. A step that
-is not complete is named here as not complete. Nothing yet.
+is not complete is named here as not complete. While batches run, name for
+each running batch its batch file, its output file, the pid of its `jig batch`
+and each of its running units. Nothing yet.
+
+## Last message to Eric
+
+The full text of the last message that this session gave Eric, written before
+the rollover. The next session restates it in full, marked as such, before its
+first update. Nothing yet.
 
 ## First for the next session
 

@@ -380,7 +380,7 @@ class JigNewTest(JigNewCase):
                      "(exit 8): first read its report with "
                      "`jig cat demo <account> <ID>-report.md`.",
                      "- A unit that stopped with no report (exit 9): first read its progress "
-                     "file with `jig cat demo <account> <ID>-progress.md`.",
+                     "file with `jig cat demo <account> <ID>-progress.md`,",
                      "- A fault of the state file (exit 10)",
                      "Do not start `jig wait` on a unit again after an end with no report "
                      "(exit 8 or 9): that unit no longer runs.",
@@ -531,9 +531,9 @@ class JigNewTest(JigNewCase):
         self.assertNotIn("deadline that the tool allows", text)
         # A batch and a fresh session pass the unit ID to the watcher instead of a
         # jig wait of their own.
-        self.assertIn("In a batch, pass the running unit's ID to the watcher, which runs "
-                      "`jig wait` on it;", text)
-        self.assertIn("passes the running unit's ID to its watcher", text)
+        self.assertIn("In a batch, pass the ID of each running row to the watcher, which "
+                      "runs `jig wait` on each;", text)
+        self.assertIn("passes the ID of each running unit to its watcher", text)
         self.assertNotIn("run `jig wait` on the running unit", text)
         self.assertNotIn("runs `jig wait` on the running unit", text)
 
@@ -659,10 +659,11 @@ class JigNewTest(JigNewCase):
         text = " ".join(self.made_text("impl/orch/ORCHESTRATOR.md").split())
         for rule in ("After the release of a minor or major, move the project to the line "
                      "of the next minor or major before your next batch.",
-                     "No block makes a new line. The release unit of the minor or major, or "
-                     "the first unit that needs the next line, pushes the branch of that "
-                     "line in the product at the release commit; you push it in `-dev` at "
-                     "the head of the line.",
+                     "No block makes a new line. The unit that pushes the new line pushes "
+                     "its branch in the product at the head of the current line, and runs "
+                     "on the current line; you push the branch in `-dev` at the head of the "
+                     "current line. The work on the new line starts in a later batch, after "
+                     "`jig branch`.",
                      "commit and push your own changes, the idle lines of `updates.log` "
                      "among them, so that your `-dev` clone is clean, and run "
                      "`jig branch demo <line>`.",
@@ -703,6 +704,117 @@ class JigNewTest(JigNewCase):
                      "then the question that Eric did not answer, then the summary after a "
                      "gap of about an hour."):
             self.assertIn(line, part)
+
+    def flat_part(self, start, end):
+        """Return one part of the made standing prompt, with its lines joined."""
+        text = " ".join(self.made_text("impl/orch/ORCHESTRATOR.md").split())
+        return text.split(start, 1)[1].split(end, 1)[0]
+
+    def test_standing_prompt_runs_tasks_at_once_with_their_real_dependencies(self):
+        # A ready implementer task must not wait on spec work it does not depend on,
+        # and jig batch knows only the dependencies that the file names, so the part
+        # on batches gives both rules, the second batch, the stopping line and the
+        # watcher of each running row.
+        part = self.flat_part("## Running a batch", "## Session rules")
+        for rule in ("Do not hold a ready implementer task for spec work that it does not "
+                     "depend on: start it at once, in its own batch when needed.",
+                     "Name each real dependency in the depends-on IDs, also between tasks "
+                     "of different roles. For example, an implementer task that reads new "
+                     "vectors depends on the spec task that makes them.",
+                     "A second batch runs only in accounts that no running batch uses.",
+                     "Act on the line `stopping:` as on the stop line.",
+                     "Pass the ID of each running row to the watcher.",
+                     "In `handoff.md`, name each running batch with its running units."):
+            self.assertIn(rule, part)
+
+    def test_restart_restates_the_last_message_to_eric_before_the_first_update(self):
+        # A restart loses what the old session last told Eric unless the new one says
+        # it again; the preferences and the session rules both hold the rule, with the
+        # handoff section as the source and the update log or transcript after a crash.
+        prefs = " ".join((ROOT / "prefs.md").read_text(encoding="utf-8").split())
+        rules = self.flat_part("## Session rules", "## Escalation list")
+        for text in (prefs, rules):
+            self.assertIn("restates in full the last message that the previous session "
+                          "gave Eric", text)
+            self.assertIn("`Last message to Eric (previous session):`", text)
+            self.assertIn("from `updates.log` or from the last transcript of the session",
+                          text)
+        self.assertIn("Before the rollover, write the full text of your last message to "
+                      "Eric in the section \"Last message to Eric\" of `handoff.md`.", rules)
+
+    def test_preferences_name_a_task_by_its_purpose_and_ask_for_a_link_for_each_mock(self):
+        # Eric reads a task by what it does, so its ID comes only after it, in
+        # parentheses; the example holds a placeholder, because lint A refuses a
+        # unit ID in the product. A mock in the console alone is easy to miss.
+        prefs = " ".join((ROOT / "prefs.md").read_text(encoding="utf-8").split())
+        made = " ".join(self.made_text("impl/orch/ORCHESTRATOR.md").split())
+        for text in (prefs, made):
+            self.assertIn("A task in a message to Eric: its purpose first, and its ID in "
+                          "parentheses after it, at every mention, also in lists and "
+                          "tables,", text)
+            self.assertIn("investigate caching problems (<ID>)", text)
+            self.assertIn("Never a bare ID, and never the ID first.", text)
+            self.assertIn("Every mock for Eric's review is a private claude.ai link, never "
+                          "only a path or text in the console.", text)
+
+    def test_preferences_give_the_big_picture_in_its_parts_and_order(self):
+        # The answer to "big picture" has a fixed form: the goal and progress, one
+        # table with three named columns, the items that wait for Eric, then the
+        # table of what was done since his previous message, whose time state.md keeps.
+        for text in (" ".join((ROOT / "prefs.md").read_text(encoding="utf-8").split()),
+                     " ".join(self.made_text("impl/orch/ORCHESTRATOR.md").split())):
+            self.assertIn("When Eric says \"big picture\", answer in this form", text)
+            part = text.split("big picture\", answer in this form", 1)[1]
+            places = [part.index(words) for words in
+                      ("the goal of the project, the goal of the current phase, and how far "
+                       "along the project is",
+                       "One table with the columns `When`, `What was done` and `Outcome, "
+                       "and why it matters`",
+                       "The action items that wait for Eric",
+                       "A second table with the same three columns")]
+            self.assertEqual(places, sorted(places))
+        state = self.made_text("impl/orch/state.md")
+        self.assertIn("- Eric's messages:", state)
+
+    def test_release_policy_skips_a_test_fault_and_ends_each_plan_with_a_cleanup(self):
+        # A check that fails on a fault of a test must not hold a release, while a
+        # fault of the product still does; and every release plan cleans the disk
+        # after it without losing a record.
+        policy = self.flat_part("## Release policy", "## Writing to Eric")
+        for rule in ("A release check that fails on a fault of a test does not stop the "
+                     "release.",
+                     "a race, a time fault or a fixture fault.",
+                     "in one commit that changes only test files, with its ledger entry",
+                     "the file of the option `--entry`",
+                     "A fault in the product still stops the release",
+                     "The fix of the test, and the end of its skip, go to the backlog.",
+                     "Each release plan, a patch too, ends with a cleanup task after the "
+                     "release task, in each account that builds.",
+                     "mutant and probe trees",
+                     "It names each path that it deletes, with its size, in its report.",
+                     "It keeps every record, history and input of the next task"):
+            self.assertIn(rule, policy)
+        prefs = " ".join((ROOT / "prefs.md").read_text(encoding="utf-8").split())
+        self.assertIn("A release check that fails on a fault of a test is skipped, and a "
+                      "fault in the product still stops the release.", prefs)
+        self.assertIn("Each release plan, a patch too, ends with a cleanup task", prefs)
+
+    def test_standing_prompt_keeps_only_defects_likely_to_fail_as_must_fix(self):
+        # A must-fix finding stops the loop for a fix unit, so a code defect earns it
+        # only when it is likely to cause a failure; the rest waits in the backlog.
+        made = " ".join(self.made_text("impl/orch/ORCHESTRATOR.md").split())
+        self.assertIn("A code defect is a must-fix finding only when it is likely to cause "
+                      "a future failure", made)
+        self.assertNotIn("at the release commit", made)
+
+    def test_standing_prompt_reads_the_report_file_of_a_unit_that_stopped_at_exit_9(self):
+        # A unit that could not push writes its report into the reviews directory, and
+        # the orchestrator reads it there also when the wait ends with exit 9.
+        part = self.flat_part("## Waiting on a session", "## Waiting on another project")
+        self.assertIn("A unit that stopped with no report (exit 9): first read its progress "
+                      "file with `jig cat demo <account> <ID>-progress.md`, and, when it "
+                      "exists, its report `~/ws/reviews/demo/<ID>-report.md` with "
+                      "`jig cat demo <account> <ID>-report.md`.", part)
 
     def test_preferences_hold_the_reply_rule_of_celebrations(self):
         # The preferences that every standing prompt includes hold the same rule: the
@@ -849,9 +961,18 @@ class JigNewTest(JigNewCase):
         self.assertEqual((self.srv / "checks/demo").read_text(encoding="utf-8"), "x\n")
 
     def test_handoff_file_has_what_was_in_hand_and_what_comes_first(self):
+        # The section for the last message to Eric lets the next session restate it;
+        # the part on work in hand names each running batch with its running units.
         self.made()
         self.assertEqual(self.headings("handoff.md"),
-                         ["## Session", "## In hand", "## First for the next session"])
+                         ["## Session", "## In hand", "## Last message to Eric",
+                          "## First for the next session"])
+        flat = " ".join(self.made_text("impl/orch/handoff.md").split())
+        self.assertIn("While batches run, name for each running batch its batch file, its "
+                      "output file, the pid of its `jig batch` and each of its running "
+                      "units.", flat)
+        self.assertIn("The full text of the last message that this session gave Eric, "
+                      "written before the rollover.", flat)
 
     def test_standing_prompt_rolls_over_only_at_exit_3_or_4_and_never_at_a_batch_boundary(self):
         # The rules for jig ctx exit 3 and exit 4 stay as they are, and the only

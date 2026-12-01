@@ -17,6 +17,9 @@ file; git keeps it.
   status, and one line on what it changed.
 - Fable sessions used this week: 0, in the week that starts on the Monday of
   the first kickoff session.
+- Eric's messages: none yet. Write the time of each message of Eric here, the
+  newest and the one before it, so that the answer to "big picture" can list
+  what was done since Eric's previous message.
 
 ## Decisions by date
 

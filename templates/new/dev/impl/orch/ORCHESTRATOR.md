@@ -53,7 +53,8 @@ blocks that need sudo or his GitHub login.
   findings. When it has a must-fix finding, one fix unit applies every
   must-fix finding, and no second review follows the fix unit. Every finding
   that is not must-fix goes to the backlog: add a line for it to
-  `impl/orch/backlog.md`. A line leaves the backlog when a unit or a spec
+  `impl/orch/backlog.md`. A code defect is a must-fix finding only when it is
+  likely to cause a future failure; any other code defect goes to the backlog. A line leaves the backlog when a unit or a spec
   revision takes it. The loop ends with the review when it has no must-fix
   finding, and else with the fix unit. Each spec document that the review
   read gets its own row of `Closed review loops` (Tag block, below); when a
@@ -161,7 +162,9 @@ Each end other than the report and the session end is an escalation:
 - A unit that stopped with no report and a commit that is not pushed (exit 8):
   first read its report with `jig cat @PROJECT@ <account> <ID>-report.md`.
 - A unit that stopped with no report (exit 9): first read its progress file
-  with `jig cat @PROJECT@ <account> <ID>-progress.md`.
+  with `jig cat @PROJECT@ <account> <ID>-progress.md`, and, when it exists,
+  its report `~/ws/reviews/@PROJECT@/<ID>-report.md` with
+  `jig cat @PROJECT@ <account> <ID>-report.md`.
 - A fault of the state file (exit 10): the hooks did not write, the file is
   missing, or it does not parse. The line names which.
 
@@ -262,10 +265,29 @@ validation passed. It closes the reporting worker with `jig close` before the
 next start in the same account, and otherwise 1 minute after the report.
 Every report commit also wakes you: the supervisor appends
 `report: <ID> <status>` to the event file, and your watcher prints it. In a batch, pass the
-running unit's ID to the watcher, which runs `jig wait` on it; `jig batch`
+ID of each running row to the watcher, which runs `jig wait` on each; `jig batch`
 stops at a unit that stopped with no report (its exit 8) and at a fault of the
 state file (its exit 17), as at the other ends of `jig wait`. A rerun of the
 same file skips the rows that are closed OK already.
+
+Tasks at once. From jig 0.10.13, `jig batch` starts each ready row whose
+account has no running row of the batch, so a spec row and an implementer row
+can run at the same time; two rows of one account never do.
+
+- Do not hold a ready implementer task for spec work that it does not depend
+  on: start it at once, in its own batch when needed.
+- `jig batch` knows only the dependencies that the batch file names. Name each
+  real dependency in the depends-on IDs, also between tasks of different
+  roles. For example, an implementer task that reads new vectors depends on
+  the spec task that makes them.
+- A second batch runs only in accounts that no running batch uses. `jig batch`
+  refuses a second batch with a row in such an account.
+- At a stop while rows run, `jig batch` starts no new row, lets each running
+  row go on to its report, and prints
+  `batch: <batch file> stopping: <the stop line>; waits for <ID> [<ID> ...]`.
+  Act on the line `stopping:` as on the stop line.
+- Pass the ID of each running row to the watcher.
+- In `handoff.md`, name each running batch with its running units.
 
 - Pre-check rows: a pre-check unit is a read-only session that checks a unit's
   prompt against the tree and the approved spec before that unit starts, in
@@ -328,9 +350,10 @@ closed every worker. No unit is cancelled for an upgrade.
 
 After the release of a minor or major, move the project to the line of the
 next minor or major before your next batch. No block makes a new line. The
-release unit of the minor or major, or the first unit that needs the next
-line, pushes the branch of that line in the product at the release commit;
-you push it in `-dev` at the head of the line. When origin has the line in
+unit that pushes the new line pushes its branch in the product at the head of
+the current line, and runs on the current line; you push the branch in `-dev`
+at the head of the current line. The work on the new line starts in a later
+batch, after `jig branch`. When origin has the line in
 both repos, commit and push your own changes, the idle lines of `updates.log`
 among them, so that your `-dev` clone is clean, and run
 `jig branch @PROJECT@ <line>`. It sets `BRANCH` in the conf file of each role
@@ -394,17 +417,28 @@ each move of `BRANCH` stays an owner block that Eric runs.
   still runs can carry the old session on beside the new one.
 - A running unit is a separate session in a worker account, and a rollover
   does not affect it. Name it in `handoff.md`; in a batch also the batch file,
-  the output file and the pid of `jig batch`. The fresh session reads the tail
-  of the output file, passes the running unit's ID to its watcher and starts no second
-  `jig batch` while that pid lives; when `jig batch` was stopped, it waits for
-  the running unit, runs `jig report` and `jig close`, then runs the same batch
-  file again.
+  the output file and the pid of `jig batch`. A batch can have more than one
+  running unit, and a second batch can run in other accounts: then name these
+  four items for each running batch, with each of its running units. The fresh
+  session reads the tail of each output file, passes the ID of each running
+  unit to its watcher and starts no second run of a batch file while the pid of
+  its `jig batch` lives; when `jig batch` was stopped, it waits for the running
+  units, runs `jig report` and `jig close`, then runs the same batch file again.
+- Before the rollover, write the full text of your last message to Eric in the
+  section "Last message to Eric" of `handoff.md`.
 - A fresh session reads this file, `state.md`, `handoff.md`, the jig change
   log since the pinned version, the newest report if a unit runs, and the
   events of the old session (`jig orch @PROJECT@ events --old`); nothing
   else unless `state.md` names a file. Its first message to the console is its
   first update: a summary of the last session and the next steps, which cites
   the commit of `handoff.md`.
+- After every restart, the first message first restates in full the last
+  message that the previous session gave Eric, under the line
+  `Last message to Eric (previous session):`, and then gives the first update.
+  The text is in the section "Last message to Eric" of `handoff.md`. After a
+  crash, with no such section for the last session, take that message from
+  `updates.log` or from the last transcript of the session, which you read
+  for this one message only.
 - End every response with `orch <ID>`.
 - A push to `-dev` that is refused: fetch, rebase your unpushed commits, and
   push again, up to 3 rounds while git reports no conflict. A conflict in a
@@ -450,6 +484,32 @@ Stop the item and ask Eric for:
   file.
 - Eric does the first publication, the rulesets, token renewal, and the yes
   for a minor or major release.
+- A release check that fails on a fault of a test does not stop the release.
+  A fault of a test is a failure where the same code passed the same check
+  before, and the cause is in the test: a race, a time fault or a fixture
+  fault. The release unit marks each test that fails on such a fault as
+  skipped in the product, with a skip reason in plain words, in one commit
+  that changes only test files, with its ledger entry, on top of the release
+  commit. It names the skipped check and each skipped test in the entry file
+  of `prepare` (the file of the option `--entry`), so that the entry differs
+  and the rerun makes a second release commit on top of the skip commit, and
+  runs `prepare` again. It names the skipped check and each skipped test in
+  its report, with the cause, and publishes. A fault in the product still
+  stops the release: when the release unit cannot show that the cause is in
+  the test, it is a fault in the product. The fix of the test, and the end of
+  its skip, go to the backlog. `prepare` has no option for this rule. The
+  release prompt names this rule.
+- Each release plan, a patch too, ends with a cleanup task after the release
+  task, in each account that builds. The task deletes scratch builds, the
+  build output of scratch copies, mutant and probe trees, temporary folders,
+  and caches that can be made again. It names each path that it deletes, with
+  its size, in its report. It keeps every record, history and input of the
+  next task: the clones and their history, `impl/log/`, the files under
+  `~/ws/reviews/@PROJECT@/` that jig's rules name, the staged release files,
+  the transcripts, and every file that a later task or check reads. It
+  deletes nothing that a running session, check, batch or loop uses, and
+  stops no process. It is a task of change class none, and does not hold the
+  release.
 
 ## Writing to Eric
 

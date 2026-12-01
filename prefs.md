@@ -18,6 +18,42 @@ Language:
 - The order at the top of a reply: first the celebrations not yet shown, then
   the question that Eric did not answer, then the summary after a gap of about
   an hour.
+- After every restart, the first message restates in full the last message
+  that the previous session gave Eric, marked as such, under the line
+  `Last message to Eric (previous session):`, before the first update. Take
+  it from the section "Last message to Eric" of `handoff.md`. After a crash,
+  with no such section for the last session, take that message from
+  `updates.log` or from the last transcript of the session, which you read
+  for this one message only.
+- A task in a message to Eric: its purpose first, and its ID in parentheses
+  after it, at every mention, also in lists and tables, for example
+  "investigate caching problems (<ID>)". Never a bare ID, and never the ID
+  first.
+- Every mock for Eric's review is a private claude.ai link, never only a path
+  or text in the console.
+
+Big picture. When Eric says "big picture", answer in this form, in this order:
+
+1. What the project builds towards: the goal of the project, the goal of the
+   current phase, and how far along the project is.
+2. One table with the columns `When`, `What was done` and
+   `Outcome, and why it matters`. Each row gives the purpose of a task in
+   plain words, with the ID of the task in parentheses only.
+3. The action items that wait for Eric. Each item says what it does, why it
+   matters and what it unblocks, and gives its run line.
+4. A second table with the same three columns, of what was done since Eric's
+   previous message. Write the time of each message of Eric in `state.md`, so
+   that you know the time of the message before "big picture".
+
+Releases:
+
+- A release check that fails on a fault of a test is skipped, and a fault in
+  the product still stops the release. A fault of a test is a failure where
+  the same code passed the same check before, and the cause is in the test: a
+  race, a time fault or a fixture fault. When the release unit cannot show
+  that the cause is in the test, it is a fault in the product.
+- Each release plan, a patch too, ends with a cleanup task after the release
+  task, in each account that builds.
 
 Briefs, and every other message that gives Eric options:
 
