@@ -9,6 +9,7 @@ import datetime
 import json
 import os
 import pathlib
+import shutil
 import time
 
 from tests.support import CLAUDE_DOUBLE, ROOT, TempTestCase, run
@@ -112,6 +113,88 @@ class JigCtxTest(TempTestCase):
         result = self.ctx(SESSION, JIG_CTX_SOFT="250k")
         self.assertEqual((result.stdout, result.returncode), ("", 2))
         self.assertIn("JIG_CTX_SOFT", result.stderr)
+
+    def in_dev_clone(self, base=None):
+        """Make a fixture -dev clone of the project demo, with CTX_BASE in its conf file."""
+        dev = self.tmp / "demo-dev"
+        (dev / "impl" / "orch").mkdir(parents=True)
+        config = self.home / ".config" / "jig"
+        config.mkdir(parents=True)
+        lines = ["REPO=~/ws/src/demo-dev", "BRANCH=0.1"]
+        if base is not None:
+            lines.append(f"CTX_BASE={base}")
+        (config / "demo.conf").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return dev
+
+    def orch_ctx(self, cwd):
+        """Run jig ctx in cwd with the limits that the orchestrator account sets."""
+        return run([TOOL, SESSION], cwd=cwd,
+                   env=self.base_env(JIG_CTX_SOFT="150000", JIG_CTX_HARD="180000"))
+
+    def test_the_harness_base_of_the_project_is_added_to_both_limits(self):
+        # CTX_BASE=30000 with limits of 150000 and 180000: the soft limit is 180000 and
+        # the hard one 210000, each line names the sum and the base, and the readout on
+        # stdout stays as it was. A subfolder of the -dev clone finds the project too.
+        dev = self.in_dev_clone(30000)
+        self.write(179999)
+        self.assert_reads(self.orch_ctx(dev), f"179999/{WINDOW}", 0)
+        self.write(180000)
+        result = self.orch_ctx(dev)
+        self.assert_reads(result, f"180000/{WINDOW}", 3)
+        self.assertEqual(result.stderr, "jig ctx: at or above the soft limit of 180000 "
+                                        "tokens (base 30000 + 150000): start no new step\n")
+        self.write(210000)
+        result = self.orch_ctx(dev / "impl" / "orch")
+        self.assert_reads(result, f"210000/{WINDOW}", 4)
+        self.assertEqual(result.stderr, "jig ctx: at or above the hard limit of 210000 "
+                                        "tokens (base 30000 + 180000): exit after the "
+                                        "current tool call\n")
+
+    def test_with_no_key_the_limits_have_no_base(self):
+        # The conf file of the project has no CTX_BASE: 150000 tokens is the soft limit
+        # itself, and the line is the one without a base.
+        dev = self.in_dev_clone()
+        self.write(150000)
+        result = self.orch_ctx(dev)
+        self.assert_reads(result, f"150000/{WINDOW}", 3)
+        self.assertIn("soft limit of 150000 tokens: start", result.stderr)
+
+    def test_outside_a_dev_clone_the_base_of_the_conf_file_is_not_read(self):
+        # The conf file has a base, but jig ctx runs in a folder of no -dev clone, so it
+        # knows no project and uses the base 0.
+        self.in_dev_clone(30000)
+        self.write(150000)
+        self.assert_reads(self.orch_ctx(self.tmp), f"150000/{WINDOW}", 3)
+
+    def test_a_bad_base_is_named_and_the_base_0_decides(self):
+        # A base that is no whole number, and one above 100000: jig ctx says on stderr
+        # that it uses the base 0, and 150000 tokens then exits 3.
+        for bad in ("abc", "100001"):
+            with self.subTest(base=bad):
+                shutil.rmtree(self.tmp / "demo-dev", ignore_errors=True)
+                shutil.rmtree(self.home / ".config", ignore_errors=True)
+                dev = self.in_dev_clone(bad)
+                self.write(150000)
+                result = self.orch_ctx(dev)
+                self.assert_reads(result, f"150000/{WINDOW}", 3)
+                lines = result.stderr.splitlines()
+                self.assertIn(f"CTX_BASE '{bad}'", lines[0])
+                self.assertIn("using the base 0", lines[0])
+                self.assertIn("soft limit of 150000 tokens: start", lines[1])
+
+    def test_a_base_of_100000_is_still_used(self):
+        # 100000 is the largest base that counts: with it, 150000 tokens is below the
+        # soft limit of 250000.
+        dev = self.in_dev_clone(100000)
+        self.write(150000)
+        result = self.orch_ctx(dev)
+        self.assert_reads(result, f"150000/{WINDOW}", 0)
+        self.assertEqual(result.stderr, "")
+
+    def test_usage_text_names_the_harness_base(self):
+        result = self.ctx("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CTX_BASE", result.stdout)
 
     def test_a_missing_file_prints_none_and_exits_2(self):
         self.assert_reads(self.ctx(SESSION), "none (no file)", 2)

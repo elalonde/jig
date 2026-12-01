@@ -36,6 +36,14 @@ Exit codes:
 JIG_CTX_SOFT and JIG_CTX_HARD set other limits, in tokens, only for jig ctx in the
 session that runs it. jig wait does not read them: the limits of the units it waits for
 are JIG_UNIT_CTX_SOFT and JIG_UNIT_CTX_HARD (see jig wait).
+
+CTX_BASE, a key of ~/.config/jig/<project>.conf, is the harness base in tokens: the
+context a session holds before its work starts (system prompt, tools, plugins, skills,
+MCP servers, memory files). jig ctx adds it to both limits; the project is the one of
+the -dev clone that holds the working folder. Only the orchestrator account sets it,
+with JIG_CTX_SOFT=150000 and JIG_CTX_HARD=180000, so that its limits are counted above
+the harness. With no project or no key the base is 0. A value that is not a whole
+number, or is above 100000, is not used: jig ctx says so on stderr and uses the base 0.
 """
 
 import argparse
@@ -74,6 +82,9 @@ def main(argv):
             soft, hard = jig_context.limits()
         except ValueError as error:
             raise UsageError(str(error)) from None
+        base, warning = jig_context.harness_base(jig_context.project_from_cwd())
+        if warning:
+            print(f"jig ctx: {warning}", file=sys.stderr)
         session = args.session if args.session is not None else own_session()
         # The name becomes a file name in the context directory, so it may not climb
         # out of it.
@@ -86,15 +97,22 @@ def main(argv):
     print(text)
     if context is None:
         return 2
-    if context.tokens >= hard:
-        print(f"jig ctx: at or above the hard limit of {hard} tokens: exit after the "
-              "current tool call", file=sys.stderr)
+    if context.tokens >= base + hard:
+        print(f"jig ctx: at or above the hard limit of {limit_text(base, hard)}: exit after "
+              "the current tool call", file=sys.stderr)
         return 4
-    if context.tokens >= soft:
-        print(f"jig ctx: at or above the soft limit of {soft} tokens: start no new step",
-              file=sys.stderr)
+    if context.tokens >= base + soft:
+        print(f"jig ctx: at or above the soft limit of {limit_text(base, soft)}: start no "
+              "new step", file=sys.stderr)
         return 3
     return 0
+
+
+def limit_text(base, limit):
+    """Name a limit as the sum it is, so that a reader sees the base it holds."""
+    if base == 0:
+        return f"{limit} tokens"
+    return f"{base + limit} tokens (base {base} + {limit})"
 
 
 if __name__ == "__main__":

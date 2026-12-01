@@ -17,6 +17,7 @@ import datetime
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import time
@@ -28,6 +29,12 @@ DEFAULT_DIR = "/run/jig/ctx"
 # JIG_UNIT_CTX_SOFT and JIG_UNIT_CTX_HARD for jig wait.
 SOFT_LIMIT = 200000
 HARD_LIMIT = 230000
+# jig ctx adds the harness base of the project, CTX_BASE, to both of its limits. A larger
+# base than this is taken for a typing error, because it would let a session run on far
+# past the point where it should stop.
+MAX_BASE = 100000
+# The form of a project name, as the jig command checks it.
+PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
 
 MAX_AGE = datetime.timedelta(minutes=3)
 ONE_SECOND = datetime.timedelta(seconds=1)
@@ -75,6 +82,53 @@ def limits(names=("JIG_CTX_SOFT", "JIG_CTX_HARD")):
             raise ValueError(f"{name} must be a whole number of tokens, not {value!r}")
         found.append(int(value) if value else default)
     return tuple(found)
+
+
+def project_from_cwd(cwd=None):
+    """Return the project of the nearest -dev clone around the working folder, or None.
+
+    This is the rule by which the jig command finds the project of a command that names
+    none: the folder <project>-dev that holds the working folder.
+    """
+    folder = pathlib.Path(os.path.realpath(cwd if cwd is not None else os.getcwd()))
+    for candidate in (folder, *folder.parents):
+        name = candidate.name
+        if name.endswith("-dev") and PROJECT_NAME.fullmatch(name[:-len("-dev")]):
+            return name[:-len("-dev")]
+    return None
+
+
+def harness_base(project):
+    """Return the harness base of the project in tokens, and a warning line or None.
+
+    The harness base is the part of the context that a session holds before its work
+    starts: the system prompt, the tools, the plugins and the memory files. It is the key
+    CTX_BASE of the project's conf file, and only the orchestrator account sets it. With
+    no project, no conf file or no key, the base is 0. A value that is not a whole
+    number of at most MAX_BASE is not used: the base is then 0, which ends a session
+    earlier, never later, and the warning names the value.
+    """
+    if project is None:
+        return 0, None
+    path = pathlib.Path(os.path.expanduser(f"~/.config/jig/{project}.conf"))
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return 0, None
+    value = None
+    # The conf file is read as data, as everywhere in jig: it is never run.
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, found = line.split("=", 1)
+            if key.strip() == "CTX_BASE":
+                value = found.strip().strip("\"'")
+    if not value:
+        return 0, None
+    if not value.isdigit() or int(value) > MAX_BASE:
+        return 0, (f"CTX_BASE {value!r} in {path} is not a whole number of at most "
+                   f"{MAX_BASE} tokens; using the base 0")
+    return int(value), None
 
 
 def _count(value, least):
