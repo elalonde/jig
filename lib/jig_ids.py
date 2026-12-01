@@ -53,11 +53,15 @@ def fixed_bounded(text):
 # The IDs of the process records and the approval tags, one regular expression
 # each: decisions, phase decisions, questions, implementer questions,
 # requirements, open items, findings, then the spec, spec revision,
-# implementation and kickoff tags. Lint A keeps these out of test strings. A
-# unit name alone is not among them, because its form also fits ordinary short
-# words. Each pattern fits the general form above. The template of the lint A
-# pattern file holds these lines as they are, and the test of jig new compares
-# the two.
+# implementation and kickoff tags, and last the spec, spec revision and
+# implementation tags of a phase whose number has one lower-case letter after
+# it, for a phase between two numbered ones. Lint A keeps these out of test
+# strings. A unit name alone is not among them, because its form also fits
+# ordinary short words. Each pattern fits the general form above, except the
+# spec and implementation tags of a lettered phase, which end with the letter;
+# lint A searches for them with its own bounds, and record IDs never take that
+# form, so the general form stays as it is. The template of the lint A pattern
+# file holds these lines as they are, and the test of jig new compares the two.
 PROCESS_ID_PATTERNS = (
     r"D-[0-9]+",
     r"P[0-9]+-D[0-9]+",
@@ -70,6 +74,9 @@ PROCESS_ID_PATTERNS = (
     r"spec-p[0-9]+r[0-9]+",
     r"impl-p[0-9]+",
     r"kickoff-r[0-9]+",
+    r"spec-p[0-9]+[a-z]",
+    r"spec-p[0-9]+[a-z]r[0-9]+",
+    r"impl-p[0-9]+[a-z]",
 )
 
 

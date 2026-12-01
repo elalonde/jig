@@ -389,6 +389,22 @@ class LintATest(TempTestCase):
         self.write_check('it "reads the input"', "  expect 'from spec-p2r1 on'")
         self.assert_refused("process ID in a test string: spec-p2r1")
 
+    def test_lint_a_refuses_the_tags_of_a_lettered_phase_in_a_test_string(self):
+        # The spec, revision and impl tags of a phase with a letter, such as the phase
+        # between 7 and 8, are process IDs like the tags of a numbered phase.
+        for tag in ("spec-p7b", "spec-p7br1", "impl-p7b"):
+            with self.subTest(tag=tag):
+                self.write_patterns()
+                self.write_check('it "reads the input"', f"  expect 'from {tag} on'")
+                self.assert_refused(f"checks/reads.sh:2: process ID in a test string: {tag}")
+
+    def test_lint_a_passes_a_lettered_phase_tag_with_a_capital_or_two_letters(self):
+        # Only one lower-case letter makes a lettered phase, so these are no tags.
+        self.write_patterns()
+        self.write_check('it "reads the input"', "  expect 'spec-p7B'", "  expect 'spec-p7bb'",
+                         "  expect 'impl-p7bc'", "  expect 'spec-p7Br1'")
+        self.assert_clean()
+
     def test_lint_a_allowance_line_passes_process_ids_in_strings_only(self):
         # With the allowance line a record ID in a string passes, but a control ID
         # in a test name is still refused.

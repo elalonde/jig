@@ -44,13 +44,27 @@ class IdsTest(unittest.TestCase):
 
     def test_each_process_id_pattern_matches_its_example_in_the_general_form(self):
         # One example per pattern, in the order of the constant: each pattern matches
-        # its example as a whole, and the example fits the general form.
+        # its example as a whole, and the example fits the general form. The spec and
+        # impl tags of a lettered phase end with the letter, so they are left out of
+        # the general form; the revision of such a phase ends with a digit and fits it.
         examples = ("D-1", "P2-D4", "Q-12", "IQ-3", "R-48", "OI-7", "F-2",
-                    "spec-p2", "spec-p2r1", "impl-p1", "kickoff-r3")
+                    "spec-p2", "spec-p2r1", "impl-p1", "kickoff-r3",
+                    "spec-p7b", "spec-p7br1", "impl-p7b")
+        ending_with_a_letter = {"spec-p7b", "impl-p7b"}
         self.assertEqual(len(examples), len(jig_ids.PROCESS_ID_PATTERNS))
         for pattern, example in zip(jig_ids.PROCESS_ID_PATTERNS, examples):
             self.assertIsNotNone(re.fullmatch(pattern, example), (pattern, example))
-            self.assertIsNotNone(jig_ids.GENERAL_ID.fullmatch(example), example)
+            if example not in ending_with_a_letter:
+                self.assertIsNotNone(jig_ids.GENERAL_ID.fullmatch(example), example)
+
+    def test_the_tags_of_a_lettered_phase_take_one_lower_case_letter(self):
+        # A capital letter or a second letter after the phase number is no process ID,
+        # and the letter form leaves the plain spec revision to its own pattern.
+        patterns = jig_ids.PROCESS_ID_PATTERNS[-3:]
+        for text in ("spec-p7B", "spec-p7bb", "spec-p7Br1", "spec-p7bbr1", "impl-p7B",
+                     "impl-p7bb", "spec-p7", "spec-p7r1", "impl-p7"):
+            for pattern in patterns:
+                self.assertIsNone(re.fullmatch(pattern, text), (pattern, text))
 
     def test_process_id_patterns_leave_out_a_unit_name(self):
         # A prompt name on its own is no process ID: no pattern matches it.
