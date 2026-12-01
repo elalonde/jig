@@ -6,6 +6,7 @@ usage: jig-start-worker <project> <role> <ID> <prompt> --expected <minutes> --mo
            [--approved-tag <tag>] [--head <commit>] [--stage all|check|launch]
            [--add-dir <directory>]... [--hook <base64 text>] [--clones <base64 text>]
            [--trust <base64 text>] [--unit-state <base64 text>] [--jig-version <version>]
+           [--earlier-start]
 
 The check stage refuses, in order: a lock, a live session of that name, a role
 account that differs, no fetch or the wrong branch, a dirty tree, a failed
@@ -20,11 +21,29 @@ tag of --approved-tag, which jig start passes in the implementer account: a spec
 or kickoff-rN, the tag of the kickoff record, before the project has any spec tag.
 A change to
 impl/orch/updates.log alone does not make the tree dirty, because jig orch appends
-idle lines there between the orchestrator's commits. The launch
+idle lines there between the orchestrator's commits.
+
+Local commits of the -dev clone, which origin does not have, are kept at a restart
+of the same ID: when the unit's progress file ~/ws/reviews/<project>/<ID>-progress.md
+exists here, or when jig start passes --earlier-start because the status log on
+origin holds a start line of the ID. A unit that stopped with a commit it could not
+push then gets that commit back. At such a restart a clone that is only ahead of
+origin stays as it is, and a clone that has fallen behind too gets its local commits
+rebased onto origin, each one kept, also one whose change origin already holds. A
+rebase that stops is aborted, so the clone stays at its old HEAD, and the start is
+refused with the commits named. At any other start a local commit is refused, with
+each one named, because a unit with another ID must not push the commits of a stopped
+one under its own name. Nothing here resets the clone, drops a commit or pushes one.
+
+At a restart the first message of the session is one line that tells the unit to
+read its progress file first, and then the prompt; the prompt file stays as it was.
+The launch
 stage takes the lock, brings the clone to origin, installs or removes jig's
 pre-commit and commit-msg hooks in the product clone, sets the effort, places the
 prompt, refreshes the approved worktree, marks the -dev clone and each folder it
-passes as trusted in Claude Code, writes "starting <time>" to the unit's state file
+passes as trusted in Claude Code, removes the first-tool file of an earlier start,
+which jig wait reads as the time of this start's first tool call, writes
+"starting <time>" to the unit's state file
 ~/ws/reviews/<project>/<ID>-state in place of the file of an earlier start, and
 starts the session with the path of that file in JIG_UNIT_STATE, where the hooks of
 lib/jig_unit_state.py find it. That module comes as --unit-state, for the same
@@ -223,7 +242,54 @@ def check_session(session):
         refuse("session", f"tmux session {session} exists")
 
 
-def check_clone(conf, tags):
+def progress_path(project, unit):
+    return pathlib.Path(os.path.expanduser(f"~/ws/reviews/{project}/{unit}-progress.md"))
+
+
+def local_commits(clone, upstream):
+    """Return the commits of HEAD that the upstream lacks, oldest first, as "hash subject"."""
+    listed = git(clone, "log", "--reverse", "--format=%h %s", f"{upstream}..HEAD")
+    if listed.returncode != 0:
+        refuse("fast-forward", f"cannot list the commits of {clone} that are not on "
+                               f"{upstream}: {last_line(listed)}")
+    return listed.stdout.splitlines()
+
+
+def catch_up(clone, branch, restart):
+    """Bring the clone to origin, keeping its local commits only at a restart.
+
+    The rebase reapplies each local commit, also one that origin already holds and
+    that would become empty, so that no commit of the unit is lost on the way. A
+    rebase that stops for any reason is aborted, so the clone is never left in the
+    middle of one.
+    """
+    upstream = f"refs/remotes/origin/{branch}"
+    local = local_commits(clone, upstream)
+    if not local:
+        merged = git(clone, "merge", "-q", "--ff-only", upstream)
+        if merged.returncode != 0:
+            refuse("fast-forward", f"{branch} cannot fast-forward to origin: {last_line(merged)}")
+        return
+    named = "; ".join(local)
+    if not restart:
+        refuse("fast-forward", f"{clone} holds commits that origin/{branch} does not have, "
+                               f"and this is not a restart of the same ID: {named}")
+    if git(clone, "merge-base", "--is-ancestor", upstream, "HEAD").returncode == 0:
+        return
+    old = git_out(clone, "rev-parse", "--short", "HEAD")
+    rebased = git(clone, "rebase", "-q", "--reapply-cherry-picks", "--empty=keep", upstream)
+    if rebased.returncode == 0:
+        return
+    aborted = git(clone, "rebase", "--abort")
+    if aborted.returncode != 0:
+        refuse("fast-forward", f"the rebase of the local commits of {clone} onto "
+                               f"origin/{branch} stopped, and git rebase --abort failed: "
+                               f"{last_line(aborted)}; the commits are: {named}")
+    refuse("fast-forward", f"the local commits of {clone} do not rebase onto origin/{branch} "
+                           f"without a conflict; the clone stays at {old}: {named}")
+
+
+def check_clone(conf, tags, restart=False):
     clone, branch = conf["REPO"], conf["BRANCH"]
     if not os.path.isdir(clone):
         refuse("fetch", f"no clone at {clone}")
@@ -246,11 +312,12 @@ def check_clone(conf, tags):
         if status.returncode == 0 else []
     if dirty:
         refuse("clean", f"{clone} is not clean: {dirty[0]}")
-    merged = git(clone, "merge", "-q", "--ff-only", f"refs/remotes/origin/{branch}")
-    if merged.returncode != 0:
-        refuse("fast-forward", f"{branch} cannot fast-forward to origin: {last_line(merged)}")
+    catch_up(clone, branch, restart)
     head = git_out(clone, "rev-parse", "HEAD")
-    if head != origin_head:
+    if restart:
+        if git(clone, "merge-base", "--is-ancestor", origin_head, "HEAD").returncode != 0:
+            refuse("head", f"HEAD {head} does not hold origin/{branch} {origin_head}")
+    elif head != origin_head:
         refuse("head", f"HEAD {head} is not origin/{branch} {origin_head}")
     for tag in tags:
         if not git_out(clone, "ls-remote", "--tags", "origin", f"refs/tags/{tag}"):
@@ -290,15 +357,13 @@ def check_kickoff_tag(clone, tag):
                       "line names its tag (spec-pN, spec-p<N>r<M>, spec-X.Y or spec-X.YrM)")
 
 
-def bring_to_origin(conf, head):
+def bring_to_origin(conf, head, restart=False):
     """Bring the clone to the origin head, which holds the status commit when jig start ran."""
     clone, branch = conf["REPO"], conf["BRANCH"]
     fetched = git(clone, "fetch", "-q", "origin")
     if fetched.returncode != 0:
         refuse("fetch", f"cannot fetch origin in {clone}: {last_line(fetched)}")
-    merged = git(clone, "merge", "-q", "--ff-only", f"refs/remotes/origin/{branch}")
-    if merged.returncode != 0:
-        refuse("fast-forward", f"{branch} cannot fast-forward to origin: {last_line(merged)}")
+    catch_up(clone, branch, restart)
     if head and git(clone, "merge-base", "--is-ancestor", head, "HEAD").returncode != 0:
         refuse("head", f"{clone} does not contain {head}")
 
@@ -857,8 +922,10 @@ def existing_dirs(directories):
     return [directory for directory in expanded if os.path.isdir(directory)]
 
 
-def open_session(session, clone, model, directories, prompt, tee, state):
+def open_session(session, clone, model, directories, prompt, tee, state, first_line=None):
     """Start Claude Code in tmux with the prompt as its first message, teeing the pane.
+
+    A first line, when given, stands on its own line before the prompt in that message.
 
     Claude Code gets the path of the state file in JIG_UNIT_STATE, and its hooks
     inherit it, so they know where to write.
@@ -872,13 +939,17 @@ def open_session(session, clone, model, directories, prompt, tee, state):
     """
     channel = f"jig-start-{session}"
     add_dirs = "".join(f"--add-dir {shlex.quote(directory)} " for directory in directories)
+    # The two quoted parts join into one word, so the message stays one argument.
+    message = f'"$(cat {shlex.quote(str(prompt))})"'
+    if first_line:
+        message = shlex.quote(first_line + "\n") + message
     inner = (
         f"export PATH={shlex.quote(os.environ.get('PATH', ''))}:$PATH; "
         "unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT; "
         f"export JIG_UNIT_STATE={shlex.quote(str(state))}; "
         f"tmux wait-for {shlex.quote(channel)}; "
         f"exec claude {add_dirs}--model {shlex.quote(model)} --name {shlex.quote(session)} "
-        f'"$(cat {shlex.quote(str(prompt))})"'
+        f"{message}"
     )
     created = tmux("new-session", "-d", "-s", session, "-x", "200", "-y", "50", "-c", str(clone),
                    session_command(inner))
@@ -913,11 +984,43 @@ def watch_pane(session):
         time.sleep(POLL_SECONDS)
 
 
+def is_restart(args):
+    """Say whether this start is a restart of the same ID, which may keep local commits."""
+    return args.earlier_start or progress_path(args.project, args.unit).exists()
+
+
+def restart_line(project, unit):
+    """Return the line that goes before the prompt at a restart, or None at a first start.
+
+    A restart that reads its progress file first does not spend its context on reading
+    again what the earlier start read. The line says that it is not part of the prompt,
+    so that the copy of the prompt that the unit writes from its first message leaves
+    it out.
+    """
+    if not progress_path(project, unit).exists():
+        return None
+    path = f"~/ws/reviews/{project}/{unit}-progress.md"
+    return (f"RESTART: {path} exists. Read it first, go to the first step not marked done, "
+            "and read only the files that this step and the steps after it need. The steps "
+            "of the progress file are those of the prompt at the earlier start. This line is "
+            "not part of the prompt.")
+
+
+def remove_first_tool(state):
+    """Remove the first-tool file of an earlier start, before this start writes its state."""
+    first = unit_state_module()["first_tool_path"](state)
+    try:
+        first.unlink(missing_ok=True)
+    except OSError as error:
+        refuse("state", f"cannot remove {first}: {error.strerror}")
+
+
 def check(args, conf, session):
     check_lock(args.project, args.account)
     check_session(session)
     check_account(conf, args.role, args.account)
-    check_clone(conf, [*args.tag, *([args.approved_tag] if args.approved_tag else [])])
+    check_clone(conf, [*args.tag, *([args.approved_tag] if args.approved_tag else [])],
+                is_restart(args))
     if args.approved_tag:
         check_kickoff_tag(conf["REPO"], args.approved_tag)
     product = product_clone(conf)
@@ -935,7 +1038,7 @@ def launch(args, conf, session):
     # fails after its start line went to origin leaves a unit that jig close --dead finds.
     lock = take_lock(args.project, args.account, session, args.expected)
     try:
-        bring_to_origin(conf, args.head)
+        bring_to_origin(conf, args.head, is_restart(args))
         place_hook(conf, args.project, args.hook)
         set_effort(clone, args.model, args.effort, allow_ctx=True)
         prompt = place_prompt(args.prompt, args.project, args.unit)
@@ -949,8 +1052,10 @@ def launch(args, conf, session):
         directories = existing_dirs(args.add_dir)
         set_trust_marks(args.account, clone, directories)
         state = state_path(args.project, args.unit)
+        remove_first_tool(state)
         write_starting(state)
-        open_session(session, clone, args.model, directories, prompt, tee, state)
+        open_session(session, clone, args.model, directories, prompt, tee, state,
+                     restart_line(args.project, args.unit))
         watch_pane(session)
     except Refused as error:
         if args.head is None and not session_alive(session):
@@ -982,6 +1087,7 @@ def parse_args(argv):
     parser.add_argument("--trust", type=decode_clones, default=None)
     parser.add_argument("--unit-state", type=decode_clones, default=None)
     parser.add_argument("--jig-version")
+    parser.add_argument("--earlier-start", action="store_true")
     args = parser.parse_args(argv)
     if not PROJECT.fullmatch(args.project):
         parser.error(f"bad project: {args.project}")

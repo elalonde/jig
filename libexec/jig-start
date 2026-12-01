@@ -27,6 +27,11 @@ refuses it, so that no implementer unit works from the kickoff record while an
 approved spec exists. In the other accounts a kickoff tag on the ROLE line is only
 checked to be on origin, as every tag there is.
 
+Before that check, jig start reads the status log on origin: when it holds a start
+line of this ID, this start is a restart of the same ID, and the worker keeps the
+local commits of its -dev clone, rebased onto origin when origin moved; at any other
+start it refuses them (libexec/jig-start-worker). This account's own clone keeps
+the stricter rule: a local commit there stops the status commit.
 Only then the status commit goes to origin, committed alone in this account's clone;
 a refused push gets one fetch and one rebase with --autostash, so an uncommitted
 change in that clone, such as those idle lines, stays in place. Then the prompt
@@ -270,6 +275,22 @@ def write_status(conf, unit):
     return worker.git_out(clone, "rev-parse", "HEAD")
 
 
+def earlier_start(conf, unit):
+    """Say whether the status log on origin holds a start line of this ID.
+
+    It is read before this start writes its own line. A fetch that fails leaves the
+    last view of origin, which can only miss a start line, so the worker then keeps
+    no local commit; the status commit refuses later anyway when origin is gone.
+    """
+    clone, branch = conf["REPO"], conf["BRANCH"]
+    worker.git(clone, "fetch", "-q", "origin")
+    log = worker.git(clone, "show", f"refs/remotes/origin/{branch}:{STATUS_LOG}")
+    if log.returncode != 0:
+        return False
+    started = re.compile(rf"\S+ {re.escape(unit)} start started(?: |$)")
+    return any(started.match(line) for line in log.stdout.splitlines())
+
+
 def copy_prompt(account, args):
     """Send the prompt and its inbox directory to the worker account's prompt tree."""
     script = 'mkdir -p "$HOME/ws/prompts/$1" && exec tar -xf - -C "$HOME/ws/prompts/$1"'
@@ -327,8 +348,12 @@ def start(args):
     if args.role == "rev" and account in worker.role_accounts(conf, "spec"):
         list_role = "spec"
 
-    branch = ["--branch", conf["BRANCH"]]
-    run_worker(account, args, "check", branch, tags, approved_tag)
+    # What both stages of the worker get. The earlier start is decided before the
+    # status commit, which adds a start line of this ID itself.
+    both = ["--branch", conf["BRANCH"]]
+    if earlier_start(conf, args.unit):
+        both.append("--earlier-start")
+    run_worker(account, args, "check", both, tags, approved_tag)
     model = select_model(text, args.model)
     add_dirs = [word for directory in session_folders(conf, args.project, account, list_role)
                 for word in ("--add-dir", directory)]
@@ -337,7 +362,7 @@ def start(args):
     head = write_status(conf, args.unit)
     copy_prompt(account, args)
     run_worker(account, args, "launch",
-               [*branch, "--head", head, "--model", model, "--expected", str(args.expected),
+               [*both, "--head", head, "--model", model, "--expected", str(args.expected),
                 "--hook", hook, *add_dirs],
                [], approved_tag)
 

@@ -382,9 +382,11 @@ class StartPreconditionTest(StartCase):
         self.assert_refused(self.start(), "fast-forward")
 
     def test_start_refuses_a_head_ahead_of_origin(self):
+        # With no earlier start of the ID, a local commit is not the unit's own, so the
+        # start refuses it as a failed fast-forward.
         (self.worker_clone / "local.md").write_text("local\n", encoding="utf-8")
         self.git_commit_all(self.worker_clone)
-        self.assert_refused(self.start(), "head")
+        self.assert_refused(self.start(), "fast-forward")
 
     def test_start_refuses_a_tag_that_is_only_local(self):
         self.replace_in_prompt("Spec tag: spec-p0.", "Spec tag: spec-p0, kickoff-r3.")
@@ -938,6 +940,174 @@ git push -q origin master
         self.assertIn("refused: lock:", result.stderr)
         self.assertEqual(self.lock().read_text(encoding="utf-8"), "other\n")
         self.assertFalse(self.worker_file("claude-args").exists())
+
+
+class StartLocalCommitsTest(StartCase):
+    """Commits of the worker's -dev clone that origin lacks, at a restart and at a first start.
+
+    A unit that stopped with a commit it could not push leaves that commit in the clone.
+    A restart of the same ID must keep it; a start of another ID must not take it over.
+    """
+
+    def progress(self, unit="demo"):
+        return self.worker_home / "ws" / "reviews" / "jig" / f"{unit}-progress.md"
+
+    def write_progress(self):
+        self.progress().parent.mkdir(parents=True, exist_ok=True)
+        self.progress().write_text("# demo progress\n- step 1: done\n", encoding="utf-8")
+
+    def commit_in(self, clone, name, text, subject):
+        (clone / name).write_text(text, encoding="utf-8")
+        self.ok(["git", "-C", clone, "add", "-A"])
+        self.ok(["git", "-C", clone, "commit", "-q", "--no-verify", "-m", subject])
+        return self.ok(["git", "-C", clone, "rev-parse", "--short", "HEAD"])
+
+    def push_from_seed_as(self, name, text, subject):
+        self.commit_in(self.seed, name, text, subject)
+        self.ok(["git", "-C", self.seed, "push", "-q", "origin", "master"])
+
+    def push_earlier_start_line(self):
+        """Put a start line of the ID into the status log on origin, as an earlier start did."""
+        log = self.seed / "impl" / "log" / "status.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("2026-11-30T10:00:00-08:00 demo start started 0123abc\n", encoding="utf-8")
+        self.git_commit_all(self.seed)
+        self.ok(["git", "-C", self.seed, "push", "-q", "origin", "master"])
+
+    def worker_subjects(self):
+        return self.ok(["git", "-C", self.worker_clone, "log", "--format=%s", "master"]
+                       ).splitlines()
+
+    def worker_head(self):
+        return self.ok(["git", "-C", self.worker_clone, "rev-parse", "HEAD"])
+
+    def assert_no_rebase_left(self):
+        git_dir = self.worker_clone / ".git"
+        self.assertFalse((git_dir / "rebase-merge").exists())
+        self.assertFalse((git_dir / "rebase-apply").exists())
+        self.assertEqual(self.ok(["git", "-C", self.worker_clone, "status", "--porcelain"]), "")
+
+    def test_start_keeps_a_commit_ahead_of_origin_at_a_restart_with_a_progress_file(self):
+        # A restart, told by the progress file, with one local commit: the start goes
+        # on, and the commit stays, now on top of the status commit.
+        self.write_progress()
+        self.commit_in(self.worker_clone, "local.md", "local\n", "unpushed work")
+        result = self.start()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.worker_subjects()[:2], ["unpushed work", "status: demo start"])
+        self.assertEqual(self.ok(["git", "-C", self.worker_clone, "rev-parse", "HEAD~1"]),
+                         self.origin_head())
+        self.assertNotIn("unpushed work", self.origin_subjects())
+
+    def test_start_keeps_a_commit_ahead_of_origin_at_a_restart_from_the_status_log(self):
+        # No progress file, but the status log on origin holds a start line of the ID:
+        # that too is a restart, and the local commit stays.
+        self.push_earlier_start_line()
+        self.ok(["git", "-C", self.worker_clone, "pull", "-q", "--ff-only"])
+        self.commit_in(self.worker_clone, "local.md", "local\n", "unpushed work")
+        result = self.start()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.worker_subjects()[:2], ["unpushed work", "status: demo start"])
+
+    def test_start_of_another_id_refuses_the_local_commit_and_names_it(self):
+        # The same clone, with no start line and no progress file of this ID: the commit
+        # is not this unit's, so the start refuses and names it by hash and subject.
+        self.write_progress()
+        self.commit_in(self.worker_clone, "local.md", "local\n", "unpushed work")
+        before = self.worker_head()
+        prompt = self.home / "ws" / "prompts" / "jig" / "other.md"
+        prompt.write_text(self.prompt.read_text(encoding="utf-8").replace("demo", "other"),
+                          encoding="utf-8")
+        result = self.start(unit="other", prompt=prompt)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("refused: fast-forward:", result.stderr)
+        short = self.ok(["git", "-C", self.worker_clone, "rev-parse", "--short", "HEAD"])
+        self.assertIn(f"{short} unpushed work", result.stderr)
+        self.assertEqual(self.worker_head(), before)
+        self.assertNotIn("status: other start", self.origin_subjects())
+
+    def test_start_rebases_a_local_commit_onto_a_new_origin_commit_at_a_restart(self):
+        # Both sides moved, with no conflict: the local commit ends on top of the origin
+        # commit and of the status commit, and no commit is lost.
+        self.write_progress()
+        self.commit_in(self.worker_clone, "local.md", "local\n", "unpushed work")
+        self.push_from_seed_as("theirs.md", "theirs\n", "origin work")
+        result = self.start()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.worker_subjects()[:3],
+                         ["unpushed work", "status: demo start", "origin work"])
+        self.assertTrue((self.worker_clone / "local.md").exists())
+        self.assert_no_rebase_left()
+
+    def test_start_keeps_a_local_commit_whose_change_origin_already_holds(self):
+        # Origin got the same change by another commit. The local commit becomes empty
+        # on top of it, and is still kept, so that nothing the unit made is dropped.
+        self.write_progress()
+        self.commit_in(self.worker_clone, "same.md", "same\n", "unpushed work")
+        self.push_from_seed_as("same.md", "same\n", "origin work")
+        result = self.start()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.worker_subjects()[:3],
+                         ["unpushed work", "status: demo start", "origin work"])
+
+    def test_start_refuses_a_conflict_names_the_commit_and_leaves_the_clone_as_it_was(self):
+        # Both sides changed the same file: the rebase stops, is aborted, and the start
+        # refuses with the local commit named; the clone keeps its old HEAD and its commit.
+        self.write_progress()
+        short = self.commit_in(self.worker_clone, "both.md", "local\n", "unpushed work")
+        before = self.worker_head()
+        self.push_from_seed_as("both.md", "theirs\n", "origin work")
+        result = self.start()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("refused: fast-forward:", result.stderr)
+        self.assertIn(f"{short} unpushed work", result.stderr)
+        self.assertNotIn("status: demo start", self.origin_subjects())
+        self.assertFalse(self.worker_file("claude-args").exists())
+        self.assertEqual(self.worker_head(), before)
+        self.assertEqual(self.ok(["git", "-C", self.worker_clone, "symbolic-ref", "--short",
+                                  "HEAD"]), "master")
+        self.assert_no_rebase_left()
+
+
+class StartRestartLineTest(StartCase):
+    """The first message of a restart, and the first-tool file of an earlier start."""
+
+    RESTART = ("RESTART: ~/ws/reviews/jig/demo-progress.md exists. Read it first, go to the "
+               "first step not marked done, and read only the files that this step and the "
+               "steps after it need. The steps of the progress file are those of the prompt "
+               "at the earlier start. This line is not part of the prompt.")
+
+    def reviews(self, name):
+        path = self.worker_home / "ws" / "reviews" / "jig" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def test_start_puts_the_restart_line_before_the_prompt_when_a_progress_file_exists(self):
+        # A progress file of the ID is there: the first message is the restart line,
+        # then the prompt in full, and the prompt file in the worker is the prompt alone.
+        self.reviews("demo-progress.md").write_text("- step 1: done\n", encoding="utf-8")
+        result = self.start()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        prompt = self.prompt.read_text(encoding="utf-8")
+        self.assertEqual(self.claude_args()[-1], f"{self.RESTART}\n{prompt.rstrip(chr(10))}")
+        copied = self.worker_home / "ws" / "prompts" / "jig" / "demo.md"
+        self.assertEqual(copied.read_text(encoding="utf-8"), prompt)
+
+    def test_start_gives_the_prompt_alone_with_no_progress_file(self):
+        result = self.start()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.claude_args()[-1],
+                         self.prompt.read_text(encoding="utf-8").rstrip("\n"))
+
+    def test_start_removes_the_first_tool_file_of_an_earlier_start(self):
+        # An earlier start left its first-tool time; this start must not inherit it,
+        # or jig wait would count from the old session's first tool call.
+        first = self.reviews("demo-first-tool")
+        first.write_text("2026-11-29T10:00:00-08:00\n", encoding="utf-8")
+        result = self.start()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.wait_for(self.worker_file("claude-cwd"))
+        self.assertFalse(first.exists())
 
 
 class StartFolderTrustTest(StartCase):
