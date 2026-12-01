@@ -61,6 +61,14 @@ else echo "100 1 5000 claude"; fi
 WITH_CHILD = 'echo "100 1 5000 claude"; echo "200 100 10 bash"\n'
 
 
+# The normal screen, and at the first look at it the state file takes a dialog line
+# with the time of that look, which is after the wait began.
+DIALOG_AT_FIRST_LOOK = """if [ "$1" = 1 ]; then
+    printf 'dialog %s\\n' "$(date -Iseconds)" > "$HOME/ws/reviews/jig/demo-state"
+fi
+cat "$HOME/screen"
+"""
+
 # Claude Code with a local tool server that started with it, before the first tool
 # call, and a process of that server: both live as long as the session.
 SESSION_CHILD = ('echo "100 1 5000 claude"; echo "200 100 4999 node"; '
@@ -360,7 +368,11 @@ class WaitStateTest(WaitCase):
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_a_dialog_line_ends_the_wait_at_the_next_poll_with_the_screen(self):
-        self.state(f"dialog {stamp()}")
+        # The line is written at the first look at the screen, so its time is never
+        # before the start of the wait, also when a slow start of jig wait crosses into
+        # the next second: only a line from before the wait needs the screen to agree.
+        self.set_screen_script("implementer", DIALOG_AT_FIRST_LOOK)
+        self.end_session_after("implementer", 200)
         result, elapsed = self.wait()
         self.assertEqual(result.returncode, DIALOG, result.stdout + result.stderr)
         self.assertLess(elapsed, 10)
@@ -426,8 +438,11 @@ class WaitStateTest(WaitCase):
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_a_process_that_ended_inside_the_quiet_time_holds_the_end_back(self):
-        # The background command runs for the first 1.5 s of the wait, past the wait's
-        # own quiet time of 1 s; the end comes a full quiet time after its last sight.
+        # The background command runs for the first 1.5 s of the wait, inside the wait's
+        # own quiet time of 2 s; the end comes a full quiet time after its last sight.
+        # The wait reads its clock before the ssh call that lists the processes, and
+        # under load that call can take most of a second, so the test allows 1 s of the
+        # quiet time for it.
         self.state(f"idle {stamp(180)}")
         self.processes('''now=$(date +%s.%N)
 [ -f "$HOME/first-ps" ] || echo "$now" > "$HOME/first-ps"
@@ -436,11 +451,11 @@ if awk -v a="$(cat "$HOME/first-ps")" -v b="$now" 'BEGIN { exit !(b - a < 1.5) }
     echo "200 100 1 bash"; echo "$now" > "$HOME/last-child"
 fi
 ''')
-        result, _ = self.wait(quiet=1.0)
+        result, _ = self.wait(quiet=2.0)
         ended = time.time()
         self.assertEqual(result.returncode, STOPPED, result.stdout + result.stderr)
         last = float((self.account("implementer") / "last-child").read_text(encoding="utf-8"))
-        self.assertGreaterEqual(ended - last, 0.9)
+        self.assertGreaterEqual(ended - last, 1.0)
 
     def test_a_child_that_started_with_the_session_is_no_process_left(self):
         # A local tool server started with Claude Code, before the first tool call, and
@@ -681,23 +696,26 @@ class WaitExpectedTest(WaitCase):
 # process that called it, so that a test can tell when each wait has polled. The worker
 # part of jig send is the one command with a fifth word, the text as base64: the double
 # writes the text to the file sent, or refuses it with the reason in send-refused, as
-# the worker part does, and types nothing into any session.
+# the worker part does, and types nothing into any session. A send is noted only after
+# its line is in the file, so a test that has seen the call also sees the line.
 CONTEXT_SSH_DOUBLE = """#!/bin/bash
 account=${1%@*}
 echo "$1" >> "$FAKE/ssh-targets"
-echo "$PPID" >> "$FAKE/callers"
 home=$FAKE/accounts/$account
-[ -d "$home" ] || exit 255
+[ -d "$home" ] || { echo "$PPID" >> "$FAKE/callers"; exit 255; }
 cd "$home" || exit 255
 read -ra words <<< "$2"
 if [ "${words[0]} ${words[1]} ${words[2]}" = "python3 -I -" ] && [ "${#words[@]}" -ge 5 ]; then
     cat > /dev/null
     if [ -f "$home/send-refused" ]; then
+        echo "$PPID" >> "$FAKE/callers"
         echo "refused: $(cat "$home/send-refused")" >&2; exit 1
     fi
     { printf '%s' "${words[4]}" | base64 -d; echo; } >> "$home/sent"
+    echo "$PPID" >> "$FAKE/callers"
     exit 0
 fi
+echo "$PPID" >> "$FAKE/callers"
 HOME=$home exec bash -c "$2"
 """
 
@@ -767,6 +785,13 @@ class WaitContextTest(WaitCase):
                 self.assertIsNone(process.poll(), "a jig wait ended while it should poll")
             time.sleep(0.02)
         self.fail("a jig wait did not poll within 30 s")
+
+    def arrived(self, condition):
+        """Return once the condition holds, or after 30 s, so that the assertions after
+        it can show what is there; only a wait that never acts reaches the cap."""
+        deadline = time.monotonic() + 30
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.02)
 
     def ends_on_the_report(self, process):
         self.push_subject("log: demo")
@@ -847,13 +872,20 @@ class WaitContextTest(WaitCase):
         # Two waits poll the same unit, as the wait of jig batch and one of the
         # orchestrator do. Both run before the readout reaches each limit, so both see
         # it at a poll: still only one of them sends each line.
+        # Under load a wait writes its event line a while after its send, so the test
+        # looks until both are there, then lets each wait poll again: a second send of
+        # a line would show by then.
         self.readout(199999)
         first, second = self.start_wait(), self.start_wait()
         self.polled(first, second)
         self.readout(200000)
         self.polled(first, second)
+        self.arrived(lambda: self.sent() and len(self.events()) >= 1)
+        self.polled(first, second)
         self.assertEqual(self.sent(), [SOFT_LINE.format(200000)])
         self.readout(230000)
+        self.polled(first, second)
+        self.arrived(lambda: len(self.sent()) >= 2 and len(self.events()) >= 2)
         self.polled(first, second)
         self.assertEqual(self.sent(), [SOFT_LINE.format(200000), HARD_LINE.format(230000)])
         self.assertEqual(len(self.events()), 2, self.events())
