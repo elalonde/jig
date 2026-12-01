@@ -85,7 +85,7 @@ change at a unit that was not stuck; and the orchestrator's backlog, for the
 unit limits, after units got false context lines at the orchestrator's own
 limits.
 
-Units: 0 minor, 3 patch, 10 none
+Units: 0 minor, 3 patch, 11 none
 
 ## 0.10.11
 
