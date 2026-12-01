@@ -5,6 +5,82 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.13
+
+What changed: `jig batch` starts each ready row whose account has no running
+task, keeps one account file per account under `/run/jig/batch/`, refuses a
+second batch in a used account, and lets running tasks report after a stop;
+`jig status` and `jig branch` read the account files. `jig wait` leaves out
+the processes that started with the session before the first tool call, read
+from the new `<ID>-first-tool` file that the tool hook writes, so a stopped
+unit with a session-long tool server ends with exit 8 or 9.
+
+`jig start` removes the first-tool file of an earlier start before it writes
+`starting`. At a restart of the same ID, when the status log on origin holds
+a start line of the ID or `~/ws/reviews/<project>/<ID>-progress.md` exists in
+the worker account, it keeps the commits of the worker's `-dev` clone that
+origin does not have, and rebases them onto origin when origin moved; at a
+conflict it aborts the rebase, leaves the clone at its old HEAD, and refuses
+with the failure kind `fast-forward` and each local commit named. At any
+other start, a clone with local commits is refused with the failure kind
+`fast-forward` (up to 0.10.12: `head` for a clone that was only ahead), with
+each commit named. When the progress file exists, the first message of the
+session is the restart line, then the prompt. The prompt template says on
+its SESSION ECONOMY line: push each `-dev` commit before you stop, and on a
+restart read the progress file first. `prefs.md` and the templates of `jig
+new` hold Eric's rules for orchestrators: the last message to Eric restated
+after a restart, with the section "Last message to Eric" of `handoff.md`; a
+task named by its purpose with its ID after it; a private claude.ai link for
+each mock; the answer to "big picture", with a line for the times of Eric's
+messages in `state.md`; the skip of a release check on a fault of a test; the
+cleanup task after each release; the batch rules of tasks at once; the act
+at exit 9 of `jig wait`; a code defect as must-fix only when it is likely to
+cause a failure; the new version line pushed at the head of the current line.
+
+Files and formats: changed files: `libexec/jig-batch`, `libexec/jig-status`,
+`libexec/jig-branch`, `libexec/jig-wait`, `lib/jig_unit_state.py`,
+`libexec/jig-start`, `libexec/jig-start-worker`, `templates/prompt.md`,
+`prefs.md`, `templates/new/dev/impl/orch/ORCHESTRATOR.md`, `handoff.md` and
+`state.md` there, and the tests of these tools. New format: the account file
+`/run/jig/batch/<project>-<account>`, and the first-tool file
+`~/ws/reviews/<project>/<ID>-first-tool`. The ledger, the trace and the conf
+file are unchanged.
+
+Migration: a host and its projects move from 0.10.12 to 0.10.13 in this order.
+
+1. At a batch boundary of jig, as the orchestrator account, run `jig upgrade
+   0.10.13`. It installs 0.10.13 and moves `/opt/jig/current` to it, so the
+   hook of `PreToolUse` writes the first-tool file in every account.
+2. Then run `jig upgrade jig 0.10.13`, and tell the orchestrator of each
+   other running project, which runs `jig upgrade <project> 0.10.13` at a
+   batch boundary of its own project.
+3. Each orchestrator puts the batch rule into the part "Running a batch" of
+   its own `ORCHESTRATOR.md`: do not hold a ready implementer task for spec
+   work that it does not depend on, and start it at once, in its own batch
+   when needed; name each real dependency in the depends-on IDs; a second
+   batch runs only in accounts that no running batch uses; act on the line
+   `stopping:` as on the stop line; pass the ID of each running row to the
+   watcher; `handoff.md` names each running batch with its running units.
+4. Each orchestrator puts the template text of 0.10.13 into its own files,
+   because `jig upgrade` does not change the files of a project's `-dev`
+   repo: on the SESSION ECONOMY line of its prompts, "Push each -dev commit
+   before you stop; never keep -dev commits local across a stop. On a
+   restart, read the progress file first, go to the first step not done, and
+   read only the files that this step and the steps after it need."; into
+   its `ORCHESTRATOR.md`, the rules of `prefs.md` of 0.10.13 (the last
+   message to Eric after a restart, the form of a task with its ID, the
+   claude.ai link for each mock, the answer to "big picture"), the two
+   release rules in its part "Release policy", and, in its part "Waiting on a
+   session", the act at exit 9: read `~/ws/reviews/<project>/<ID>-report.md`
+   with `jig cat` when it exists; the section "Last message to Eric" into its
+   `handoff.md`, and the line of Eric's messages into its `state.md`.
+5. The loops need no restart.
+
+Requested by: Eric, 2026-11-30, for tasks at once, a restart that reads its
+progress file first, and his rules for orchestrators; another project, for
+the local `-dev` commits at a restart and the end of `jig wait` with no
+report.
+
 ## 0.10.12
 
 What changed: the state of a unit now comes from Claude Code hooks, and `jig
