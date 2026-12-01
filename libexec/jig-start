@@ -106,19 +106,27 @@ MODELS = {
 FIRST_LINE = re.compile(r"# (\S+)  paste into: (\S+) \(([^,]+), ~/ws/src/(\S+)-dev\)")
 SECTION = re.compile(r"[A-Z][A-Z ]*:(?: |$)")
 # A spec tag approves the specs of a phase (spec-pN) or of a version line (spec-X.Y),
-# and the suffix rM marks a revision. A tag ends at a character that cannot continue
-# it, so spec-1.2.3 is not read as spec-1.2.
-SPEC_FORM = r"spec-p[0-9]+(?:r[0-9]+)?|spec-[0-9]+\.[0-9]+(?:r[0-9]+)?"
+# and the suffix rM marks a revision. The number of a phase can carry one lower-case
+# letter, for a phase between two numbered ones, as spec-pNx; in spec-p<N>r<M> the
+# r starts the revision. A tag ends at a character that cannot continue it, so
+# spec-1.2.3 is not read as spec-1.2.
+SPEC_FORM = r"spec-p[0-9]+[a-z]?(?:r[0-9]+)?|spec-[0-9]+\.[0-9]+(?:r[0-9]+)?"
+IMPL_FORM = r"impl-p[0-9]+[a-z]?"
 # The tag that approves the kickoff record. After "Spec tag:" it stands in for a spec
 # tag until the project has one; the worker refuses it after that.
 KICKOFF_FORM = r"kickoff-r[0-9]+"
 TAG_END = r"(?![\w-]|\.[0-9])"
-ROLE_TAG = re.compile(rf"(?<![\w-])(?:{SPEC_FORM}|impl-p[0-9]+|{KICKOFF_FORM}){TAG_END}")
+ROLE_TAG = re.compile(rf"(?<![\w-])(?:{SPEC_FORM}|{IMPL_FORM}|{KICKOFF_FORM}){TAG_END}")
 # The approved tag, which jig start passes on only in the implementer account.
 SPEC_TAG = re.compile(rf"Spec tag:\s*({SPEC_FORM}|{KICKOFF_FORM}){TAG_END}")
 # The word after "Spec tag:" when it starts like a tag, to refuse one of no spec form.
 SPEC_TAG_WORD = re.compile(r"Spec tag:\s*(spec-[\w.-]*)")
-SPEC_FORM_NAMES = "spec-pN, spec-p<N>r<M>, spec-X.Y or spec-X.YrM"
+SPEC_FORM_NAMES = "spec-pN, spec-p<N>r<M>, spec-pNx, spec-pNxrM, spec-X.Y or spec-X.YrM"
+# A word anywhere on the ROLE line that starts like a phase tag. ROLE_TAG skips a
+# word with a capital letter or two letters after the phase number, so without this
+# check a mistyped tag would go unchecked instead of being refused.
+PHASE_TAG_WORD = re.compile(r"(?<![\w-])(?:spec|impl)-p[0-9][\w.-]*")
+PHASE_FORM_NAMES = "spec-pN, spec-p<N>r<M>, impl-pN, spec-pNx, spec-pNxrM or impl-pNx"
 NAMED_MODEL = re.compile(r"^MODEL CHECK: this unit needs (\S+?)\.(?:\s|$)", re.MULTILINE)
 STATUS_LOG = "impl/log/status.log"
 # Every commit carries the trailer for Claude, the machine-written ones too.
@@ -337,6 +345,10 @@ def start(args):
     named_tag = named[1].rstrip(".") if named else ""
     if named and not re.fullmatch(SPEC_FORM, named_tag):
         refuse("tag", f"the spec tag {named_tag} on the ROLE line is not {SPEC_FORM_NAMES}")
+    for word in PHASE_TAG_WORD.findall(role_line):
+        word = word.rstrip(".")
+        if not re.fullmatch(rf"{SPEC_FORM}|{IMPL_FORM}", word):
+            refuse("tag", f"the tag {word} on the ROLE line is not {PHASE_FORM_NAMES}")
     tags = list(dict.fromkeys(ROLE_TAG.findall(role_line)))
     spec_tag = SPEC_TAG.search(role_line)
     # The approved worktree belongs to the implementer account, whatever the role in it.

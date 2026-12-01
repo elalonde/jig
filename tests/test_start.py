@@ -399,7 +399,10 @@ class StartPreconditionTest(StartCase):
 
     def test_start_refuses_a_spec_tag_of_another_form(self):
         original = self.prompt.read_text(encoding="utf-8")
-        for tag in ("spec-p0x2", "spec-p0r", "spec-p0r2x", "spec-p0r2-1"):
+        # The letter of a phase is one lower-case letter, so a capital letter or two
+        # letters are refused too.
+        for tag in ("spec-p0x2", "spec-p0r2x", "spec-p0r2-1", "spec-p0B", "spec-p0bb",
+                    "spec-p0Br1", "spec-p0bbr1"):
             with self.subTest(tag=tag):
                 # On origin, so that only its form can refuse it.
                 self.ok(["git", "-C", self.seed, "tag", tag])
@@ -407,6 +410,35 @@ class StartPreconditionTest(StartCase):
                 self.prompt.write_text(original.replace("Spec tag: spec-p0.",
                                                         f"Spec tag: {tag}."), encoding="utf-8")
                 self.assert_refused(self.start(), "tag")
+
+    def test_start_refuses_an_impl_tag_with_a_capital_or_a_second_letter(self):
+        # Each tag is on origin, so that only its form can refuse it. Without the check
+        # of each word that starts like a phase tag, the start would skip the word and
+        # go ahead.
+        original = self.prompt.read_text(encoding="utf-8")
+        for tag in ("impl-p0B", "impl-p0bb"):
+            with self.subTest(tag=tag):
+                self.ok(["git", "-C", self.seed, "tag", tag])
+                self.ok(["git", "-C", self.seed, "push", "-q", "origin", tag])
+                self.prompt.write_text(original.replace("Spec tag: spec-p0.",
+                                                        f"Spec tag: spec-p0, {tag}."),
+                                       encoding="utf-8")
+                result = self.start()
+                self.assert_refused(result, "tag")
+                self.assertIn(f"the tag {tag} on the ROLE line is not", result.stderr)
+
+    def test_start_checks_an_impl_tag_of_a_letter_phase_on_origin(self):
+        # The impl tag of the phase 0b, between phases 0 and 1, is read on the ROLE
+        # line: the start refuses it while origin lacks it and goes ahead once origin
+        # has it.
+        self.replace_in_prompt("Spec tag: spec-p0.", "Spec tag: spec-p0, impl-p0b.")
+        result = self.start()
+        self.assert_refused(result, "tag")
+        self.assertIn("impl-p0b", result.stderr)
+        self.ok(["git", "-C", self.seed, "tag", "impl-p0b"])
+        self.ok(["git", "-C", self.seed, "push", "-q", "origin", "impl-p0b"])
+        result = self.start()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_start_refuses_a_version_line_tag_missing_on_origin(self):
         # The worker clone has the tag, but origin does not, and origin decides.
@@ -464,6 +496,21 @@ class StartPreconditionTest(StartCase):
         self.assert_refused(result, "tag")
         self.assertIn("origin holds the spec tag spec-1.2r1", result.stderr)
         self.assertFalse((self.worker_home / "ws" / "src" / "jig-dev-approved").exists())
+
+    def test_start_counts_the_spec_tags_of_a_letter_phase_against_a_kickoff_tag(self):
+        # Origin holds no tag of the older spec forms, only a spec tag of the phase 0b
+        # and then only its revision; each one is an approved spec, so the kickoff tag
+        # is refused as the approved tag.
+        self.push_annotated_tag("kickoff-r1")
+        self.replace_in_prompt("Spec tag: spec-p0.", "Spec tag: kickoff-r1.")
+        self.drop_spec_tag_from_origin()
+        for tag in ("spec-p0b", "spec-p0br1"):
+            with self.subTest(tag=tag):
+                self.push_annotated_tag(tag)
+                result = self.start()
+                self.assert_refused(result, "tag")
+                self.assertIn(f"origin holds the spec tag {tag}", result.stderr)
+                self.ok(["git", "-C", self.origin, "tag", "-d", tag])
 
     def test_start_refuses_a_kickoff_tag_as_the_approved_tag_in_a_review_too(self):
         # A review in the implementer account gets the approved worktree, so the same
@@ -739,6 +786,28 @@ git push -q origin master
         self.assertEqual(self.ok(["git", "-C", worktree, "rev-parse", "HEAD"]),
                          self.ok(["git", "-C", self.origin, "rev-parse", "spec-p0r2^{commit}"]))
         self.assertTrue((worktree / "more.md").is_file())
+
+    def test_start_puts_the_approved_worktree_at_a_spec_tag_of_a_letter_phase(self):
+        # The spec tag of the phase 0b, between phases 0 and 1, and its revision are
+        # each the approved tag of the worktree.
+        for tag in ("spec-p0b", "spec-p0br1"):
+            with self.subTest(tag=tag):
+                # The first start put its status commit on origin, so the seed catches up.
+                self.ok(["git", "-C", self.seed, "pull", "-q", "origin", "master"])
+                self.push_from_seed(f"{tag}.md")
+                self.ok(["git", "-C", self.seed, "tag", tag])
+                self.ok(["git", "-C", self.seed, "push", "-q", "origin", tag])
+                self.prompt.write_text(GOOD_PROMPT.read_text(encoding="utf-8").replace(
+                    "Spec tag: spec-p0.", f"Spec tag: {tag}."), encoding="utf-8")
+                result = self.start()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                worktree = self.worker_home / "ws" / "src" / "jig-dev-approved"
+                self.assertEqual(self.ok(["git", "-C", worktree, "rev-parse", "HEAD"]),
+                                 self.ok(["git", "-C", self.origin, "rev-parse",
+                                          f"{tag}^{{commit}}"]))
+                self.assertTrue((worktree / f"{tag}.md").is_file())
+                self.assertEqual(self.tmux("kill-session", "-t", f"={SESSION}").returncode, 0)
+                self.lock().unlink()
 
     def test_start_puts_the_approved_worktree_at_a_version_line_tag(self):
         # The conf file's line is master, not 1.2: jig start takes the tag as it is and

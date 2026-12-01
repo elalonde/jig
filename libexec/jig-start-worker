@@ -125,7 +125,7 @@ PROJECT = re.compile(r"[a-z0-9][a-z0-9._-]*")
 
 # Copied from SPEC_FORM of jig start, which this script cannot import; a test holds them
 # equal. A tag of this form on origin means that the project has an approved spec.
-SPEC_FORM = r"spec-p[0-9]+(?:r[0-9]+)?|spec-[0-9]+\.[0-9]+(?:r[0-9]+)?"
+SPEC_FORM = r"spec-p[0-9]+[a-z]?(?:r[0-9]+)?|spec-[0-9]+\.[0-9]+(?:r[0-9]+)?"
 # The tag that approves the kickoff record.
 KICKOFF_FORM = r"kickoff-r[0-9]+"
 
@@ -354,7 +354,8 @@ def check_kickoff_tag(clone, tag):
     if found:
         refuse("tag", f"the approved tag {tag} is the kickoff record's, but origin holds the "
                       f"spec tag {found[-1]}: the project has an approved spec, so the ROLE "
-                      "line names its tag (spec-pN, spec-p<N>r<M>, spec-X.Y or spec-X.YrM)")
+                      "line names its tag (spec-pN, spec-p<N>r<M>, spec-pNx, spec-pNxrM, "
+                      "spec-X.Y or spec-X.YrM)")
 
 
 def bring_to_origin(conf, head, restart=False):

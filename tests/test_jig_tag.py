@@ -164,12 +164,14 @@ class TagCase(TempTestCase):
 
 
 class TagFormsTest(TagCase):
-    def test_each_of_the_six_forms_is_tagged_pushed_and_read_back(self):
+    def test_each_of_the_nine_forms_is_tagged_pushed_and_read_back(self):
         # Each revision follows its base tag on the same commit, so no document differs.
         # A tag of a version line needs that line in BRANCH, so origin holds the lines.
+        # The phase 3b, a phase between 3 and 4, has the three phase forms too.
         for line in ("1.2", "12.30"):
             self.ok(["git", "-C", self.work, "push", "-q", "origin", f"HEAD:refs/heads/{line}"])
         for tag, line in (("spec-p3", LINE), ("spec-p3r1", LINE), ("impl-p3", LINE),
+                          ("spec-p3b", LINE), ("spec-p3br1", LINE), ("impl-p3b", LINE),
                           ("kickoff-r12", LINE), ("spec-1.2", "1.2"), ("spec-1.2r1", "1.2"),
                           ("spec-12.30", "12.30"), ("spec-12.30r10", "12.30")):
             with self.subTest(tag):
@@ -218,9 +220,13 @@ class TagRefusalTest(TagCase):
         self.assert_refused(self.tag("impl-p3", self.first, BRANCH=None), "branch")
         self.assertIsNone(self.on_origin("impl-p3"))
 
-    def test_a_tag_of_none_of_the_six_forms_is_refused(self):
+    def test_a_tag_of_none_of_the_nine_forms_is_refused(self):
         # The form is checked before the line, so BRANCH may hold the line a tag names.
-        for tag in ("spec-p", "spec-px", "spec-p3r", "spec-p3r1x", "impl-p3r1", "kickoff-1",
+        # The letter of a phase is one lower-case letter: a capital letter or two letters
+        # are refused, and so is a revision of an impl tag.
+        for tag in ("spec-p", "spec-px", "spec-p3r1x", "impl-p3r1", "kickoff-1",
+                    "spec-p3B", "spec-p3bb", "spec-p3Br1", "spec-p3bbr1", "spec-p3br",
+                    "impl-p3B", "impl-p3bb", "impl-p3br1", "spec-pb", "kickoff-r3b",
                     "kickoff-rx", "v0.3.0", "release-p3", "spec-p-3", "spec-1", "spec-1.",
                     "spec-.2", "spec-1.2.3", "spec-1.2r", "spec-1.2r1.4", "spec-1.2-r1",
                     "spec-1.2R1", "spec-p1.2", "impl-1.2", "kickoff-1.2", "spec-1,2",
@@ -343,6 +349,33 @@ class TagRevisionTest(TagCase):
         self.approve("spec-p4r1", revised)
         later = self.commit({"README": "b\n"})
         self.assert_tagged(self.tag("spec-p4r2", later), "spec-p4r2", later)
+
+    def test_of_two_equally_near_tags_the_newer_phase_tag_is_the_previous_tag(self):
+        # A merge joins two sides, each two commits from the merge. The older tag, the
+        # spec tag of phase 5, is on the side where the document is as before; the
+        # newer tag, of phase 5a, is on the side that changed it. The revision at the
+        # merge compares with the newer tag, so no document differs and it needs no
+        # row. Compared with the older tag, which sorts first by name, the document
+        # would differ and the revision would be refused.
+        changed = self.commit({DOC: "two\n"})
+        self.ok(["git", "-C", self.work, "checkout", "-q", "-b", "side", self.first])
+        unchanged = self.commit({"README": "b\n"})
+        self.ok(["git", "-C", self.work, "checkout", "-q", LINE])
+        self.ok(["git", "-C", self.work, "merge", "-q", "--no-verify", "--no-edit", "side"])
+        self.ok(["git", "-C", self.work, "push", "-q", "origin", "HEAD"])
+        merged = self.ok(["git", "-C", self.work, "rev-parse", "HEAD"])
+        self.approve("spec-p5", unchanged)
+        self.approve("spec-p5a", changed)
+        self.assert_tagged(self.tag("spec-p5ar1", merged), "spec-p5ar1", merged)
+
+    def test_spec_tags_sort_by_phase_then_letter_then_revision(self):
+        # The order of the phase tags puts a letter phase after its numbered phase and
+        # its revisions, and before the next number; version line tags come last.
+        newest_last = ["spec-p2", "spec-p7", "spec-p7r1", "spec-p7r2", "spec-p7b",
+                       "spec-p7br1", "spec-p7c", "spec-p8", "spec-p10", "spec-0.9",
+                       "spec-0.9r1", "spec-0.10"]
+        order = load_tag_module().tag_order
+        self.assertEqual(sorted(reversed(newest_last), key=order), newest_last)
 
     def test_the_records_are_read_at_the_commit_to_tag(self):
         # The row and the findings file arrive after the commit to tag, so they do not

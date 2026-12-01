@@ -3,12 +3,14 @@
 
 usage: jig tag <project> <tag> <commit>
 
-Eric runs this in a tag block. A tag has one of six forms. While a project runs by
+Eric runs this in a tag block. A tag has one of nine forms. While a project runs by
 phases, spec-pN approves the specs of a phase, spec-p<N>r<M> a revision of approved
-specs and impl-pN a phase close. Once it ships releases instead, spec-X.Y approves the
-specs of the version line X.Y and spec-X.YrM a revision of them. kickoff-rN approves a
-kickoff record in either case. N, M, X and Y are whole numbers. Only the form is
-checked, not whether the number comes next in its series.
+specs and impl-pN a phase close. A phase that comes between two numbered phases, such
+as phase 7b between 7 and 8, has the same three forms with one lower-case letter after
+the number: spec-pNx, spec-pNxrM and impl-pNx. Once a project ships releases instead,
+spec-X.Y approves the specs of the version line X.Y and spec-X.YrM a revision of them.
+kickoff-rN approves a kickoff record in either case. N, M, X and Y are whole numbers.
+Only the form is checked, not whether the number comes next in its series.
 
 The version line comes only from BRANCH in the environment, which the tag block sets:
 a conf file of the account that runs this may name another line, or none. The origin
@@ -24,9 +26,10 @@ the line of origin. A revision tag, spec-p<N>r<M> or spec-X.YrM, is also refused
 every spec document that differs from the previous approved tag has a closed review
 loop. A spec document is a file under specs/ other than the kickoff record and the
 status file, specs/00-kickoff.md and specs/00-status.md. The previous approved tag is
-the nearest tag of any of the four spec forms that is an ancestor of the commit, so
+the nearest tag of any of the six spec forms that is an ancestor of the commit, so
 the first revision on a new version line compares with the last phase tag when no
-spec-X.Y tag came between. A document's loop is closed when a row of the table "Closed
+spec-X.Y tag came between. When two such tags are equally near, the newer one counts,
+in the order that tag_order gives. A document's loop is closed when a row of the table "Closed
 review loops" in specs/00-status.md names the document, the document at the commit to
 tag is the same as at the commit of the row, and the row's review left
 impl/log/<ID>-findings.md with no must-fix finding. A row may have a fourth cell, the
@@ -63,13 +66,22 @@ PROJECT = re.compile(r"[a-z0-9][a-z0-9._-]*")
 # The commit is given as a hash, full or abbreviated; a branch name or another
 # expression could name a different commit by the time the tag is made.
 COMMIT = re.compile(r"[0-9a-f]{4,40}")
-SPEC_TAG = re.compile(r"spec-p[0-9]+(?:r[0-9]+)?|spec-[0-9]+\.[0-9]+(?:r[0-9]+)?")
-FORMS = re.compile(rf"{SPEC_TAG.pattern}|impl-p[0-9]+|kickoff-r[0-9]+")
-REVISION_TAG = re.compile(r"spec-p[0-9]+r[0-9]+|spec-[0-9]+\.[0-9]+r[0-9]+")
+# The phase of a phase tag: a whole number, with at most one lower-case letter after it
+# for a phase that comes between two numbered ones. In spec-p<N>r<M> the r starts
+# the revision; a phase whose letter is r has its own revision after that letter.
+PHASE = r"[0-9]+[a-z]?"
+SPEC_TAG = re.compile(rf"spec-p{PHASE}(?:r[0-9]+)?|spec-[0-9]+\.[0-9]+(?:r[0-9]+)?")
+FORMS = re.compile(rf"{SPEC_TAG.pattern}|impl-p{PHASE}|kickoff-r[0-9]+")
+REVISION_TAG = re.compile(rf"spec-p{PHASE}r[0-9]+|spec-[0-9]+\.[0-9]+r[0-9]+")
+# The parts of a spec tag that decide its place in tag_order: the phase number, its
+# letter and the revision, or the two numbers of a version line and the revision.
+PHASE_PARTS = re.compile(r"spec-p([0-9]+)([a-z]?)(?:r([0-9]+))?")
+LINE_PARTS = re.compile(r"spec-([0-9]+)\.([0-9]+)(?:r([0-9]+))?")
 # The version line that a tag of the product stage approves, as the group.
 LINE_TAG = re.compile(r"spec-([0-9]+\.[0-9]+)(?:r[0-9]+)?")
-FORM_NAMES = "spec-pN, spec-p<N>r<M>, impl-pN, kickoff-rN, spec-X.Y or spec-X.YrM"
-SPEC_FORM_NAMES = "spec-pN, spec-p<N>r<M>, spec-X.Y or spec-X.YrM"
+FORM_NAMES = ("spec-pN, spec-p<N>r<M>, impl-pN, spec-pNx, spec-pNxrM, impl-pNx, "
+              "kickoff-rN, spec-X.Y or spec-X.YrM, with x one lower-case letter")
+SPEC_FORM_NAMES = "spec-pN, spec-p<N>r<M>, spec-pNx, spec-pNxrM, spec-X.Y or spec-X.YrM"
 UNIT_ID = re.compile(r"[a-z0-9]{1,6}")
 STATUS = "specs/00-status.md"
 NOT_SPEC_DOCUMENTS = {"specs/00-kickoff.md", STATUS}
@@ -157,19 +169,38 @@ def previous_tag(clone, commit):
     """Return the name and commit of the nearest spec tag that is an ancestor of commit.
 
     Nearest means the fewest commits between the tag and the commit; a tag on the commit
-    itself is nearest of all. Returns None when no spec tag is an ancestor.
+    itself is nearest of all. Of two tags at the same distance, the newer one in
+    tag_order wins, so that a revision compares with the latest approval it builds on.
+    Returns None when no spec tag is an ancestor.
     """
     best = None
-    for name in sorted(git_out(clone, "tag", "--list").splitlines()):
+    for name in git_out(clone, "tag", "--list").splitlines():
         if not SPEC_TAG.fullmatch(name):
             continue
         target = resolve(clone, f"refs/tags/{name}")
         if not target or not is_ancestor(clone, target, commit):
             continue
         distance = int(git_out(clone, "rev-list", "--count", f"{target}..{commit}") or 0)
-        if best is None or distance < best[0]:
-            best = (distance, name, target)
+        rank = (-distance, tag_order(name))
+        if best is None or rank > best[0]:
+            best = (rank, name, target)
     return best[1:] if best else None
+
+
+def tag_order(name):
+    """Return a key that sorts spec tags from the oldest to the newest.
+
+    Phase tags go by the phase number, then by its letter, with no letter before a,
+    then by the revision, with no revision before r1. So phase 7 and its revisions
+    come first, then phase 7b and its revisions, then phase 8. Tags of a version line come after every phase tag, because a
+    project moves from phases to version lines and never back, and among themselves
+    go by the two numbers of the line and then by the revision.
+    """
+    phase = PHASE_PARTS.fullmatch(name)
+    if phase:
+        return (0, int(phase[1]), phase[2], int(phase[3] or 0))
+    line = LINE_PARTS.fullmatch(name)
+    return (1, int(line[1]), int(line[2]), int(line[3] or 0))
 
 
 def changed_documents(clone, since, commit):
