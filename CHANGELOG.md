@@ -5,6 +5,79 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.14
+
+What changed: `jig release prepare` makes its scratch folders under
+`SCRATCH_DIR`, `TMPDIR` or `~/.cache/jig/<project>/tmp/`, not in the small
+`/tmp`, prints the free space of that root, removes the folders also after a
+failure or at SIGINT or SIGTERM, and takes `--skip-check <name>`, which skips
+one row of `checks.tsv` that fails on a fault of a test, with no skip commit
+and no second release commit. `jig ctx` adds the key `CTX_BASE` of the conf
+file of the project to its limits, so that the limits of an orchestrator
+stand above the context that the harness itself takes.
+
+`jig tag` takes the tags of a phase whose number has one lower-case letter
+after it, for a phase between two numbered phases: `spec-pNx`, `spec-pNxrM`
+and `impl-pNx`, so nine forms in all; `spec-pNxrM` is a revision tag. When
+two spec tags are equally near the commit to tag, the previous approved tag
+is the newer one: by the phase number, then by the letter, with no letter
+before `a`, then by the revision, with no revision before `r1`; the tags of
+a version line come after every phase tag (up to 0.10.13: the first name in
+sort order). `jig start` takes the three forms on the ROLE line, counts
+`spec-pNx` and `spec-pNxrM` as approved spec tags against a kickoff tag, and
+refuses with the failure kind `tag` a word on the ROLE line that starts like
+a phase tag but has no tag form, such as one with a capital letter or two
+letters after the phase number. Lint A takes the three forms as process IDs.
+
+Files and formats: changed files: `libexec/jig-release`, `libexec/jig-ctx`,
+`lib/jig_context.py`, `libexec/jig-tag`, `libexec/jig-start`,
+`libexec/jig-start-worker`, `lib/jig_ids.py`, `prefs.md`,
+`templates/new/dev/impl/orch/ORCHESTRATOR.md`,
+`templates/new/product/tools/lint-a-patterns.txt`, jig's own
+`tools/lint-a-patterns.txt`, and the tests of these tools. New key:
+`CTX_BASE` in the conf file of a project. New lines: three process ID
+patterns at the end of the part `[process IDs]` of the pattern template of
+lint A. The ledger and the trace are unchanged.
+
+Migration: a host and its projects move from 0.10.13 to 0.10.14 in this order.
+
+1. At a batch boundary of jig, as the orchestrator account, run `jig upgrade
+   0.10.14`, then `jig upgrade jig 0.10.14`, and tell the orchestrator of each
+   other running project, which runs `jig upgrade <project> 0.10.14` at a
+   batch boundary of its own project.
+2. Once for all projects of the account, set `JIG_CTX_SOFT=150000` and
+   `JIG_CTX_HARD=180000` in the settings of the orchestrator account, in
+   place of the fixed sums. Until a project has its key, its base is 0 and
+   its orchestrator rolls over earlier, which is safe. Then, in each project,
+   measure the harness base, the first readout of `jig ctx` in a fresh
+   session of the account, and write it into `CTX_BASE` of the conf file of
+   the project in the orchestrator account, but only when `printenv
+   JIG_CTX_SOFT` in the orchestrator's own session prints `150000`, because a
+   base on top of an old fixed sum rolls the orchestrator over too late.
+3. Each orchestrator puts the template text of 0.10.14 into its own
+   `ORCHESTRATOR.md` and its release prompts, because `jig upgrade` does not
+   change the files of a project's `-dev` repo: the option `--skip-check` in
+   the part "Release policy", and the limits above the harness base with the
+   way to measure it.
+4. Each project adds the three new lines of the part `[process IDs]` of the
+   template `templates/new/product/tools/lint-a-patterns.txt` of 0.10.14,
+   `spec-p[0-9]+[a-z]`, `spec-p[0-9]+[a-z]r[0-9]+` and `impl-p[0-9]+[a-z]`, to
+   the part `[process IDs]` of the pattern file of its product,
+   `tools/lint-a-patterns.txt`, in a unit of the implementer, because `jig
+   upgrade` does not change that file. Until then, lint A of that product
+   does not refuse the new tag forms in test strings. jig's own product has
+   them from 0.10.14. `jig tag` and `jig start` take the new forms with no
+   step.
+5. A project whose prompts set `TMPDIR` for `prepare` can drop that setting,
+   because the default root is the same path.
+6. The loops need no restart.
+
+Requested by: another project, for the scratch folders of `prepare` and for
+the tags of a lettered phase; Eric, 2026-11-30, for `--skip-check` and the
+harness base of `jig ctx`.
+
+Units: 0 minor, 2 patch, 3 none
+
 ## 0.10.13
 
 What changed: `jig batch` starts each ready row whose account has no running
