@@ -1,4 +1,5 @@
 import datetime
+import shutil
 import stat
 import subprocess
 import sys
@@ -499,9 +500,21 @@ fi
     def test_a_child_that_started_within_a_second_of_the_first_tool_call_counts(self):
         # The two times are rounded to whole seconds, so a child 1 s older than the
         # first tool call can be a process of that call, and it holds the end back.
+        # The child's start is exactly 1 s before the first tool call at every poll:
+        # its age comes from the same clock reading that jig wait takes just before the
+        # process list. A fixed age would put the start later at each new second, and a
+        # date of its own in the process list could fall in the next second and put the
+        # start 2 s before; either way the test would not hold the margin to 1 s.
+        first = int(time.time()) - 100
         self.state(f"idle {stamp(180)}")
-        self.first_tool(stamp(100))
-        self.processes('echo "100 1 5000 claude"; echo "200 100 101 bash"\n')
+        self.first_tool(datetime.datetime.fromtimestamp(first).astimezone()
+                        .isoformat(timespec="seconds"))
+        real_date = shutil.which("date")
+        self.script("date", f'#!/bin/bash\nnow=$({real_date} "$@")\n'
+                            f'printf \'%s\\n\' "$now" > "$HOME/clock"\n'
+                            f'printf \'%s\\n\' "$now"\n')
+        self.processes('echo "100 1 5000 claude"; '
+                       f'echo "200 100 $(( $(cat "$HOME/clock") - {first - 1} )) bash"\n')
         self.end_session_after("implementer", 30)
         result, _ = self.wait()
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
