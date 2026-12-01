@@ -15,7 +15,8 @@ else the newest such tag with its last number plus 1.
 
 prepare runs these steps in order and prints the name of each. The first that fails
 prints one line on stderr with the step and the reason, removes the staging directory,
-and prepare exits 1, so that publish never finds a partial set of files.
+and prepare exits 1, so that publish never finds a partial set of files. SIGINT or
+SIGTERM fails the running step in the same way, after the command it runs has stopped.
 
   the change log entry and the release commit: the file that --entry names holds the
     prose of the entry, with the four parts "What changed:", "Files and formats:",
@@ -52,7 +53,9 @@ and prepare exits 1, so that publish never finds a partial set of files.
     compiler wrapper such as sccache cannot reach its server with no network.
     The files that package and source-archive
     wrote into dist/ are copied into the staging directory
-    ~/ws/reviews/<project>/release/<X.Y.Z>/.
+    ~/ws/reviews/<project>/release/<X.Y.Z>/. Each make of this step runs with TMPDIR
+    set to the folder tmp/ of its scratch folder (below), so that the temporary files
+    of the build and of the product's tests are on the same disk and go with it.
   the release files: README.md, LICENSE, THIRD-PARTY-NOTICES and SOURCE-OFFER are in
     the tree of that commit; package-check has already checked the package.
   private terms and privacy: jig terms check <project> <staging directory>, then jig
@@ -71,6 +74,19 @@ and prepare exits 1, so that publish never finds a partial set of files.
     between the two: a later report or status line does not undo the result.
   SHA256SUMS of the staged files, written last, so that its presence marks a
     complete set.
+
+The clean-clone proof and the terms check each work in a scratch folder of their own,
+under a scratch root on disk: SCRATCH_DIR of the conf file, else TMPDIR, else
+~/.cache/jig/<project>/tmp/; the first that is set and not empty, with a ~ at its
+start read as the home of the account. /tmp is a small tmpfs on a shared host, and
+the clean build of a large product does not fit in it. The root is made with mode 700
+when it is missing, and before the clean-clone proof prepare prints
+"jig release: scratch root <path>: <n> GiB free", which is only for the reader. Each
+command of a step runs in a process group of its own. A scratch folder is removed at
+the end of its step, when the step passes, when it fails and at SIGINT or SIGTERM; at
+a signal the process group of the running command first gets SIGTERM, then SIGKILL
+after a grace of 30 seconds, so that nothing writes into the folder after its
+removal. A removal that fails prints "jig release: scratch folder <path> not removed".
 
 The unit reports since the last release are the files impl/log/<ID>-report.md added in
 the -dev commits after the tag v<X.Y.Z> of the previous release; when the line has no
@@ -192,12 +208,14 @@ Every command exits 0 when every step passes, 1 when one fails, 2 on a usage err
 """
 
 import collections
+import contextlib
 import hashlib
 import json
 import os
 import pathlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -245,6 +263,19 @@ SEND_BLOCK = 65536
 # upload that never completed, which cannot.
 UPLOADED = "uploaded"
 STARTER = "starter"
+# Where prepare makes its scratch folders when neither SCRATCH_DIR nor TMPDIR names a
+# place: a folder of the account on disk, because /tmp is a small shared tmpfs.
+DEFAULT_SCRATCH = "~/.cache/jig/{project}/tmp"
+SCRATCH_PREFIX = "jig-release."
+GIB = 1 << 30
+# The signals that stop prepare, and how long the command it runs then gets after
+# SIGTERM to end itself and its children before SIGKILL: as long as jig run-check gives
+# its rows, because a row that prepare runs is stopped through jig run-check.
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+GRACE_SECONDS = 30
+POLL_SECONDS = 0.05
+# The process table that group_runs reads.
+PROC = pathlib.Path("/proc")
 STEPS = (
     "the change log entry and the release commit",
     "CI green on the release commit",
@@ -266,6 +297,104 @@ def product_clone(dev):
 
 class StepFailed(Exception):
     """The current step cannot pass; the message is the reason."""
+
+
+class Interrupted(BaseException):
+    """SIGINT or SIGTERM asked prepare to stop; it carries the signal number.
+
+    It is no Exception, so that no handler of a failed command or of a disk error takes
+    it for one and goes on with the step.
+    """
+
+
+def on_stop_signal(signum, _frame):
+    # A second signal must not cut short the stop of the running command or the removal
+    # of its scratch folder, which the first one has started.
+    for number in STOP_SIGNALS:
+        signal.signal(number, signal.SIG_IGN)
+    raise Interrupted(signum)
+
+
+def group_runs(group):
+    """Say whether a process of the process group still runs; a zombie has ended."""
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # killpg counts a zombie too, and an orphan that ended stays a zombie where the
+    # first process of a container does not reap it; /proc tells whether a live process
+    # is left. Without a readable /proc, killpg is all there is to go by.
+    try:
+        entries = list(PROC.iterdir())
+    except OSError:
+        return True
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            fields = stat.rsplit(")", 1)[1].split()
+            if fields[0] != "Z" and int(fields[2]) == group:
+                return True
+        except (OSError, ValueError, IndexError):
+            continue
+    return False
+
+
+def stop_group(process):
+    """End a command that runs in its own process group, with every child it started.
+
+    SIGTERM first, and a wait until no process of the group is left, so that a command
+    that cleans up at SIGTERM can finish; SIGKILL to what is left after the grace. Only
+    then may its scratch folder go, or a child would write into a folder being removed.
+    """
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + GRACE_SECONDS
+    while True:
+        # Reap the command once it ends, so that it no longer counts as a member.
+        process.poll()
+        if not group_runs(process.pid) or time.monotonic() >= deadline:
+            break
+        time.sleep(POLL_SECONDS)
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+
+
+def scratch_root(project, conf, environ=None):
+    """Return the scratch root of prepare: SCRATCH_DIR, else TMPDIR, else the default."""
+    environ = os.environ if environ is None else environ
+    value = DEFAULT_SCRATCH.format(project=project)
+    for given in (conf.get("SCRATCH_DIR"), environ.get("TMPDIR")):
+        if given and given.strip():
+            value = given.strip()
+            break
+    return pathlib.Path(os.path.expanduser(value))
+
+
+def make_private_dirs(path):
+    """Make path and each missing folder above it with mode 700."""
+    missing = []
+    while not path.exists():
+        missing.append(path)
+        if path.parent == path:
+            break
+        path = path.parent
+    for folder in reversed(missing):
+        folder.mkdir(mode=0o700, exist_ok=True)
+
+
+def free_gib(path):
+    """Return the space of the file system of path that this account can use, in GiB."""
+    stat = os.statvfs(path)
+    return stat.f_bavail * stat.f_frsize / GIB
 
 
 def git(clone, *args):
@@ -451,6 +580,7 @@ class Prepare:
         self.line = conf["BRANCH"]
         self.impl_account = conf.get("IMPL_ACCOUNT") or DEFAULT_IMPL_ACCOUNT
         self.releases = pathlib.Path(os.path.expanduser(f"~/ws/reviews/{project}/release"))
+        self.scratch_root = scratch_root(project, conf)
         self.version = None
         self.staging = None
         self.log = None
@@ -468,32 +598,75 @@ class Prepare:
             stream.flush()
             if show is not None:
                 return self.streamed(command, cwd, env, stream, show)
-            try:
-                result = subprocess.run([str(part) for part in command], cwd=cwd, env=env,
-                                        stdin=subprocess.DEVNULL, check=False, text=True,
-                                        stdout=subprocess.PIPE if capture else stream,
-                                        stderr=subprocess.STDOUT)
-            except OSError as error:
-                raise StepFailed(f"cannot run {command[0]}: {error.strerror}") from None
+            process = self.start(command, cwd, env,
+                                 subprocess.PIPE if capture else stream)
+            output = self.finish(process, lambda: process.communicate()[0])
             if capture:
-                stream.write(result.stdout)
-        return result.returncode, (result.stdout if capture else "")
+                stream.write(output)
+        return process.returncode, (output if capture else "")
 
     def streamed(self, command, cwd, env, stream, show):
+        process = self.start(command, cwd, env, subprocess.PIPE)
+
+        def read():
+            lines = []
+            with process.stdout:
+                for line in process.stdout:
+                    lines.append(line)
+                    stream.write(line)
+                    if show(line):
+                        print(line.rstrip("\n"), flush=True)
+            return "".join(lines)
+
+        output = self.finish(process, read)
+        return process.returncode, output
+
+    def start(self, command, cwd, env, stdout):
+        """Start a command in a process group of its own, so that a stop reaches its children."""
         try:
-            process = subprocess.Popen([str(part) for part in command], cwd=cwd, env=env,
-                                       stdin=subprocess.DEVNULL, text=True,
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            return subprocess.Popen([str(part) for part in command], cwd=cwd, env=env,
+                                    stdin=subprocess.DEVNULL, text=True, stdout=stdout,
+                                    stderr=subprocess.STDOUT, process_group=0)
         except OSError as error:
             raise StepFailed(f"cannot run {command[0]}: {error.strerror}") from None
-        lines = []
-        with process.stdout:
-            for line in process.stdout:
-                lines.append(line)
-                stream.write(line)
-                if show(line):
-                    print(line.rstrip("\n"), flush=True)
-        return process.wait(), "".join(lines)
+
+    def finish(self, process, read):
+        """Return what read returns once the command has ended.
+
+        At SIGINT or SIGTERM the command and its children are stopped before the signal
+        goes on to fail the step, so that the removal of the scratch folder that comes
+        next finds no process that still writes into it.
+        """
+        try:
+            output = read()
+            process.wait()
+        except Interrupted:
+            stop_group(process)
+            raise
+        return output
+
+    @contextlib.contextmanager
+    def scratch(self):
+        """Give a new scratch folder under the scratch root, and remove it at the end.
+
+        The removal runs when the step passes, when it fails, and at SIGINT or SIGTERM,
+        because a clean build of a product can fill the disk that it shares with the
+        other accounts.
+        """
+        folder = pathlib.Path(tempfile.mkdtemp(prefix=SCRATCH_PREFIX, dir=self.scratch_root))
+        try:
+            yield folder
+        finally:
+            # A signal in the middle of the removal would leave half a folder behind; it
+            # waits until the removal is over.
+            masked = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+            try:
+                shutil.rmtree(folder, ignore_errors=True)
+                if os.path.lexists(folder):
+                    print(f"jig release: scratch folder {folder} not removed",
+                          file=sys.stderr, flush=True)
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, masked)
 
     def make(self, cwd, *targets, wrapper=(), env=None):
         code, _ = self.logged([*wrapper, "make", *targets], cwd, env=env)
@@ -504,22 +677,31 @@ class Prepare:
     def run(self):
         steps = (self.release_commit, self.ci_green, self.clean_clone, self.release_files,
                  self.terms_and_privacy, self.rows, self.sums)
-        for number, (name, step) in enumerate(zip(STEPS, steps), 1):
-            print(f"jig release: prepare {number}/{len(STEPS)}: {name}", flush=True)
-            try:
-                step()
-            except (StepFailed, OSError) as error:
-                # A disk error is a failed step too: it gets the same one line, and the
-                # same removal of the partial staging directory, not a traceback.
-                if isinstance(error, OSError):
-                    error = f"{error.filename or 'a file'}: {error.strerror or error}"
-                if self.staging is not None:
-                    shutil.rmtree(self.staging, ignore_errors=True)
-                print(f"jig release: prepare failed at {name}: {error}", file=sys.stderr)
-                return 1
+        for number in STOP_SIGNALS:
+            signal.signal(number, on_stop_signal)
+        name = STEPS[0]
+        try:
+            for number, (name, step) in enumerate(zip(STEPS, steps), 1):
+                print(f"jig release: prepare {number}/{len(STEPS)}: {name}", flush=True)
+                try:
+                    step()
+                except (StepFailed, OSError) as error:
+                    # A disk error is a failed step too: it gets the same one line, and
+                    # the same removal of the partial staging directory, not a traceback.
+                    if isinstance(error, OSError):
+                        error = f"{error.filename or 'a file'}: {error.strerror or error}"
+                    return self.failed(name, error)
+        except Interrupted as stop:
+            return self.failed(name, f"stopped by {signal.Signals(stop.args[0]).name}")
         print(f"jig release: {self.project} {self.version} is prepared: {self.commit}, "
               f"files in {self.staging}")
         return 0
+
+    def failed(self, name, reason):
+        if self.staging is not None:
+            shutil.rmtree(self.staging, ignore_errors=True)
+        print(f"jig release: prepare failed at {name}: {reason}", file=sys.stderr)
+        return 1
 
     def release_commit(self):
         try:
@@ -591,8 +773,9 @@ class Prepare:
             if not reused:
                 git_out(self.product, "commit", "-q", "-m",
                         f"{subject}\n\n{self.trailer}\n")
-        except StepFailed:
-            # The clone was clean before, so this removes only what prepare wrote.
+        except (StepFailed, Interrupted):
+            # The clone was clean before, so this removes only what prepare wrote. A
+            # signal gets the same, so that a rerun does not find a dirty clone.
             git(self.product, "reset", "-q", "--hard", "HEAD")
             git(self.product, "clean", "-q", "-f", "-d")
             raise
@@ -623,17 +806,25 @@ class Prepare:
             raise StepFailed(f"ci-green exited {code}: {last_line(output)}")
 
     def clean_clone(self):
-        work = pathlib.Path(tempfile.mkdtemp(prefix="jig-release."))
-        try:
+        make_private_dirs(self.scratch_root)
+        print(f"jig release: scratch root {self.scratch_root}: "
+              f"{free_gib(self.scratch_root):.1f} GiB free", flush=True)
+        with self.scratch() as work:
+            temporary = work / "tmp"
+            temporary.mkdir()
             clone = work / "clone"
             code, output = self.logged(["git", "clone", "-q", "--no-hardlinks", self.product,
                                         clone], work, capture=True)
             if code != 0:
                 raise StepFailed(f"git clone failed: {last_line(output)}")
-            git_out(clone, "checkout", "-q", "--detach", self.commit)
+            code, output = self.logged(["git", "-C", clone, "checkout", "-q", "--detach",
+                                        self.commit], work, capture=True)
+            if code != 0:
+                raise StepFailed(f"git checkout of {self.commit} failed: {last_line(output)}")
             # Lint A of a clone looks for the private terms in the -dev clone beside
-            # it, and fails without them; this clone stands alone in /tmp.
-            terms = dict(os.environ, LINT_TERMS=str(self.dev / "terms.txt"))
+            # it, and fails without them; this clone stands alone in its scratch folder.
+            terms = dict(os.environ, LINT_TERMS=str(self.dev / "terms.txt"),
+                         TMPDIR=str(temporary))
             self.make(clone, "check", env=terms)
             self.make(clone, "package", "package-check", env=terms)
             dist = clone / "dist"
@@ -648,11 +839,9 @@ class Prepare:
             for path in sorted(dist.iterdir()):
                 if path.is_file():
                     shutil.copy2(path, self.staging / path.name)
-            self.offline_build(archives[0], work / "offline")
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
+            self.offline_build(archives[0], work / "offline", temporary)
 
-    def offline_build(self, archive, target):
+    def offline_build(self, archive, target, temporary):
         # Probe first, so that a refusal to make the namespace is told apart from a
         # build that fails without the network.
         code, output = self.logged(["unshare", "-rn", "true"], target.parent, capture=True)
@@ -672,6 +861,7 @@ class Prepare:
         # network, so the wrapper cannot reach its server and every compile fails.
         bare = {key: value for key, value in os.environ.items()
                 if key not in ("LINT_TERMS", "RUSTC_WRAPPER")}
+        bare["TMPDIR"] = str(temporary)
         self.make(build, wrapper=("unshare", "-rn"), env=bare)
 
     def release_files(self):
@@ -687,8 +877,7 @@ class Prepare:
         self.tool("jig-terms", "check", self.project, self.staging)
         # jig terms check reads an archive as its compressed bytes, where no term can
         # be seen, so the files that only the package holds are read unpacked.
-        unpacked = pathlib.Path(tempfile.mkdtemp(prefix="jig-release."))
-        try:
+        with self.scratch() as unpacked:
             for path in sorted(self.staging.iterdir()):
                 if path.is_file() and tarfile.is_tarfile(path):
                     try:
@@ -697,8 +886,6 @@ class Prepare:
                     except (OSError, tarfile.TarError) as error:
                         raise StepFailed(f"cannot unpack {path.name}: {error}") from None
             self.tool("jig-terms", "check", self.project, unpacked)
-        finally:
-            shutil.rmtree(unpacked, ignore_errors=True)
         self.tool("jig-privacy", "scan", self.project)
 
     def tool(self, name, command, *args):

@@ -8,7 +8,9 @@ import pathlib
 import pwd
 import shlex
 import shutil
+import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -213,19 +215,22 @@ class ReleaseCase(TempTestCase):
         return path
 
     def tmux_env(self):
-        return self.env(TMUX_TMPDIR=str(self.tmux_dir), JIG_SRV=str(self.srv),
-                        JIG_GITHUB_API=self.api.url, JIG_CI_POLL="0.1",
-                        JIG_RELEASE_CI_WAIT=self.ci_wait,
-                        PATH=f"{self.bin}:{os.environ['PATH']}", **self.extra_env)
+        env = self.env(TMUX_TMPDIR=str(self.tmux_dir), JIG_SRV=str(self.srv),
+                       JIG_GITHUB_API=self.api.url, JIG_CI_POLL="0.1",
+                       JIG_RELEASE_CI_WAIT=self.ci_wait,
+                       PATH=f"{self.bin}:{os.environ['PATH']}", **self.extra_env)
+        for key in getattr(self, "unset_env", ()):
+            env.pop(key, None)
+        return env
 
-    def prepare(self, entry=None):
+    def prepare(self, entry=None, options=()):
         """Run prepare inside a unit session of the private tmux server; return code, out, err."""
         self.runs += 1
         out = self.tmp / f"run{self.runs}"
         environment = " ".join(f"{key}={shlex.quote(value)}"
                                for key, value in self.tmux_env().items() if key.isidentifier())
         command = [str(RELEASE), PROJECT, "prepare", "--entry", str(entry or self.entry),
-                   "--trailer", TRAILER]
+                   "--trailer", TRAILER, *options]
         script = self.tmp / f"run{self.runs}.sh"
         script.write_text(
             f"#!/bin/sh\nexport {environment}\ncd {shlex.quote(str(self.dev))}\n"
@@ -525,6 +530,157 @@ class PrepareFailTest(ReleaseCase):
     def test_a_missing_copy_of_the_recompute_row_stops_prepare(self):
         (self.srv / "checks" / PROJECT / "recompute.exit").unlink()
         self.assert_failed_at(self.prepare(), release.STEPS[5], "the row recompute")
+
+
+class PrepareScratchTest(ReleaseCase):
+    """prepare works in scratch folders under a scratch root, and removes each one.
+
+    The product's check writes what it sees into files outside the clone: in the clone,
+    TMPDIR and its working folder; in the unpacked source archive of the offline build,
+    TMPDIR.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.seen = self.tmp / "seen-clone"
+        self.seen_offline = self.tmp / "seen-offline"
+        self.sleeper = self.tmp / "sleeper"
+
+    def record_check(self, extra=""):
+        """Give the product a check that records what it sees, then runs extra in the clone."""
+        record = (f"\tif [ -e .git ]; then printf '%s\\n%s\\n' \"$$TMPDIR\" \"$$PWD\" "
+                  f"> {self.seen}; else printf '%s\\n' \"$$TMPDIR\" > {self.seen_offline}; "
+                  f"fi\n")
+        if extra:
+            record += f"\tif [ -e .git ]; then {extra}; fi\n"
+        self.change_product({"Makefile": MAKEFILE.replace("check:\n", "check:\n" + record, 1)})
+
+    def seen_lines(self):
+        return self.seen.read_text(encoding="utf-8").splitlines()
+
+    def assert_scratch_line(self, out, root):
+        # The line of the free space comes in the step of the clean-clone proof, before
+        # any of its work, with one decimal place.
+        lines = out.splitlines()
+        first = lines.index("jig release: prepare 3/7: the clean-clone proof")
+        line = lines[first + 1]
+        self.assertTrue(line.startswith(f"jig release: scratch root {root}: "), out)
+        self.assertRegex(line, r": [0-9]+\.[0-9] GiB free$")
+
+    def test_with_tmpdir_and_no_key_the_clone_and_its_temporary_files_are_under_tmpdir(self):
+        # TMPDIR names a folder that does not exist yet, and the conf file has no
+        # SCRATCH_DIR: prepare makes the folder with mode 700, prints its free space,
+        # clones into a scratch folder of its own there, runs each make of the proof,
+        # also the offline build, with TMPDIR set to tmp/ of that folder, and passes
+        # with no scratch folder left.
+        root = self.tmp / "scratch-from-tmpdir"
+        self.extra_env = {"TMPDIR": str(root)}
+        self.record_check()
+        code, out, err = result = self.prepare()
+        self.assertEqual(code, 0, result)
+        self.assert_scratch_line(out, root)
+        temporary, clone = map(pathlib.Path, self.seen_lines())
+        self.assertEqual(temporary.name, "tmp")
+        self.assertEqual(temporary.parent.parent, root)
+        self.assertTrue(temporary.parent.name.startswith("jig-release."))
+        self.assertEqual(clone, temporary.parent / "clone")
+        offline = pathlib.Path(self.seen_offline.read_text(encoding="utf-8").strip())
+        self.assertEqual(offline, temporary)
+        self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(list(root.iterdir()), [])
+        self.assertEqual(err, "")
+
+    def test_the_scratch_folder_is_gone_after_a_clean_clone_proof_that_fails(self):
+        # The product's check fails in the clone: prepare fails at the clean-clone
+        # proof, and the scratch folder of that step is gone from the root.
+        root = self.tmp / "scratch-from-tmpdir"
+        self.extra_env = {"TMPDIR": str(root)}
+        self.change_product({"break-check": "x\n"})
+        result = self.prepare()
+        self.assert_failed_at(result, "the clean-clone proof", "make check exited")
+        self.assertTrue(root.is_dir())
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_the_key_of_the_conf_file_wins_over_tmpdir(self):
+        # SCRATCH_DIR starts with ~ and TMPDIR names another folder: the scratch folder
+        # is under the key's folder in the home of the account.
+        conf = self.home / ".config" / "jig" / f"{PROJECT}.conf"
+        with open(conf, "a", encoding="utf-8") as stream:
+            stream.write("SCRATCH_DIR=~/scratch-from-key\n")
+        self.extra_env = {"TMPDIR": str(self.tmp / "scratch-from-tmpdir")}
+        self.record_check()
+        code, out, _ = result = self.prepare()
+        self.assertEqual(code, 0, result)
+        root = self.home / "scratch-from-key"
+        self.assert_scratch_line(out, root)
+        self.assertEqual(pathlib.Path(self.seen_lines()[0]).parent.parent, root)
+        self.assertFalse((self.tmp / "scratch-from-tmpdir").exists())
+
+    def test_with_neither_key_nor_tmpdir_the_root_is_in_the_cache_of_the_home(self):
+        # No SCRATCH_DIR and no TMPDIR: the root is ~/.cache/jig/<project>/tmp/ of the
+        # account, made with its parents.
+        self.unset_env = ("TMPDIR",)
+        self.record_check()
+        code, out, _ = result = self.prepare()
+        self.assertEqual(code, 0, result)
+        root = self.home / ".cache" / "jig" / PROJECT / "tmp"
+        self.assert_scratch_line(out, root)
+        self.assertEqual(pathlib.Path(self.seen_lines()[0]).parent.parent, root)
+        self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+
+    def test_sigterm_during_a_make_stops_its_children_and_leaves_no_scratch_folder(self):
+        # The product's check starts a long sleep in the background and waits for it.
+        # SIGTERM to prepare while it waits: the sleep, a child of the make, is gone,
+        # the scratch folder of the step is gone, and prepare names the step and exits 1.
+        root = self.tmp / "scratch-from-tmpdir"
+        self.extra_env = {"TMPDIR": str(root)}
+        self.record_check(f"sleep 60 & echo $$! > {self.sleeper}.part; "
+                          f"mv {self.sleeper}.part {self.sleeper}; wait")
+        process = subprocess.Popen(
+            [str(RELEASE), PROJECT, "prepare", "--entry", str(self.entry), "--trailer",
+             TRAILER], env=self.tmux_env(), cwd=self.dev, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        for _ in range(1200):
+            if self.sleeper.exists() or process.poll() is not None:
+                break
+            time.sleep(0.05)
+        self.assertTrue(self.sleeper.exists(), "the product's check did not start")
+        sleeper = int(self.sleeper.read_text(encoding="utf-8"))
+        self.addCleanup(lambda: process_runs(sleeper) and os.kill(sleeper, signal.SIGKILL))
+        process.send_signal(signal.SIGTERM)
+        out, err = process.communicate(timeout=60)
+        self.assertEqual(process.returncode, 1, (out, err))
+        self.assertEqual(err.splitlines(), [
+            "jig release: prepare failed at the clean-clone proof: stopped by SIGTERM"])
+        self.assertFalse(process_runs(sleeper))
+        self.assertEqual(list(root.iterdir()), [])
+        self.assertEqual(self.git("-C", self.product, "status", "--porcelain"), "")
+
+    def test_a_scratch_folder_that_cannot_be_removed_is_named(self):
+        # The product's check leaves a file in a folder without write permission inside
+        # the scratch folder: the removal fails, prepare names the folder in one line,
+        # and the release still passes.
+        root = self.tmp / "scratch-from-tmpdir"
+        self.extra_env = {"TMPDIR": str(root)}
+        self.record_check('mkdir "$$TMPDIR/locked" && touch "$$TMPDIR/locked/file" '
+                          '&& chmod 500 "$$TMPDIR/locked"')
+        self.addCleanup(lambda: [path.chmod(0o700) for path in root.glob("*/tmp/locked")])
+        code, _, err = result = self.prepare()
+        self.assertEqual(code, 0, result)
+        folder = pathlib.Path(self.seen_lines()[0]).parent
+        self.assertEqual(err.splitlines(),
+                         [f"jig release: scratch folder {folder} not removed"])
+        self.assertTrue(folder.exists())
+
+
+def process_runs(pid):
+    """Say whether the process pid still runs: a zombie or no process does not."""
+    try:
+        stat = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
 
 
 class CopyTest(ReleaseCase):
