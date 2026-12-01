@@ -657,6 +657,7 @@ class PrepareScratchTest(ReleaseCase):
         self.assertEqual(list(root.iterdir()), [])
         self.assertEqual(self.git("-C", self.product, "status", "--porcelain"), "")
 
+    @unittest.skipIf(os.geteuid() == 0, "root removes a file from a directory of any mode")
     def test_a_scratch_folder_that_cannot_be_removed_is_named(self):
         # The product's check leaves a file in a folder without write permission inside
         # the scratch folder: the removal fails, prepare names the folder in one line,
