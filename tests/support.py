@@ -23,11 +23,15 @@ PUBLIC_ADDRESS = "@".join(["eric", "lalonde.com"])
 # hook sets others, the status line's overrides would point it at other files, a
 # proxy would swallow requests to a local fake server, and a tmux variable would
 # point a test at the real server. The heavy slot variables would make a test wait for
-# the slots of the host, or skip a wait because an outer run holds a slot.
+# the slots of the host, or skip a wait because an outer run holds a slot. A unit
+# session carries the path of its own state file, and the orchestrator account sets
+# the context limits of a unit; either would point a test at a real unit's file or
+# at other limits.
 UNSET = {"CI", "LINT_TERMS", "JIG_ROOT", "JIG_GITHUB_API", "JIG_SSH", "JIG_LOCK_DIR",
          "JIG_UPGRADE_REPO",
          "JIG_START_SETTLE", "JIG_SRV", "JIG_HOST", "JIGSHOT_CMD", "JIGSHOT_DIR",
-         "JIG_WAIT_POLL", "JIG_WAIT_CHECK", "JIG_BATCH_DIR", "JIG_BATCH_CLOSE_DELAY",
+         "JIG_WAIT_POLL", "JIG_WAIT_QUIET", "JIG_BATCH_DIR", "JIG_BATCH_CLOSE_DELAY",
+         "JIG_UNIT_STATE", "JIG_UNIT_CTX_SOFT", "JIG_UNIT_CTX_HARD",
          "JIG_HOLD_DIR", "JIG_ORCH_POLL", "JIG_ORCH_ACTIVITY", "JIG_ORCH_STALL_SECONDS",
          "JIG_ORCH_WAIT",
          "JIG_CTX_DIR", "JIG_CTX_SOFT", "JIG_CTX_HARD",
