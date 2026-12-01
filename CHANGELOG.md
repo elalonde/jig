@@ -34,10 +34,13 @@ Files and formats: changed files: `libexec/jig-release`, `libexec/jig-ctx`,
 `libexec/jig-start-worker`, `lib/jig_ids.py`, `prefs.md`,
 `templates/new/dev/impl/orch/ORCHESTRATOR.md`,
 `templates/new/product/tools/lint-a-patterns.txt`, jig's own
-`tools/lint-a-patterns.txt`, and the tests of these tools. New key:
-`CTX_BASE` in the conf file of a project. New lines: three process ID
-patterns at the end of the part `[process IDs]` of the pattern template of
-lint A. The ledger and the trace are unchanged.
+`tools/lint-a-patterns.txt`, and the tests of these tools. New keys in the
+conf file of a project: `CTX_BASE`, which `jig ctx` reads in the
+orchestrator account, and `SCRATCH_DIR`, which `prepare` reads in the
+account that runs it; a `~` at the start of its value is the home of that
+account. New lines: three process ID patterns at the end of the part
+`[process IDs]` of the pattern template of lint A. The ledger and the trace
+are unchanged.
 
 Migration: a host and its projects move from 0.10.13 to 0.10.14 in this order.
 
@@ -69,14 +72,18 @@ Migration: a host and its projects move from 0.10.13 to 0.10.14 in this order.
    them from 0.10.14. `jig tag` and `jig start` take the new forms with no
    step.
 5. A project whose prompts set `TMPDIR` for `prepare` can drop that setting,
-   because the default root is the same path.
+   because the default root is the same path. In an account that runs
+   `prepare` and whose environment sets `TMPDIR` to a folder in the small
+   `/tmp`, set the key `SCRATCH_DIR` in the conf file of each project there,
+   for example to `~/.cache/jig/<project>/tmp`, because `TMPDIR` wins over
+   the default root, and the clean build would again run in `/tmp`.
 6. The loops need no restart.
 
 Requested by: another project, for the scratch folders of `prepare` and for
 the tags of a lettered phase; Eric, 2026-11-30, for `--skip-check` and the
 harness base of `jig ctx`.
 
-Units: 0 minor, 2 patch, 3 none
+Units: 0 minor, 2 patch, 6 none
 
 ## 0.10.13
 
