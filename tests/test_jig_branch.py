@@ -8,6 +8,8 @@ The two origins are bare repositories, built once for the class.
 import os
 import pathlib
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -295,6 +297,26 @@ class TestStates(BranchTest):
 
 
 class TestRefusals(BranchTest):
+
+    def batch_process(self):
+        """Return the pid of a process that looks like a running jig batch."""
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
+                                    "jig-batch"])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process.pid
+
+    def test_an_account_file_of_a_batch_that_no_longer_runs_does_not_refuse(self):
+        # The file names this test's own process, which is not a jig batch, as a batch
+        # killed by SIGKILL leaves it: the move goes on and exits 0.
+        dev, product = f"{PROJECT}-dev", PROJECT
+        self.conf("orchestrator", "BRANCH=0.9\nSPEC_ACCOUNT=specwriter\n")
+        self.conf("specwriter", "BRANCH=0.9\n")
+        self.clone("orchestrator", dev)
+        self.clone("specwriter", product)
+        (self.batches / f"{PROJECT}-specwriter").write_text(f"{os.getpid()} b.tsv\n")
+        result = self.branch(PROJECT, LINE)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
     def test_each_refusal_changes_nothing(self):
         # Each case alone: a lock of a role account, a running batch, a line that
         # origin of either repository does not have, and no clone of a repository in
@@ -314,10 +336,17 @@ class TestRefusals(BranchTest):
 
         lock = self.locks / f"{PROJECT}-specwriter"
         batch = self.batches / PROJECT
+        # A running jig batch of the project with a row in the spec account, as the
+        # account file of a batch of jig 0.10.13 or later names it.
+        account_file = self.batches / f"{PROJECT}-specwriter"
+        pid = self.batch_process()
         cases = [("lock", lambda: lock.write_text("x\n"), lock.unlink, LINE,
                   f"{lock} exists"),
                  ("batch", lambda: batch.write_text("1/2 a1\n"), batch.unlink, LINE,
                   f"{batch} exists"),
+                 ("account file", lambda: account_file.write_text(f"{pid} b.tsv\n1/2 a1\n"),
+                  account_file.unlink, LINE,
+                  f"{account_file} names the running jig batch {pid}"),
                  ("line", None, None, "0.11", f"origin of {dev} has no branch 0.11")]
         for name, make, undo, line, reason in cases:
             with self.subTest(case=name):

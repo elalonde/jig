@@ -1,4 +1,4 @@
-"""Tests of jig batch, the runner that starts the units of a batch file one at a time.
+"""Tests of jig batch, the runner that starts each row of a batch file once it is ready.
 
 jig batch runs jig start, jig wait, jig report and jig close from the directory it
 lives in. Each test copies it into a tree of its own whose libexec directory holds
@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from unittest import mock
 
@@ -27,10 +28,12 @@ from tests.units_support import NORMAL_SCREEN, UnitsTestCase
 # code per call, 0 when the list is used up; a wait first sleeps the seconds that
 # sleep/wait-<ID> gives for that call. A wait that lands the report also commits
 # findings-<ID>, when it exists, as impl/log/<ID>-findings.md, the file that a pre-check
-# or review session writes. jig batch also imports jig close for its prompt reader;
-# then the double is the real jig close.
+# or review session writes. A start writes the hold file when hold-at-start-<ID> exists,
+# and a wait that lands the report does so when hold-after-<ID> exists. jig batch also
+# imports jig close for its prompt reader; then the double is the real jig close.
 DOUBLE = """#!/usr/bin/env python3
 import datetime
+import fcntl
 import os
 import pathlib
 import signal
@@ -64,6 +67,13 @@ else:
         subprocess.run(["git", "-C", clone, *words], check=True, capture_output=True)
 
     def commit(subject, append=None, write=None, findings=None):
+        # Two waits of one batch can land their reports at the same time, and git
+        # refuses a second commit in a clone while the first holds its index.
+        with open(fake / "commit.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            commit_locked(subject, append, write, findings)
+
+    def commit_locked(subject, append, write, findings):
         log = pathlib.Path(clone) / "impl" / "log"
         log.mkdir(parents=True, exist_ok=True)
         if append:
@@ -81,10 +91,18 @@ else:
         git("push", "-q", "origin", "HEAD")
 
     if tool == "start":
-        progress = pathlib.Path(os.environ["JIG_BATCH_DIR"]) / args[0]
-        shown = progress.read_text().strip() if progress.exists() else "none"
+        # The second line of the account file of the prompt's account, which the batch
+        # writes before the start.
+        account = pathlib.Path(args[3]).read_text().split("(", 1)[1].split(",", 1)[0]
+        progress = pathlib.Path(os.environ["JIG_BATCH_DIR"]) / f"{args[0]}-{account}"
+        lines = progress.read_text().splitlines() if progress.exists() else []
+        shown = lines[1] if len(lines) > 1 else "none"
         record(f"start {unit} role={args[1]} prompt={args[3]} {args[4]}={args[5]} "
                f"progress={shown}")
+        hold = fake / f"hold-at-start-{unit}"
+        if hold.exists():
+            hold.unlink()
+            (pathlib.Path(os.environ["JIG_HOLD_DIR"]) / args[0]).write_text("held")
     else:
         record(f"{tool} {unit}")
     if tool == "wait":
@@ -249,15 +267,16 @@ class BatchRunTest(BatchCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.calls(), self.one_unit("u1"))
 
-    def test_the_progress_file_is_written_before_each_start_and_removed_at_exit(self):
-        # Each start sees "<k>/<n> <ID>" in the batch directory; after the batch the
-        # file is gone.
+    def test_the_account_file_names_each_start_and_is_removed_at_exit(self):
+        # Each start sees "<k>/<n> <ID>" as the second line of the account file of its
+        # account; after the batch the file is gone, and the file of the project alone,
+        # which older batches wrote, was never made.
         result = self.batch(self.row("u1"), self.row("u2"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         starts = self.start_lines()
         self.assertTrue(starts[0].endswith("progress=1/2 u1"), starts[0])
         self.assertTrue(starts[1].endswith("progress=2/2 u2"), starts[1])
-        self.assertFalse((self.batch_dir / "jig").exists())
+        self.assertEqual(list(self.batch_dir.iterdir()), [])
 
     def test_the_progress_directory_is_made_when_it_is_missing(self):
         # A batch directory that does not exist yet is made before the first start.
@@ -414,8 +433,9 @@ class BatchCloseTest(BatchCase):
     def test_a_worker_with_no_next_start_in_its_account_is_closed_after_the_delay(self):
         # u1 runs as specwriter, u2 as implementer, so no start follows u1 in its
         # account. While the batch waits on u2, u1's worker is closed 2 seconds after
-        # its report, before u2 reports.
-        self.control("sleep/wait-u2", "60 0")
+        # its report, before u2 reports. The wait on u2 is ended at the report of u1
+        # and again at the close, and only its third wait sees the report.
+        self.control("sleep/wait-u2", "60 60 0")
         result = self.batch(self.row("u1", account="specwriter", role="spec"),
                             self.row("u2"), delay="2")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -450,7 +470,8 @@ class BatchCloseTest(BatchCase):
         self.assertGreaterEqual(time.monotonic() - began, 2)
 
     def test_a_close_in_another_account_ends_jig_wait_and_starts_it_again(self):
-        # The first unit runs as specwriter, the second as implementer. The first's
+        # The first unit runs as specwriter, the second as implementer, and the second
+        # depends on the first, so it starts after the first report. The first's
         # close falls due during the second's wait: that wait is ended, the close
         # runs, and a new wait sees the report. The first wait would have slept 60 s, so
         # a batch that ends well within that cannot have waited it out; the cap of 30 s
@@ -458,7 +479,7 @@ class BatchCloseTest(BatchCase):
         self.control("sleep/wait-u2", "60 0")
         began = time.monotonic()
         result = self.batch(self.row("u1", account="specwriter", role="spec"),
-                            self.row("u2"), delay="1")
+                            self.row("u2", depends="u1"), delay="1")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.calls(), ["start u1", "wait u1", "report u1",
                                         "start u2", "wait u2", "ended wait u2", "close u1",
@@ -467,6 +488,151 @@ class BatchCloseTest(BatchCase):
         self.assertIn("ended jig wait on u2 for a close that fell due", result.stdout)
         start_u2 = self.start_lines()[1]
         self.assertIn("role=impl", start_u2)
+
+
+class BatchAtOnceTest(BatchCase):
+    """Rows of different accounts run at the same time; one account runs one row."""
+
+    def setUp(self):
+        super().setUp()
+        self.orch = self.home / "ws" / "reviews" / "jig" / "orch"
+        self.orch.mkdir(parents=True)
+        self.path = self.tmp / "batch.tsv"
+
+    def event_lines(self):
+        path = self.orch / "events.log"
+        return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+    def spec_row(self, unit, depends="-"):
+        return self.row(unit, depends=depends, account="specwriter", role="spec")
+
+    def tools_called(self):
+        """Return the calls of the tools, each once, without the ends of a wait that the
+        batch ended for a report, a start or a close in another account."""
+        return {call for call in self.calls() if not call.startswith("ended ")}
+
+    def first_report(self):
+        return next(index for index, call in enumerate(self.calls())
+                    if call.startswith("report "))
+
+    def another_batch(self):
+        """Return the pid of a process that looks like a running jig batch."""
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
+                                    "jig-batch"])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process.pid
+
+    def test_a_spec_row_and_an_implementer_row_with_no_dependency_start_at_once(self):
+        # Each wait takes 2 seconds, so a batch that ran one row at a time would report
+        # the spec row before it starts the implementer row.
+        self.control("sleep/wait-s1", "2")
+        self.control("sleep/wait-u1", "2")
+        result = self.batch(self.spec_row("s1"), self.row("u1"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls()
+        self.assertEqual(calls[:2], ["start s1", "start u1"])
+        self.assertLess(calls.index("start u1"), self.first_report(), calls)
+        self.assertEqual(self.tools_called(), set(self.one_unit("s1") + self.one_unit("u1")))
+
+    def test_an_implementer_row_that_depends_on_a_spec_row_starts_after_its_report(self):
+        # u1 names s1; u2 names nothing and starts with s1.
+        self.control("sleep/wait-s1", "1")
+        result = self.batch(self.spec_row("s1"), self.row("u1", depends="s1"), self.row("u2"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls()
+        self.assertEqual(calls[:2], ["start s1", "start u2"])
+        self.assertLess(calls.index("report s1"), calls.index("start u1"), calls)
+
+    def test_two_ready_implementer_rows_never_run_at_once_and_the_first_starts_first(self):
+        # u1 and u2 are both ready from the start, in one account: u2 starts only after
+        # u1 reported and its worker was closed, while the spec row ran beside u1.
+        self.control("sleep/wait-s1", "1")
+        result = self.batch(self.spec_row("s1"), self.row("u1"), self.row("u2"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.calls()
+        self.assertEqual(calls[:2], ["start s1", "start u1"])
+        self.assertLess(calls.index("close u1"), calls.index("start u2"), calls)
+
+    def test_a_row_that_depends_on_a_later_row_waits_for_it(self):
+        # u1 comes first in the file but names u2, so u2 runs first and u1 after it.
+        result = self.batch(self.row("u1", depends="u2"), self.row("u2"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.calls(), self.one_unit("u2") + self.one_unit("u1"))
+
+    def test_rows_that_depend_on_each_other_never_start_and_the_batch_ends_13(self):
+        # Neither row can become ready; the batch does not wait for ever.
+        result = self.batch(self.row("u1", depends="u2"), self.row("u2", depends="u1"))
+        self.assertEqual(result.returncode, 13, result.stdout + result.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertIn("blocked u1: its depends-on IDs wait on each other", result.stdout)
+
+    def test_a_hold_while_two_rows_run_starts_no_row_and_waits_for_both_reports(self):
+        # The hold comes at the start of u1, while s1 runs too; u2 waits for the
+        # account of u1. No row starts after the hold, both running rows report and
+        # are closed, one line stopping: names both, and the batch exits 5.
+        self.control("sleep/wait-s1", "2")
+        self.control("sleep/wait-u1", "2")
+        self.control("hold-at-start-u1", "")
+        result = self.batch(self.spec_row("s1"), self.row("u1"), self.row("u2"))
+        self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
+        self.assertEqual(self.tools_called(), set(self.one_unit("s1") + self.one_unit("u1")))
+        stop =(f"stop: jig is held ({self.hold_dir / 'jig'}); u2 did not start")
+        self.assertEqual(self.event_lines(), [
+            f"batch: {self.path} stopping: {stop}; waits for s1 u1",
+            f"batch: {self.path} ended: 5"])
+        self.assertIn("report s1: OK", result.stdout)
+        self.assertIn("report u1: OK", result.stdout)
+
+    def test_a_needs_eric_report_lets_the_other_running_row_report_and_stops_with_3(self):
+        # s1 reports NEEDS ERIC while u1 still runs: u1 goes on to its report and is
+        # closed, u2 never starts, and the exit code is that of the first stop.
+        self.control("status-s1", "NEEDS_ERIC:_a_choice")
+        self.control("sleep/wait-u1", "2")
+        result = self.batch(self.spec_row("s1"), self.row("u1"), self.row("u2"))
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertEqual(self.tools_called(), set(self.one_unit("s1") + self.one_unit("u1")))
+        self.assertIn(f"batch: {self.path} stopping: stop: s1: NEEDS ERIC; waits for u1",
+                      self.event_lines())
+
+    def test_a_second_batch_in_a_used_account_is_refused_and_starts_no_row(self):
+        # A running batch holds the implementer account. The second batch would use the
+        # spec and implementer accounts: it names the account, starts nothing, and
+        # removes the file of the spec account that it made before it found the other.
+        pid = self.another_batch()
+        used = self.batch_dir / "jig-implementer"
+        used.write_text(f"{pid} first.tsv\n", encoding="utf-8")
+        result = self.batch(self.spec_row("s1"), self.row("u1"))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        reason = f"the account implementer is used by the running batch first.tsv (pid {pid})"
+        self.assertIn(reason, result.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.event_lines(), [f"batch: {self.path} refused: {reason}"])
+        self.assertEqual(sorted(self.batch_dir.iterdir()), [used])
+        self.assertEqual(used.read_text(encoding="utf-8"), f"{pid} first.tsv\n")
+
+    def test_a_second_batch_in_other_accounts_runs(self):
+        # The running batch holds the implementer account; a batch of the spec account
+        # runs, and leaves the other batch's file as it was.
+        pid = self.another_batch()
+        used = self.batch_dir / "jig-implementer"
+        used.write_text(f"{pid} first.tsv\n", encoding="utf-8")
+        result = self.batch(self.spec_row("s1"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.calls(), self.one_unit("s1"))
+        self.assertEqual(sorted(self.batch_dir.iterdir()), [used])
+
+    def test_an_account_file_of_a_batch_that_no_longer_runs_is_replaced(self):
+        # The file names this test's own process, which is not a jig batch, as a batch
+        # killed by SIGKILL would leave it: the batch replaces it, says so, and runs.
+        left = self.batch_dir / "jig-implementer"
+        left.write_text(f"{os.getpid()} killed.tsv\n", encoding="utf-8")
+        result = self.batch(self.row("u1"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"replaced {left}, left by a jig batch that no longer runs",
+                      result.stdout)
+        self.assertEqual(self.calls(), self.one_unit("u1"))
+        self.assertFalse(left.exists())
 
 
 class BatchDependsTest(BatchCase):

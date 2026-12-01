@@ -29,6 +29,28 @@ class JigStatusTest(UnitsTestCase):
         self.assertEqual(self.status("jig"),
                          [["jig", "impl", "jig-impl-demo live", started.isoformat(), "3/7", LAST]])
 
+    def test_status_shows_each_account_file_of_a_running_batch(self):
+        # One batch runs a row in the implementer account, another is between rows in
+        # the spec account: k/n names both accounts, in the order of the conf file, and
+        # the file of the project alone, which older batches wrote, is not read.
+        started = self.write_lock()
+        self.set_screen("implementer", NORMAL_SCREEN)
+        (self.batch_dir / "jig-implementer").write_text("4242 first.tsv\n2/3 u2\n",
+                                                         encoding="utf-8")
+        (self.batch_dir / "jig-specwriter").write_text("4343 second.tsv\n", encoding="utf-8")
+        (self.batch_dir / "jig").write_text("3/7 batch-a\n", encoding="utf-8")
+        self.assertEqual(self.status("jig"),
+                         [["jig", "impl", "jig-impl-demo live", started.isoformat(),
+                           "specwriter between rows; implementer 2/3 u2", LAST]])
+
+    def test_status_keeps_the_account_files_of_another_project_apart(self):
+        # The file of the project jig-x in the implementer account is not a file of jig.
+        self.write_conf("jig-x")
+        (self.batch_dir / "jig-x-implementer").write_text("4242 x.tsv\n1/1 u1\n",
+                                                          encoding="utf-8")
+        self.assertEqual(self.status("jig")[0][4], "-")
+        self.assertEqual(self.status("jig-x")[0][4], "implementer 1/1 u1")
+
     def test_status_prints_a_dash_for_k_n_without_a_batch_file(self):
         self.write_lock()
         self.set_screen("implementer", NORMAL_SCREEN)

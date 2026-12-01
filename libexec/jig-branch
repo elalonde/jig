@@ -11,9 +11,10 @@ orchestrator's own account is worked here; every other account through ssh, with
 command in JIG_SSH, as jig upgrade reaches them.
 
 First the refusals, which change nothing: a lock <lock dir>/<project>-<account> of a
-role account, the file <batch dir>/<project> of a running jig batch, or an origin with
-no branch <line> in the product or in -dev, read with git ls-remote in a clone of each
-repository in a role account.
+role account, the file <batch dir>/<project> of a running jig batch older than 0.10.13,
+an account file <batch dir>/<project>-<account> of a role account whose first word is
+the pid of a running jig batch, or an origin with no branch <line> in the product or in
+-dev, read with git ls-remote in a clone of each repository in a role account.
 
 Then, in each role account:
   - BRANCH=<line> in ~/.config/jig/<project>.conf, written by a temporary file and a
@@ -64,6 +65,8 @@ ACCOUNT = re.compile(r"[a-z_][a-z0-9_-]*")
 ROLE_KEYS = ("ORCH_ACCOUNT", "SPEC_ACCOUNT", "IMPL_ACCOUNT", "REV_ACCOUNT")
 # The orchestrator role's account when the conf file names none, as jig orch reads it.
 DEFAULT_ORCHESTRATOR = "orchestrator"
+# What a process holds in /proc/<pid>/cmdline when it is a jig batch.
+BATCH_COMMAND = b"jig-batch"
 # ssh exits 255 when it cannot reach the account; the account script never does.
 SSH_FAILED = 255
 # Reading the branches of origin is quick; a fetch of two clones may take minutes.
@@ -321,14 +324,40 @@ def in_account(account, local, words, timeout):
                   f"{detail[-1] if detail else f'exit {result.returncode}'}")
 
 
+def running_batch(path):
+    """Return the pid of the running jig batch that an account file names, or None.
+
+    A file whose process is gone, or is not a jig batch, was left by a batch that was
+    killed; it does not stop the move, and the next jig batch replaces it.
+    """
+    try:
+        pid = path.read_text(encoding="utf-8").split("\n", 1)[0].split(" ", 1)[0]
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not pid.isascii() or not pid.isdigit():
+        return None
+    try:
+        command = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    return int(pid) if BATCH_COMMAND in command else None
+
+
 def check_refusals(project, line, orchestrator, accounts):
     for account in accounts:
         lock = jig_units.worker.lock_path(project, account)
         if lock.exists():
             raise Refusal(f"{lock} exists: a unit of {project} runs in {account}")
-    batch = pathlib.Path(os.environ.get("JIG_BATCH_DIR", "/run/jig/batch")) / project
+    batch_dir = pathlib.Path(os.environ.get("JIG_BATCH_DIR", "/run/jig/batch"))
+    batch = batch_dir / project
     if batch.exists():
         raise Refusal(f"{batch} exists: a jig batch of {project} runs")
+    for account in accounts:
+        path = batch_dir / f"{project}-{account}"
+        pid = running_batch(path)
+        if pid is not None:
+            raise Refusal(f"{path} names the running jig batch {pid}: a jig batch of "
+                          f"{project} runs in {account}")
     repos = [f"{project}-dev", project]
     answers = [None, None]
     problems = ["", ""]

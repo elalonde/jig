@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the rows of a batch file one at a time, from the orchestrator's account.
+"""Run the rows of a batch file, each as soon as it is ready, from the orchestrator's account.
 
 usage: jig batch <project> <batch file>
 
@@ -22,26 +22,44 @@ any row is refused: a malformed row, more than 6 rows of kind unit, a pre-check 
 no unit row names, a review row that names no unit row, or a pre-check or review row
 whose prompt names another account than a unit row it is tied to.
 
-Each row runs in file order, and every kind starts, waits, reports and closes alike. A
-row is skipped when it is closed OK already: the last line for its ID in
-impl/log/status.log on origin is "end OK", and a "report: <ID>" commit follows its
-newest "log: <ID>". That lets the orchestrator run the same file again after a stop. A
-row starts only when each ID it depends on reported OK in this run or is closed OK, and
-when no hold file exists. For a row that starts: jig start --expected, jig wait until
-the report commit lands, then jig report.
-The account and role come from the prompt's first line, and jig start takes the model
-from the prompt and copies the inbox directory beside it. The next row starts only when
-jig report passed and the report says OK. A report of NEEDS SPEC blocks only the rows
-that depend on that row.
+Every kind starts, waits, reports and closes alike. A row is skipped when it is closed
+OK already: the last line for its ID in impl/log/status.log on origin is "end OK", and
+a "report: <ID>" commit follows its newest "log: <ID>". That lets the orchestrator run
+the same file again after a stop. The account and role come from the prompt's first
+line, and jig start takes the model from the prompt and copies the inbox directory
+beside it. For a row that starts: jig start --expected, jig wait until the report
+commit lands, then jig report.
+
+A row is ready when each ID it depends on is closed OK: its row reported OK in this
+run, or origin shows it closed OK as above. An ID that is not a row of the file names a
+task of another batch file or one that jig start started alone; jig batch does not wait
+for it, so the row does not start when origin does not show it closed OK. A row may
+depend on a row later in the file, and waits for it. jig batch starts every ready row
+whose account has no running row of the batch, so a spec row and an implementer row can
+run at the same time, while two rows of one account never do; of two ready rows in one
+account, the one first in the file starts first. A report that passed jig report with
+the status OK lets its dependents start. A report of NEEDS SPEC blocks only the rows
+that depend on that row. One jig wait runs for each running row, all at the same time.
+jig start, jig report and jig close run one at a time, and every running jig wait is
+ended before each of them and started again after, so that two of them never fetch the
+orchestrator's clone at the same time.
 
 A report of STOPPED means the session stopped with steps left, mostly at its context
 limit, after its last pushed commit. The rows that depend on it must not start on work
 that is not done, so jig batch closes that worker at once and starts the same row again,
-with the same prompt, ID and expected minutes, before the next row of the file. The
+with the same prompt, ID and expected minutes, before any other row of its account. The
 fresh session goes on from its progress file. A row starts at most 3 times in one run.
 After the third STOPPED the row is not OK: its dependents are blocked as for NEEDS SPEC,
 and the other rows run. A rerun of the same file starts the row again, because its last
 end line is not OK, and counts its starts from 1.
+
+A stop (each exit code from 3 on, below) starts no new row. A row that runs at the stop
+goes on to its report: jig batch waits for it, runs jig report and closes the worker,
+and a STOPPED report then gets no start again. When rows run at a stop, the batch
+appends "batch: <batch file> stopping: <the stop line>; waits for <ID> ..." to the event
+file below. It exits with the code of the first stop. A hold file stops the batch as
+soon as a row is left to start, also while other rows run. The batch ends when no row
+runs and none is ready.
 
 A pre-check or review session writes its findings to impl/log/<ID>-findings.md and
 commits the file with its report. Once such a row has reported OK, and again whenever a
@@ -65,11 +83,21 @@ and otherwise once JIG_BATCH_CLOSE_DELAY seconds (a whole number, 60 by default)
 passed since its report; after a stop, the worker of the last report too. A
 close that falls due while jig wait runs ends that jig wait first and starts it again
 after, so that the two never fetch the clone at the same time. jig batch exits only
-when every worker that reported is closed, after a stop too. Before each start it
-writes "<k>/<n> <ID>" to <JIG_BATCH_DIR>/<project> (/run/jig/batch by default), the
-file jig status shows, where k is the row's place among all the rows of the file, of
-every kind, and n their number; it removes the file at exit. The hold file is
+when every worker that reported is closed, after a stop too. The hold file is
 <JIG_HOLD_DIR>/<project> (/run/jig/hold).
+
+Account files. A second jig batch of the project may run beside this one only in other
+accounts. Before its first start, the batch makes <JIG_BATCH_DIR>/<project>-<account>
+(/run/jig/batch by default) for each account of its rows, each created only when it
+does not exist, with the line "<pid> <batch file>". When such a file names a process
+that is a running jig batch, the batch refuses with exit 1 and names the account and
+that batch, and removes the files it made; a file whose process is not a running jig
+batch was left by a batch that was killed, and is replaced with a line that says so.
+Before each start the batch writes the second line "<k>/<n> <ID>" into the file of the
+row's account, where k is the row's place among all the rows of the file, of every
+kind, and n their number; it takes that line out when it closes the worker, and removes
+its files at exit. jig status shows these files, and jig branch refuses while one names
+a running jig batch.
 
 jig start, jig wait, jig report and jig close run from the directory this file is in,
 so a batch never mixes in tools of the installed version. Each start, report, close,
@@ -88,7 +116,8 @@ times; its dependents are blocked" after the third. They are printed on stdout t
 the write fails, a line on stderr says so and the exit code stays. The exit codes:
 
   0  every row reported OK or was skipped
-  1  a refusal before the first start: the batch file, a prompt, the conf file or a setting
+  1  a refusal before the first start: the batch file, a prompt, the conf file, a
+     setting, or an account that a running batch uses
   2  a usage error
   3  a report says NEEDS ERIC
   4  jig report failed, or the report's status is not one jig batch knows
@@ -190,6 +219,11 @@ CLOSE_DELAY_SECONDS = 60
 # A jig wait that is ended for a close gets this long to exit with its git and ssh
 # children before they are killed outright.
 END_GRACE_SECONDS = 10.0
+# How often the batch looks at its running jig wait processes, the hold file and the
+# closes that fall due. Each look reads only local state, so it costs next to nothing.
+LOOK_SECONDS = 0.2
+# What a process holds in /proc/<pid>/cmdline when it is a jig batch.
+BATCH_COMMAND = b"jig-batch"
 # The signals that end a batch with the exit code 128 plus their number.
 END_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 # The event file under ~/ws/reviews/<project>/orch/, which jig orch also appends to.
@@ -205,8 +239,13 @@ class Stop(Exception):
         self.text = text
 
 
+# The states of a row. A row is FINISHED once it reported, was skipped or will not run.
+PENDING, RUNNING, FINISHED = "pending", "running", "finished"
+
+
 class Row:
     def __init__(self, number, unit, prompt, minutes, depends, kind):
+        # The line number in the batch file, which a refusal names.
         self.number = number
         self.kind = kind
         self.unit = unit
@@ -215,6 +254,15 @@ class Row:
         self.depends = depends
         self.account = None
         self.role = None
+        # The place of the row among all the rows of the file, from 1, as the account
+        # file and the progress lines show it.
+        self.place = None
+        # PENDING until it runs or is decided, RUNNING from its start to its report.
+        self.state = PENDING
+        self.starts = 0
+        # The jig wait of a running row and the file that keeps its output.
+        self.child = None
+        self.output = None
 
     def name(self):
         """Return the ID as the progress lines show it, with the kind unless it is unit."""
@@ -291,6 +339,7 @@ def read_batch(project, path):
             raise Stop(REFUSED, f"{where}: {error}") from error
         seen.add(row.unit)
         rows.append(row)
+        row.place = len(rows)
         if sum(1 for item in rows if item.kind == "unit") > MAX_UNITS:
             raise Stop(REFUSED, f"{where}: more than {MAX_UNITS} rows of kind unit")
     if not rows:
@@ -338,15 +387,17 @@ class Batch:
         self.origin = f"refs/remotes/origin/{self.branch}"
         self.delay = close_delay()
         self.hold = pathlib.Path(os.environ.get("JIG_HOLD_DIR", "/run/jig/hold")) / project
-        self.progress = pathlib.Path(os.environ.get("JIG_BATCH_DIR", "/run/jig/batch")) / project
-        self.wrote_progress = False
-        self.child = None
+        self.batch_dir = pathlib.Path(os.environ.get("JIG_BATCH_DIR", "/run/jig/batch"))
+        # The account files this batch made, by account, and the first line of each.
+        self.claimed = {}
+        self.first_line = f"{os.getpid()} {shown}\n"
+        self.by_id = {row.unit: row for row in rows}
+        # The first stop; once it is set, no row starts.
+        self.stop = None
         self.reported_ok = set()
         self.not_run = set()
         self.needs_spec = set()
-        # The rows whose last start in this run reported STOPPED, and the rows that
-        # reported it at each of their starts.
-        self.stopped = set()
+        # The rows that reported STOPPED at each of their starts.
         self.stopped_out = set()
         # Workers that reported and are not closed yet: account, ID, and when the
         # close falls due.
@@ -391,18 +442,20 @@ class Batch:
                                          f"report: {unit}")
         return reported is not None
 
-    def close(self, account, unit):
+    def close(self, account, unit, why=None):
         self.pending = [item for item in self.pending if item[1] != unit]
+        self.end_waits(why or f"the close of {unit}")
         code = self.tool("close", self.project, unit)
         if code != 0:
             raise Stop(CLOSE_REFUSED, f"stop: jig close refused {unit} in {account}, exit {code}")
         say(f"closed {unit} in {account}")
+        self.mark(account, None)
 
     def close_due(self):
         now = time.monotonic()
         for account, unit, due in list(self.pending):
             if due <= now:
-                self.close(account, unit)
+                self.close(account, unit, "a close that fell due")
 
     def close_account(self, account):
         for item_account, unit, _ in list(self.pending):
@@ -412,62 +465,74 @@ class Batch:
     def next_due(self):
         return min((due for _, _, due in self.pending), default=None)
 
-    def end_child(self):
-        """End the running jig wait and every process it started, then reap it."""
-        child, self.child = self.child, None
-        if child is None or child.poll() is not None:
-            return
-        group = child.pid
-        try:
-            os.killpg(group, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        child.wait()
-        # A git fetch that outlives jig wait would race with the close that follows.
-        deadline = time.monotonic() + END_GRACE_SECONDS
-        while True:
-            try:
-                os.killpg(group, signal.SIGKILL if time.monotonic() > deadline else 0)
-            except ProcessLookupError:
-                return
-            time.sleep(0.05)
+    def end_waits(self, why):
+        """End every running jig wait and the processes each started, then reap them.
 
-    def wait_once(self, unit):
-        """Run jig wait once; return its exit code, or None when a close ended it."""
-        self.close_due()
-        with tempfile.TemporaryFile() as output:
-            self.child = subprocess.Popen([str(LIBEXEC / "jig-wait"), self.project, unit],
-                                          stdout=output, start_new_session=True)
-            while True:
-                due = self.next_due()
-                timeout = None if due is None else max(0.0, due - time.monotonic())
+        A git fetch that outlives its jig wait would race with the start, report or
+        close that follows in the same clone, so each process group is killed outright
+        when it has not ended within the grace time.
+        """
+        ended = [row for row in self.running() if row.child is not None]
+        for row in ended:
+            if row.child.poll() is None:
                 try:
-                    code = self.child.wait(timeout=timeout)
+                    os.killpg(row.child.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        for row in ended:
+            child, row.child = row.child, None
+            child.wait()
+            row.output.close()
+            row.output = None
+            deadline = time.monotonic() + END_GRACE_SECONDS
+            while True:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL if time.monotonic() > deadline else 0)
+                except ProcessLookupError:
                     break
-                except subprocess.TimeoutExpired:
-                    if self.child.poll() is not None:
-                        continue
-                    self.end_child()
-                    say(f"ended jig wait on {unit} for a close that fell due")
-                    self.close_due()
-                    return None
-            self.child = None
-            output.seek(0)
-            sys.stdout.buffer.write(output.read())
-            sys.stdout.flush()
-        return code
+                time.sleep(0.05)
+            say(f"ended jig wait on {row.unit} for {why}")
 
-    def wait_for(self, row):
-        while True:
-            code = self.wait_once(row.unit)
-            if code is None:
+    def start_waits(self):
+        """Start a jig wait for each running row that has none."""
+        for row in self.running():
+            if row.child is None:
+                row.output = tempfile.TemporaryFile()
+                sys.stdout.flush()
+                row.child = subprocess.Popen(
+                    [str(LIBEXEC / "jig-wait"), self.project, row.unit],
+                    stdout=row.output, start_new_session=True)
+
+    def ended_waits(self):
+        """Return each running row whose jig wait has exited, with its exit code, and
+        print what that jig wait printed."""
+        ended = []
+        for row in self.running():
+            if row.child is None or row.child.poll() is None:
                 continue
-            if code == WAIT_REPORT:
-                return
-            stop, reason = WAIT_STOPS.get(code, (WAIT_REFUSED, f"jig wait refused, exit {code}"))
-            raise Stop(stop, f"stop: {row.unit}: {reason}")
+            code = row.child.returncode
+            row.child = None
+            row.output.seek(0)
+            sys.stdout.flush()
+            sys.stdout.buffer.write(row.output.read())
+            sys.stdout.flush()
+            row.output.close()
+            row.output = None
+            ended.append((row, code))
+        return ended
+
+    def running(self):
+        return [row for row in self.rows if row.state == RUNNING]
+
+    def left_to_start(self):
+        """Return the rows that have not run yet and may still start, restarts first."""
+        pending = [row for row in self.rows if row.state == PENDING]
+        return [row for row in pending if row.starts] + [row for row in pending if not row.starts]
 
     def report(self, row):
+        """Run jig report on a row whose report landed, and take in its status."""
+        row.state = FINISHED
+        self.end_waits(f"the report of {row.unit}")
         code = self.tool("report", self.project, row.unit)
         if code != 0:
             raise Stop(REPORT_FAILED, f"stop: {row.unit}: jig report failed, exit {code}")
@@ -486,8 +551,17 @@ class Batch:
         elif status == "STOPPED":
             # The same ID starts again at once, and jig start refuses while the lock
             # of the stopped worker is held, so the close does not wait for its delay.
-            self.stopped.add(row.unit)
             self.close(row.account, row.unit)
+            self.not_run.add(row.unit)
+            if self.stop is not None:
+                say(f"no start again for {row.unit}: the batch is stopping")
+            elif row.starts >= MAX_STARTS:
+                self.stopped_out.add(row.unit)
+                self.event(f"not OK: {row.unit} reported STOPPED {MAX_STARTS} times; "
+                           f"its dependents are blocked")
+            else:
+                self.not_run.discard(row.unit)
+                row.state = PENDING
         elif status == "NEEDS ERIC":
             raise Stop(NEEDS_ERIC, f"stop: {row.unit}: NEEDS ERIC")
         else:
@@ -519,10 +593,19 @@ class Batch:
             raise Stop(FINDINGS, f"stop: {row.kind} row {row.unit}: {counts}")
         say(f"findings of {row.kind} row {row.unit}: {counts}; going on")
 
-    def runnable(self, row):
-        """Say whether every ID the row depends on is OK; say why when one is not."""
+    def readiness(self, row):
+        """Return True when every ID the row depends on is OK, False when one never will
+        be, with a line that says why, and None while a row of the file it depends on
+        has not reported yet."""
+        waiting = False
         for unit in row.depends:
-            if unit in self.reported_ok or self.closed_ok(unit):
+            if unit in self.reported_ok:
+                continue
+            other = self.by_id.get(unit)
+            if other is not None and other.state != FINISHED:
+                waiting = True
+                continue
+            if other is None and self.closed_ok(unit):
                 continue
             if unit in self.needs_spec:
                 say(f"blocked {row.unit}: {unit} reported NEEDS SPEC")
@@ -531,33 +614,48 @@ class Batch:
             elif unit in self.not_run:
                 say(f"blocked {row.unit}: {unit} did not run")
             else:
+                # jig batch does not wait for a task outside its file: the orchestrator
+                # starts the row again once that task is closed OK.
                 say(f"not started {row.unit}: its depends-on ID {unit} is not closed OK")
             return False
-        return True
+        return None if waiting else True
 
-    def run_row(self, number, row):
+    def next_ready(self):
+        """Return the next row to start, or None. Rows that are closed OK already are
+        skipped, and rows that can never start are marked on the way."""
         self.fetch()
-        if self.closed_ok(row.unit):
-            say(f"skipped {row.name()}: closed OK already")
-            self.reported_ok.add(row.unit)
-            if row.kind != "unit":
-                self.check_findings(row)
-            return
-        if not self.runnable(row):
-            self.not_run.add(row.unit)
-            return
-        for start in range(1, MAX_STARTS + 1):
-            self.start_once(number, row, start)
-            if row.unit not in self.stopped:
-                break
-        else:
-            self.stopped_out.add(row.unit)
-            self.not_run.add(row.unit)
-            self.event(f"not OK: {row.unit} reported STOPPED {MAX_STARTS} times; "
-                       f"its dependents are blocked")
-            return
-        if row.kind != "unit" and row.unit in self.reported_ok:
-            self.check_findings(row)
+        busy = {row.account for row in self.running()}
+        for row in self.left_to_start():
+            # A row that starts again after STOPPED has not closed OK in between.
+            if not row.starts and self.closed_ok(row.unit):
+                say(f"skipped {row.name()}: closed OK already")
+                row.state = FINISHED
+                self.reported_ok.add(row.unit)
+                if row.kind != "unit":
+                    self.check_findings(row)
+                # A skipped row can make a row earlier in the file ready.
+                return self.next_ready()
+            if row.account in busy:
+                continue
+            ready = self.readiness(row)
+            if ready:
+                return row
+            if ready is False:
+                row.state = FINISHED
+                self.not_run.add(row.unit)
+        return None
+
+    def start_ready(self):
+        """Close the workers whose close fell due, then start every ready row."""
+        self.close_due()
+        # The look at origin fetches the clone that each jig wait fetches too.
+        if any(row.child is not None for row in self.running()):
+            self.end_waits("a look at origin")
+        while self.stop is None:
+            row = self.next_ready()
+            if row is None:
+                return
+            self.start_row(row)
 
     def event(self, text):
         """Print a line of the batch and append it to the orchestrator's event file."""
@@ -565,33 +663,102 @@ class Batch:
         say(line)
         announce(self.project, line)
 
-    def start_once(self, number, row, start):
-        """Start the row, wait for its report and read it; start is 1 for its first start."""
-        if self.hold.exists():
-            raise Stop(HOLD, f"stop: {self.project} is held ({self.hold}); {row.unit} "
+    def check_hold(self):
+        """Stop the batch when the project is held and a row is still left to start."""
+        left = self.left_to_start()
+        if left and self.hold.exists():
+            raise Stop(HOLD, f"stop: {self.project} is held ({self.hold}); {left[0].unit} "
                              f"did not start")
-        if start > 1:
-            self.event(f"restart: {row.unit} reported STOPPED; start {start} of {MAX_STARTS}")
-        self.stopped.discard(row.unit)
+
+    def start_row(self, row):
+        """Start the row; its jig wait starts with the others."""
+        self.check_hold()
+        row.starts += 1
+        if row.starts > 1:
+            self.event(f"restart: {row.unit} reported STOPPED; start {row.starts} of "
+                       f"{MAX_STARTS}")
         self.close_account(row.account)
         self.close_due()
-        self.progress.parent.mkdir(parents=True, exist_ok=True)
-        self.progress.write_text(f"{number}/{len(self.rows)} {row.unit}\n", encoding="utf-8")
-        self.wrote_progress = True
+        self.end_waits(f"the start of {row.unit}")
+        self.mark(row.account, f"{row.place}/{len(self.rows)} {row.unit}")
         code = self.tool("start", self.project, row.role, row.unit, row.prompt,
                          "--expected", str(row.minutes))
         if code != 0:
+            row.state = FINISHED
+            self.not_run.add(row.unit)
+            self.mark(row.account, None)
             raise Stop(START_REFUSED, f"stop: jig start refused {row.unit}, exit {code}")
-        say(f"started {row.name()} ({number}/{len(self.rows)}) in {row.account}")
-        self.wait_for(row)
+        row.state = RUNNING
+        say(f"started {row.name()} ({row.place}/{len(self.rows)}) in {row.account}")
+
+    def stopping(self, stop):
+        """Take in a stop: print it, keep the first, and name the rows it waits for."""
+        say(stop.text)
+        if self.stop is None:
+            self.stop = stop
+        running = [row.unit for row in self.running()]
+        if running:
+            self.event(f"stopping: {stop.text}; waits for {' '.join(running)}")
+
+    def wait_ended(self, row, code):
+        """Take in the end of a row's jig wait: its report, or a stop."""
+        if code != WAIT_REPORT:
+            row.state = FINISHED
+            self.not_run.add(row.unit)
+            stop, reason = WAIT_STOPS.get(code, (WAIT_REFUSED, f"jig wait refused, exit {code}"))
+            raise Stop(stop, f"stop: {row.unit}: {reason}")
         self.report(row)
+        if row.kind != "unit" and row.unit in self.reported_ok:
+            self.check_findings(row)
+
+    def look(self):
+        """Wait until a jig wait exits, a close falls due or the project is held, and
+        take in what happened."""
+        self.start_waits()
+        while True:
+            ended = self.ended_waits()
+            for row, code in ended:
+                try:
+                    self.wait_ended(row, code)
+                except Stop as stop:
+                    self.stopping(stop)
+            due = self.next_due()
+            if due is not None and due <= time.monotonic():
+                self.close_due()
+                return
+            if ended:
+                return
+            if self.stop is None:
+                self.check_hold()
+            time.sleep(LOOK_SECONDS)
 
     def run(self):
-        for number, row in enumerate(self.rows, 1):
-            self.run_row(number, row)
+        """Run the rows until none runs and none is ready; return the first stop."""
+        while True:
+            if self.stop is None:
+                try:
+                    self.start_ready()
+                except Stop as stop:
+                    self.stopping(stop)
+            if not self.running():
+                break
+            try:
+                self.look()
+            except Stop as stop:
+                self.stopping(stop)
+        if self.stop is not None:
+            return self.stop
+        for row in self.left_to_start():
+            # Only rows whose depends-on IDs wait on each other are left here.
+            say(f"blocked {row.unit}: its depends-on IDs wait on each other")
+            row.state = FINISHED
+            self.not_run.add(row.unit)
         if self.not_run:
             left = " ".join(row.unit for row in self.rows if row.unit in self.not_run)
-            raise Stop(ROWS_LEFT, f"stop: no runnable row remains; not OK: {left}")
+            stop = Stop(ROWS_LEFT, f"stop: no runnable row remains; not OK: {left}")
+            say(stop.text)
+            return stop
+        return None
 
     def drain(self):
         """Close every worker that reported, each once its delay has passed; return a stop."""
@@ -606,10 +773,108 @@ class Batch:
                 stop = stop or refused
         return stop
 
+    def account_file(self, account):
+        return self.batch_dir / f"{self.project}-{account}"
+
+    def claim_accounts(self):
+        """Make the account file of each account of the rows, or refuse the batch when a
+        running batch uses one of them; a refusal removes the files made before it."""
+        try:
+            self.batch_dir.mkdir(parents=True, exist_ok=True)
+            for account in dict.fromkeys(row.account for row in self.rows):
+                self.claim(account)
+        except OSError as error:
+            self.release_accounts()
+            raise Stop(REFUSED, f"cannot make the account files in {self.batch_dir}: "
+                                f"{error.strerror or error}") from error
+        except Stop:
+            self.release_accounts()
+            raise
+
+    def claim(self, account):
+        path = self.account_file(account)
+        # Two tries: the second follows the removal of a file that a killed batch left.
+        for _ in range(2):
+            if create_new(path, self.first_line):
+                self.claimed[account] = path
+                return
+            holder = running_batch(path)
+            if holder is not None:
+                pid, shown = holder
+                raise Stop(REFUSED, f"the account {account} is used by the running batch "
+                                    f"{shown} (pid {pid})")
+            say(f"replaced {path}, left by a jig batch that no longer runs")
+            path.unlink(missing_ok=True)
+        raise Stop(REFUSED, f"{path} came back while it was replaced")
+
+    def mark(self, account, line):
+        """Write the second line of an account file, or take it out when line is None."""
+        path = self.claimed.get(account)
+        if path is None:
+            return
+        replace_file(path, self.first_line + (f"{line}\n" if line else ""))
+
+    def release_accounts(self):
+        """Remove the account files that this batch made and still holds."""
+        for path in self.claimed.values():
+            try:
+                if path.read_text(encoding="utf-8").startswith(self.first_line):
+                    path.unlink()
+            except OSError:
+                pass
+        self.claimed = {}
+
     def cleanup(self):
-        self.end_child()
-        if self.wrote_progress:
-            self.progress.unlink(missing_ok=True)
+        self.end_waits("the end of the batch")
+        self.release_accounts()
+
+
+def create_new(path, text):
+    """Make a file that holds the text, only when no file has the path; say whether it
+    was made. The text is written first under another name and then linked, so another
+    batch never reads the file half written."""
+    descriptor, scratch = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.chmod(scratch, 0o644)
+        try:
+            os.link(scratch, path)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        os.unlink(scratch)
+
+
+def replace_file(path, text):
+    """Replace a file by a rename, so that a reader never sees it half written."""
+    descriptor, scratch = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.chmod(scratch, 0o644)
+        os.replace(scratch, path)
+    except BaseException:
+        os.unlink(scratch)
+        raise
+
+
+def running_batch(path):
+    """Return the pid and batch file of the running jig batch that an account file
+    names, or None when its process is not a running jig batch."""
+    try:
+        first = path.read_text(encoding="utf-8").split("\n", 1)[0]
+    except (OSError, UnicodeDecodeError):
+        return None
+    pid, _, shown = first.partition(" ")
+    if not pid.isascii() or not pid.isdigit():
+        return None
+    try:
+        command = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    return (int(pid), shown) if BATCH_COMMAND in command else None
 
 
 def parse_args(argv):
@@ -664,13 +929,8 @@ def exit_code(code):
 
 
 def run_batch(batch):
-    stop = None
     try:
-        try:
-            batch.run()
-        except Stop as stopped:
-            stop = stopped
-            say(stopped.text)
+        stop = batch.run()
         closing_stop = batch.drain()
     finally:
         batch.cleanup()
@@ -688,6 +948,7 @@ def main(argv):
     shown = one_line(args.batch_file)
     try:
         batch = Batch(args.project, read_batch(args.project, args.batch_file), shown)
+        batch.claim_accounts()
     except Stop as refused:
         print(f"jig batch: refused: {refused.text}", file=sys.stderr)
         announce(args.project, f"batch: {shown} refused: {one_line(refused.text)}")

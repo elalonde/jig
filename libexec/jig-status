@@ -4,11 +4,19 @@
 usage: jig status [<project>]
 
 The fields, tab-separated under a header line: project, role, tmux (the session and
-live, ended or unreachable), started (from the lock), k/n (from the batch file, or "-"
+live, ended or unreachable), started (from the lock), k/n (from the batch files, or "-"
 when there is none), last status (the last line of impl/log/status.log in this
 account's clone). A project with no running unit gets one line, with "-" for the role,
-tmux and started. The batch file is <JIG_BATCH_DIR>/<project>, /run/jig/batch by
-default; its first word is k/n. Exits 1 on a refusal, 2 on a usage error.
+tmux and started.
+
+A running jig batch keeps one account file <JIG_BATCH_DIR>/<project>-<account>
+(/run/jig/batch by default) for each account of its rows, with the line "<k>/<n> <ID>"
+of the row that starts or runs there, or no such line between two rows. k/n names each
+account file of the project, for the accounts of the conf file, as "<account> <k>/<n>
+<ID>" or "<account> between rows", split by "; ". Two batches of one project can run in
+different accounts, so one field can name both. With no account file, k/n is the first
+word of <JIG_BATCH_DIR>/<project>, the one file that a jig batch older than 0.10.13
+writes, when it exists. Exits 1 on a refusal, 2 on a usage error.
 """
 
 import os
@@ -25,10 +33,32 @@ FIELDS = ("project", "role", "tmux", "started", "k/n", "last status")
 PROGRESS = re.compile(r"[0-9]+/[0-9]+")
 
 
-def batch_progress(project):
-    path = pathlib.Path(os.environ.get("JIG_BATCH_DIR", "/run/jig/batch")) / project
+def account_progress(path, account):
+    """Return what an account file shows, or None when there is no such file."""
     try:
-        words = path.read_text(encoding="utf-8").split()
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError):
+        return f"{account} unreadable"
+    words = lines[1].split() if len(lines) > 1 else []
+    if len(words) == 2 and PROGRESS.fullmatch(words[0]):
+        return f"{account} {words[0]} {words[1]}"
+    return f"{account} between rows"
+
+
+def batch_progress(project, conf):
+    directory = pathlib.Path(os.environ.get("JIG_BATCH_DIR", "/run/jig/batch"))
+    # The accounts come from the conf file, not from the names of the files, because a
+    # project name may hold a dash: the file jig-x-implementer of the project jig-x
+    # must not be read as an account x-implementer of the project jig.
+    shown = [account_progress(directory / f"{project}-{account}", account)
+             for account in jig_units.accounts(conf)]
+    shown = [item for item in shown if item is not None]
+    if shown:
+        return "; ".join(shown)
+    try:
+        words = (directory / project).read_text(encoding="utf-8").split()
     except OSError:
         return "-"
     return words[0] if words and PROGRESS.fullmatch(words[0]) else "-"
@@ -45,7 +75,7 @@ def last_status(conf):
 
 def project_rows(project):
     conf = jig_units.read_conf(project)
-    progress = batch_progress(project)
+    progress = batch_progress(project, conf)
     status = last_status(conf)
     units = jig_units.running_units(project)
     if not units:
