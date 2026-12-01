@@ -165,7 +165,11 @@ Each end other than the report and the session end is an escalation:
 - A fault of the state file (exit 10): the hooks did not write, the file is
   missing, or it does not parse. The line names which.
 
-Do not start `jig wait` on a unit again after any of these ends.
+Do not start `jig wait` on a unit again after an end with no report (exit 8
+or 9): that unit no longer runs. After a dialog that Eric answered, or when a
+unit gets a new expected time after the timeout, the unit works on: pass its
+unit ID to your watcher again, with `<unit ID>:<minutes>` for the new time,
+so that a wait watches it again.
 
 - With the clean room on, a session in the @SPEC@ account: `jig wait` prints
   no screen, because that screen can show reference text, and prints a line

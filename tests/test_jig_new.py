@@ -382,10 +382,17 @@ class JigNewTest(JigNewCase):
                      "- A unit that stopped with no report (exit 9): first read its progress "
                      "file with `jig cat demo <account> <ID>-progress.md`.",
                      "- A fault of the state file (exit 10)",
-                     "Do not start `jig wait` on a unit again after any of these ends."):
+                     "Do not start `jig wait` on a unit again after an end with no report "
+                     "(exit 8 or 9): that unit no longer runs.",
+                     "After a dialog that Eric answered, or when a unit gets a new expected "
+                     "time after the timeout, the unit works on: pass its unit ID to your "
+                     "watcher again,"):
             self.assertIn(rule, text)
         waiting = text.split("## Waiting on a session")[1].split("## Waiting on another")[0]
         self.assertNotIn("no change", waiting)
+        # A wait is forbidden again only at a unit that stopped; after an answered dialog
+        # or a timeout the unit still runs and must be watched again.
+        self.assertNotIn("again after any of these ends", waiting)
         # The form of the older watcher, one unit ID and one line at the end of a wait,
         # is gone.
         self.assertNotIn("--next [<unit ID>]`", text)
