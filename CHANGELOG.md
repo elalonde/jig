@@ -37,8 +37,8 @@ these ends and the act at each.
 
 Files and formats: new file `lib/jig_unit_state.py`. Changed files:
 `libexec/jig-start`, `libexec/jig-start-worker`, `libexec/jig-new-account`,
-`libexec/jig-new`, `libexec/jig-upgrade`, `libexec/jig-wait`,
-`libexec/jig-batch`, `lib/jig_context.py`, the usage text of `libexec/jig-ctx`,
+`libexec/jig-upgrade`, `libexec/jig-wait`, `libexec/jig-batch`,
+`lib/jig_context.py`, the usage text of `libexec/jig-ctx`,
 `templates/new/dev/impl/orch/ORCHESTRATOR.md`, and the tests of these tools.
 New format: the state file, one line. `~/.claude/settings.json` of each role
 account gains the hooks of jig. The exit codes of `jig wait` (5 gone; 9 and 10
@@ -85,7 +85,7 @@ change at a unit that was not stuck; and the orchestrator's backlog, for the
 unit limits, after units got false context lines at the orchestrator's own
 limits.
 
-Units: 0 minor, 2 patch
+Units: 0 minor, 3 patch, 10 none
 
 ## 0.10.11
 
