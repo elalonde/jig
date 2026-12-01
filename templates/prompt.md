@@ -57,7 +57,10 @@ SESSION ECONOMY: grep first; read by section; cut -c1-200; long output
   that you must start again. A test or probe that needs tmux uses its
   own server, tmux -L <name>, never the default server. Edit files
   with the edit tool, never with a shell heredoc or with a script
-  that writes files.
+  that writes files. Push each -dev commit before you stop; never
+  keep -dev commits local across a stop. On a restart, read the
+  progress file first, go to the first step not done, and read only
+  the files that this step and the steps after it need.
 STEPS: 1 premise; 2 ...; n-1 commit, push; n report, committed alone
   as "log: <ID>", pushed. A push to -dev that is refused: fetch, rebase
   the unpushed commits, and push again, up to 3 rounds while git

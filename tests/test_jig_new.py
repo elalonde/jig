@@ -1510,6 +1510,17 @@ class PromptTemplateTest(unittest.TestCase):
         self.assertIn("Edit files with the edit tool, never with a shell heredoc or with a "
                       "script that writes files.", economy)
 
+    def test_session_economy_says_to_push_before_a_stop_and_how_to_restart(self):
+        # A unit that keeps a -dev commit local across a stop leaves work that only a
+        # restart of the same ID can keep, and a restart that reads everything again
+        # spends its context; the economy rules give both rules.
+        economy = prompt_section(self.text, "SESSION ECONOMY", "STEPS")
+        self.assertIn("Push each -dev commit before you stop; never keep -dev commits local "
+                      "across a stop.", economy)
+        self.assertIn("On a restart, read the progress file first, go to the first step not "
+                      "done, and read only the files that this step and the steps after it "
+                      "need.", economy)
+
     def test_steps_give_the_refused_push_in_three_rounds_and_the_report_in_reviews(self):
         # Every unit learns from its prompt how many rounds a refused push gets, and
         # where its report goes when the report commit cannot be pushed.
