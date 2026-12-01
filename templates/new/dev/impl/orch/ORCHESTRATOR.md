@@ -400,16 +400,37 @@ each move of `BRANCH` stays an owner block that Eric runs.
 - After each step, run `jig ctx`. It prints the context size that the status
   line wrote for this session, and its exit code says what to do next:
   - 0: go on.
-  - 3, at about 200k tokens: roll over. Start no new step. Finish the step in
+  - 3, at the soft limit, 150k tokens above the harness base: roll over. Start no new step. Finish the step in
     hand, write `state.md` and `handoff.md`, commit them, and end the session:
     stop every background shell and the watcher, but not a detached
     `jig batch`, then run `jig orch @PROJECT@ rollover`. The supervisor starts a fresh session.
-  - 4, at about 230k tokens: exit after the current tool call. Stop every
+  - 4, at the hard limit, 180k tokens above the harness base: exit after the
+    current tool call. Stop every
     background shell and the watcher, but not a detached `jig batch`, then
     run `jig orch @PROJECT@ rollover`.
   - 2, no size: go on. A fresh session has none until its status line first
     writes, within about a minute. When it lasts longer, name it in the next
     update.
+- The limits of the orchestrator are 150k and 180k tokens above the harness
+  base. The harness is the context that a session holds before its work
+  starts: the system prompt, the tools, the plugins, the skills, the MCP
+  servers and the memory files, such as `CLAUDE.md`. This account sets
+  `JIG_CTX_SOFT=150000` and `JIG_CTX_HARD=180000` in its settings, and the
+  base is the key `CTX_BASE` of `~/.config/jig/@PROJECT@.conf` of this
+  account; `jig ctx` adds the base to both limits. The units keep 200k and
+  230k, and their accounts have no `CTX_BASE`.
+- To measure the base: start Claude Code in a new tmux session of this
+  account, in the `-dev` clone, with the settings of the account. Its first
+  message is the one line `Reply with OK and nothing else.` After the reply,
+  and after the status line has written the readout of that tmux session,
+  `jig ctx <tmux session>` prints it: its tokens are the base. End that
+  session, and write the base into `CTX_BASE`. Write it only when this
+  account has 150000 and 180000 in `JIG_CTX_SOFT` and `JIG_CTX_HARD`, not
+  fixed sums with the harness in them, because a base on top of such a sum
+  rolls the orchestrator over too late.
+- A change of a plugin, a skill, an MCP server or a memory file changes the
+  harness: it needs a new base, not new limits. Measure the base again and
+  write it; the next run of `jig ctx` uses it.
 - Roll over only when `jig ctx` exits 3 or 4, never at a batch boundary.
 - End the session only with `jig orch @PROJECT@ rollover`, never by asking
   Eric to type `/exit`. It ends the session at once, so stop every background
@@ -487,18 +508,26 @@ Stop the item and ask Eric for:
 - A release check that fails on a fault of a test does not stop the release.
   A fault of a test is a failure where the same code passed the same check
   before, and the cause is in the test: a race, a time fault or a fixture
-  fault. The release unit marks each test that fails on such a fault as
-  skipped in the product, with a skip reason in plain words, in one commit
-  that changes only test files, with its ledger entry, on top of the release
-  commit. It names the skipped check and each skipped test in the entry file
-  of `prepare` (the file of the option `--entry`), so that the entry differs
-  and the rerun makes a second release commit on top of the skip commit, and
-  runs `prepare` again. It names the skipped check and each skipped test in
-  its report, with the cause, and publishes. A fault in the product still
-  stops the release: when the release unit cannot show that the cause is in
-  the test, it is a fault in the product. The fix of the test, and the end of
-  its skip, go to the backlog. `prepare` has no option for this rule. The
-  release prompt names this rule.
+  fault. When the check that fails is a row of `checks.tsv`, the release unit
+  skips it with the option `--skip-check <name>` of `prepare`: it runs
+  `prepare` again with the same entry file and that option, which uses the
+  release commit again, so there is no skip commit and no second release
+  commit. Only when the check that fails is not a row of `checks.tsv` (CI
+  green on the release commit, or the clean-clone proof), the release unit
+  marks each test that fails on such a fault as skipped in the product, with
+  a skip reason in plain words, in one commit that changes only test files,
+  with its ledger entry, on top of the release commit. It names the skipped
+  check and each skipped test in the entry file of `prepare` (the file of the
+  option `--entry`), so that the entry differs and the rerun makes a second
+  release commit on top of the skip commit, and runs `prepare` again. Either
+  way, it names the skipped check and each skipped test in its report, with
+  the cause, and, for a skipped row, the line of `prepare` that names the
+  skip; then it publishes. A fault in the product still stops the release:
+  when the release unit cannot show that the cause is in the test, it is a
+  fault in the product, and it does not use the option. The fix of the test,
+  and the end of its skip, go to the backlog. The release prompt names this
+  rule and the option, says that the release unit uses the option only under
+  this rule, and says that the report names the skipped row.
 - Each release plan, a patch too, ends with a cleanup task after the release
   task, in each account that builds. The task deletes scratch builds, the
   build output of scratch copies, mutant and probe trees, temporary folders,

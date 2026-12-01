@@ -784,8 +784,15 @@ class JigNewTest(JigNewCase):
         for rule in ("A release check that fails on a fault of a test does not stop the "
                      "release.",
                      "a race, a time fault or a fixture fault.",
+                     "When the check that fails is a row of `checks.tsv`, the release unit "
+                     "skips it with the option `--skip-check <name>` of `prepare`",
+                     "so there is no skip commit and no second release commit.",
+                     "Only when the check that fails is not a row of `checks.tsv` (CI green "
+                     "on the release commit, or the clean-clone proof)",
                      "in one commit that changes only test files, with its ledger entry",
                      "the file of the option `--entry`",
+                     "says that the release unit uses the option only under this rule, and "
+                     "says that the report names the skipped row.",
                      "A fault in the product still stops the release",
                      "The fix of the test, and the end of its skip, go to the backlog.",
                      "Each release plan, a patch too, ends with a cleanup task after the "
@@ -798,6 +805,31 @@ class JigNewTest(JigNewCase):
         self.assertIn("A release check that fails on a fault of a test is skipped, and a "
                       "fault in the product still stops the release.", prefs)
         self.assertIn("Each release plan, a patch too, ends with a cleanup task", prefs)
+        self.assertIn("The first way to skip such a check is the option `--skip-check "
+                      "<name>` of `prepare`, for a row of `checks.tsv`", prefs)
+        self.assertIn("is only for a check that is not a row", prefs)
+        self.assertNotIn("has no option for this rule", policy)
+
+    def test_standing_prompt_counts_the_orchestrator_limits_above_the_harness_base(self):
+        # The orchestrator's limits are 150k and 180k above the harness base, set in two
+        # settings of the account, with the base in the conf file of the project; the
+        # prompt says how to measure the base, and that a change of the harness needs a
+        # new base, not new limits.
+        flat = self.made_text("impl/orch/ORCHESTRATOR.md")
+        for rule in ("The limits of the orchestrator are 150k and 180k tokens above the "
+                     "harness base.",
+                     "This account sets `JIG_CTX_SOFT=150000` and `JIG_CTX_HARD=180000` in "
+                     "its settings, and the base is the key `CTX_BASE` of "
+                     "`~/.config/jig/demo.conf` of this account",
+                     "The units keep 200k and 230k",
+                     "Its first message is the one line `Reply with OK and nothing else.`",
+                     "`jig ctx <tmux session>` prints it: its tokens are the base.",
+                     "Write it only when this account has 150000 and 180000 in "
+                     "`JIG_CTX_SOFT` and `JIG_CTX_HARD`, not fixed sums",
+                     "A change of a plugin, a skill, an MCP server or a memory file changes "
+                     "the harness: it needs a new base, not new limits."):
+            self.assertIn(rule, flat)
+        self.assertNotIn("at about 200k tokens: roll over", flat)
 
     def test_standing_prompt_keeps_only_defects_likely_to_fail_as_must_fix(self):
         # A must-fix finding stops the loop for a fix unit, so a code defect earns it
@@ -980,10 +1012,12 @@ class JigNewTest(JigNewCase):
         # the rollover there out.
         flat = self.made_text("impl/orch/ORCHESTRATOR.md")
         only = "Roll over only when `jig ctx` exits 3 or 4, never at a batch boundary."
-        for rule in ("3, at about 200k tokens: roll over. Start no new step. Finish the step "
+        for rule in ("3, at the soft limit, 150k tokens above the harness base: roll over. "
+                     "Start no new step. Finish the step "
                      "in hand, write `state.md` and `handoff.md`, commit them, and end the "
                      "session",
-                     "4, at about 230k tokens: exit after the current tool call. Stop every "
+                     "4, at the hard limit, 180k tokens above the harness base: exit after "
+                     "the current tool call. Stop every "
                      "background shell and the watcher, but not a detached `jig batch`, then "
                      "run `jig orch demo rollover`.", only):
             self.assertIn(rule, flat)
@@ -1053,15 +1087,18 @@ class JigNewTest(JigNewCase):
         self.assertEqual(orchestrator.count("ASD-STE100"), 1)
         self.assertNotIn("will be in `prefs.md`", orchestrator)
         flat = " ".join(orchestrator.split())
-        for rule in ("After each step, run `jig ctx`.", "3, at about 200k tokens: roll over.",
-                     "4, at about 230k tokens: exit after the current tool call.",
+        for rule in ("After each step, run `jig ctx`.",
+                     "3, at the soft limit, 150k tokens above the harness base: roll over.",
+                     "4, at the hard limit, 180k tokens above the harness base: exit after "
+                     "the current tool call.",
                      "a rollover does not affect it",
                      "Its first message to the console is its first update: a summary of "
                      "the last session and the next steps, which cites the commit of "
                      "`handoff.md`."):
             self.assertIn(rule, flat)
         self.assertNotIn("120k", orchestrator)
-        self.assertNotIn("150k", orchestrator)
+        # 150k is now the soft limit above the harness base, never a limit of its own.
+        self.assertNotIn("about 150k", orchestrator)
 
     def test_made_claude_md_has_the_comment_standard_with_rules_a_to_g(self):
         # A new project's CLAUDE.md must hold the comment rules in full, because the

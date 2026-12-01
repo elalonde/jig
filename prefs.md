@@ -52,6 +52,11 @@ Releases:
   the same code passed the same check before, and the cause is in the test: a
   race, a time fault or a fixture fault. When the release unit cannot show
   that the cause is in the test, it is a fault in the product.
+- The first way to skip such a check is the option `--skip-check <name>` of
+  `prepare`, for a row of `checks.tsv`: a rerun with the same entry file and
+  the option, on the same release commit. A skip commit of the failing tests,
+  with a second release commit, is only for a check that is not a row: CI on
+  the release commit, or the clean-clone proof.
 - Each release plan, a patch too, ends with a cleanup task after the release
   task, in each account that builds.
 
