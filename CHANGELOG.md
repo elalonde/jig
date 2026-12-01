@@ -81,6 +81,8 @@ progress file first, and his rules for orchestrators; another project, for
 the local `-dev` commits at a restart and the end of `jig wait` with no
 report.
 
+Units: 0 minor, 2 patch, 7 none
+
 ## 0.10.12
 
 What changed: the state of a unit now comes from Claude Code hooks, and `jig
