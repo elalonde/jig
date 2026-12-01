@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prepare, publish and verify a release of a project.
 
-usage: jig release <project> prepare --entry <file> --trailer <line>
+usage: jig release <project> prepare --entry <file> --trailer <line> [--skip-check <name>]
        jig release <project> publish [--dry-run]
        jig release <project> verify <version>
 
@@ -17,6 +17,15 @@ prepare runs these steps in order and prints the name of each. The first that fa
 prints one line on stderr with the step and the reason, removes the staging directory,
 and prepare exits 1, so that publish never finds a partial set of files. SIGINT or
 SIGTERM fails the running step in the same way, after the command it runs has stopped.
+
+--skip-check <name> leaves out the row <name> of checks.tsv in the step of the rows,
+for a check that fails on a fault of a test, not of the product. prepare refuses,
+before its first step, a name that is no row and a second --skip-check. The step
+prints "jig release: skipped the row <name> (--skip-check)" in place of the row, and
+does not read the exit file of a row of another account; every other step runs as
+without the option, and the last line ends "with the row <name> skipped". The option
+does not change the release commit, so a rerun with it after the row failed goes on
+with the release commit of the run before.
 
   the change log entry and the release commit: the file that --entry names holds the
     prose of the entry, with the four parts "What changed:", "Files and formats:",
@@ -235,7 +244,8 @@ import jig_checks  # noqa: E402
 import jig_clones  # noqa: E402
 import jig_units  # noqa: E402
 
-USAGE = ("usage: jig release <project> prepare --entry <file> --trailer <line>\n"
+USAGE = ("usage: jig release <project> prepare --entry <file> --trailer <line> "
+         "[--skip-check <name>]\n"
          "       jig release <project> publish [--dry-run]\n"
          "       jig release <project> verify <version>")
 LINE_FORM = re.compile(r"[0-9]+\.[0-9]+")
@@ -395,6 +405,17 @@ def free_gib(path):
     """Return the space of the file system of path that this account can use, in GiB."""
     stat = os.statvfs(path)
     return stat.f_bavail * stat.f_frsize / GIB
+
+
+def row_names(dev):
+    """Return the names of the rows of checks.tsv, or refuse when it cannot be read."""
+    path = pathlib.Path(dev) / "checks.tsv"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as error:
+        jig_units.refuse("checks", f"cannot read {path}: "
+                                   f"{getattr(error, 'strerror', None) or error}")
+    return [text.split("\t")[0] for text in lines[1:] if text.strip()]
 
 
 def git(clone, *args):
@@ -570,7 +591,7 @@ def sums_text(directory):
 
 
 class Prepare:
-    def __init__(self, project, entry_file, trailer):
+    def __init__(self, project, entry_file, trailer, skip_checks=()):
         self.project = project
         self.entry_file = entry_file
         self.trailer = trailer
@@ -581,6 +602,15 @@ class Prepare:
         self.impl_account = conf.get("IMPL_ACCOUNT") or DEFAULT_IMPL_ACCOUNT
         self.releases = pathlib.Path(os.path.expanduser(f"~/ws/reviews/{project}/release"))
         self.scratch_root = scratch_root(project, conf)
+        # The option may skip one row and no more, and only a row that exists: a name
+        # with a typo would otherwise skip nothing and let the failing row stop the
+        # release again, after the long steps before it.
+        if len(skip_checks) > 1:
+            jig_units.refuse("skip-check", "given more than once; it skips one row")
+        self.skip_check = skip_checks[0] if skip_checks else None
+        if self.skip_check is not None and self.skip_check not in row_names(self.dev):
+            jig_units.refuse("skip-check", f"{self.dev / 'checks.tsv'} has no row "
+                                           f"{self.skip_check}")
         self.version = None
         self.staging = None
         self.log = None
@@ -693,8 +723,12 @@ class Prepare:
                     return self.failed(name, error)
         except Interrupted as stop:
             return self.failed(name, f"stopped by {signal.Signals(stop.args[0]).name}")
-        print(f"jig release: {self.project} {self.version} is prepared: {self.commit}, "
-              f"files in {self.staging}")
+        if self.skip_check is not None:
+            print(f"jig release: {self.project} {self.version} is prepared: {self.commit}, "
+                  f"with the row {self.skip_check} skipped")
+        else:
+            print(f"jig release: {self.project} {self.version} is prepared: {self.commit}, "
+                  f"files in {self.staging}")
         return 0
 
     def failed(self, name, reason):
@@ -902,19 +936,26 @@ class Prepare:
         # The copies cost nothing to read, so a stale one stops the release before the
         # long rows run.
         for name, account in rows:
-            if account != self.impl_account:
+            if name == self.skip_check and account != self.impl_account:
+                self.say_skipped()
+            elif account != self.impl_account:
                 problem = copy_problem(srv / "checks" / self.project / f"{name}.exit",
                                        self.dev, self.line)
                 if problem:
                     raise StepFailed(f"the row {name} of the account {account}: {problem}")
         for name, account in rows:
-            if account == self.impl_account:
+            if name == self.skip_check and account == self.impl_account:
+                self.say_skipped()
+            elif account == self.impl_account:
                 # A heavy row may wait for a slot of the host; its wait lines show here
                 # while it waits, not only in the log.
                 code, output = self.logged([ROOT / "libexec" / "jig-run-check", self.project,
                                             name], self.dev, show=jig_checks.is_wait_line)
                 if code != 0:
                     raise StepFailed(f"the row {name} exited {code}: {last_line(output)}")
+
+    def say_skipped(self):
+        print(f"jig release: skipped the row {self.skip_check} (--skip-check)", flush=True)
 
     def sums(self):
         partial = self.staging / f".{SUMS}.partial"
@@ -1672,7 +1713,13 @@ def parse(argv):
     if command != "prepare":
         return None
     options = {}
+    # A second --skip-check is no usage error: prepare refuses it with its reason.
+    skip_checks = []
     while words:
+        if words[0] == "--skip-check" and len(words) >= 2:
+            skip_checks.append(words[1])
+            words = words[2:]
+            continue
         if words[0] not in ("--entry", "--trailer") or len(words) < 2 \
                 or words[0] in options:
             return None
@@ -1684,7 +1731,8 @@ def parse(argv):
     if "--entry" not in options or trailer is None or not trailer.strip() \
             or "\n" in trailer:
         return None
-    return project, command, {"entry_file": options["--entry"], "trailer": trailer}
+    return project, command, {"entry_file": options["--entry"], "trailer": trailer,
+                              "skip_checks": skip_checks}
 
 
 def main(argv):

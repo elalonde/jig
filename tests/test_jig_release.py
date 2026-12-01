@@ -683,6 +683,85 @@ def process_runs(pid):
     return stat.rsplit(")", 1)[1].split()[0] != "Z"
 
 
+class PrepareSkipCheckTest(ReleaseCase):
+    """--skip-check leaves out one row of checks.tsv that fails on a fault of a test."""
+
+    def setUp(self):
+        super().setUp()
+        # A row of the implementer account that always fails stands for a flaky test.
+        rows = (self.dev / "checks.tsv").read_text(encoding="utf-8")
+        self.write(self.dev, {"checks.tsv": rows + f"flaky\tfalse\t{ACCOUNT}\t60\n"})
+        self.commit(self.dev, "Add a failing row")
+        self.git("-C", self.dev, "push", "-q", "origin", LINE)
+        self.write_copy("recompute", "0", self.dev_head())
+
+    def release_subjects(self):
+        log = self.git("--git-dir", self.origin, "log", "--format=%s", LINE)
+        return [line for line in log.splitlines() if line == f"Release {LINE}.0"]
+
+    def direct(self, *options):
+        """Run prepare outside tmux, for a refusal that comes before any step."""
+        return run([RELEASE, PROJECT, "prepare", "--entry", self.entry, "--trailer", TRAILER,
+                    *options], env=self.tmux_env(), cwd=self.dev)
+
+    def test_a_rerun_with_the_option_skips_the_failing_row_on_the_same_release_commit(self):
+        # The row flaky fails, so prepare fails at the rows. The rerun with the same
+        # entry file and --skip-check flaky passes on the same release commit, says
+        # that it skipped the row, still runs the row passes, and names the skip on its
+        # last line.
+        self.assert_failed_at(self.prepare(), "the rows of checks.tsv", "the row flaky exited 1")
+        head = self.origin_head()
+        code, out, _ = result = self.prepare(options=("--skip-check", "flaky"))
+        self.assertEqual(code, 0, result)
+        self.assertEqual(self.origin_head(), head)
+        self.assertEqual(len(self.release_subjects()), 1)
+        lines = out.splitlines()
+        self.assertIn("jig release: skipped the row flaky (--skip-check)", lines)
+        self.assertEqual(lines[-1], f"jig release: {PROJECT} {LINE}.0 is prepared: {head}, "
+                                    f"with the row flaky skipped")
+        reviews = self.home / "ws" / "reviews" / PROJECT
+        self.assertEqual((reviews / f"r{self.runs}-passes.exit").read_text(encoding="utf-8"),
+                         "0\n")
+        self.assertFalse((reviews / f"r{self.runs}-flaky.exit").exists())
+        self.assertTrue((self.staging / "SHA256SUMS").exists())
+
+    def test_a_row_of_another_account_is_skipped_without_its_exit_file(self):
+        # The copy of the exit file of recompute holds 1, which stops a release, and
+        # flaky is gone from checks.tsv: with --skip-check recompute, prepare passes.
+        self.write(self.dev, {"checks.tsv": "\n".join([
+            "name\tcommand\taccount\tcap_seconds", f"passes\techo fine\t{ACCOUNT}\t60",
+            f"recompute\tjig recompute {PROJECT} testdata\t{OTHER_ACCOUNT}\t600"]) + "\n"})
+        self.commit(self.dev, "Drop the failing row")
+        self.git("-C", self.dev, "push", "-q", "origin", LINE)
+        self.write_copy("recompute", "1", self.dev_head())
+        code, out, _ = result = self.prepare(options=("--skip-check", "recompute"))
+        self.assertEqual(code, 0, result)
+        self.assertIn("jig release: skipped the row recompute (--skip-check)", out.splitlines())
+
+    def test_a_name_that_is_no_row_is_refused_before_the_first_step(self):
+        before = self.origin_head()
+        result = self.direct("--skip-check", "flakey")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(len(result.stderr.splitlines()), 1, result)
+        self.assertIn("has no row flakey", result.stderr)
+        self.assertEqual(self.origin_head(), before)
+
+    def test_a_second_skip_check_is_refused_before_the_first_step(self):
+        before = self.origin_head()
+        result = self.direct("--skip-check", "flaky", "--skip-check", "passes")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(len(result.stderr.splitlines()), 1, result)
+        self.assertIn("more than once", result.stderr)
+        self.assertEqual(self.origin_head(), before)
+
+    def test_with_the_option_a_clean_clone_proof_that_fails_still_fails_prepare(self):
+        self.change_product({"break-check": "x\n"})
+        result = self.prepare(options=("--skip-check", "flaky"))
+        self.assert_failed_at(result, "the clean-clone proof", "make check exited")
+
+
 class CopyTest(ReleaseCase):
     """The copy of the exit file of a row that another account runs."""
 
