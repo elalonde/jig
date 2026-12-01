@@ -46,17 +46,25 @@ else printf '● working %s\\n> \\n  ⏵⏵ auto mode on\\n' "$(printf 'y%.0s' $
 WAIT_TMUX_DOUBLE = TMUX_DOUBLE.replace(
     "    capture-pane) screen ;;", "    display-message) echo 100 ;;\n    capture-pane) screen ;;")
 
-# Stands in for ps -e -o pid= -o ppid= -o comm= in a worker account: the rows come from
-# processes.sh, given the count of the call, or else Claude Code alone in the pane.
+# Stands in for ps -e -o pid= -o ppid= -o etimes= -o comm= in a worker account: the rows
+# come from processes.sh, given the count of the call, or else Claude Code alone in the
+# pane. The third field is the seconds since the process started.
 PS_DOUBLE = """#!/bin/bash
 n=$(( $(cat "$HOME/ps-calls" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$HOME/ps-calls"
 if [ -f "$HOME/processes.sh" ]; then bash "$HOME/processes.sh" "$n"
-else echo "100 1 claude"; fi
+else echo "100 1 5000 claude"; fi
 """
 
-# Claude Code in the pane, with a command that it runs in the background.
-WITH_CHILD = 'echo "100 1 claude"; echo "200 100 bash"\n'
+# Claude Code in the pane, with a command that it runs in the background, which a tool
+# call started 10 s ago.
+WITH_CHILD = 'echo "100 1 5000 claude"; echo "200 100 10 bash"\n'
+
+
+# Claude Code with a local tool server that started with it, before the first tool
+# call, and a process of that server: both live as long as the session.
+SESSION_CHILD = ('echo "100 1 5000 claude"; echo "200 100 4999 node"; '
+                 'echo "201 200 4999 sh"\n')
 
 
 def stamp(seconds_ago=0):
@@ -321,9 +329,18 @@ class WaitStateTest(WaitCase):
         self.clones = {name: src / name for name in ("jig-dev", "jig")}
         for path in self.clones.values():
             self.ok(["git", "clone", "-q", "-b", "master", self.origin, path])
+        # The first tool call of this start ran a minute ago, before the start of each
+        # process that a test lists as the work of a tool call.
+        self.first_tool(stamp(60))
 
     def state(self, text):
         self.set_state("implementer", text + "\n")
+
+    def first_tool_file(self):
+        return self.state_file().with_name("demo-first-tool")
+
+    def first_tool(self, text):
+        self.first_tool_file().write_text(text + "\n", encoding="utf-8")
 
     def processes(self, script):
         (self.account("implementer") / "processes.sh").write_text(script, encoding="utf-8")
@@ -381,7 +398,7 @@ class WaitStateTest(WaitCase):
     def test_idle_under_a_wrapper_of_claude_code_ends_as_stopped(self):
         # The pane's process started Claude Code and waits for it: no process is left.
         self.state(f"idle {stamp(180)}")
-        self.processes('echo "100 1 sg"; echo "101 100 claude"\n')
+        self.processes('echo "100 1 5000 sg"; echo "101 100 5000 claude"\n')
         result, _ = self.wait()
         self.assertEqual(result.returncode, STOPPED, result.stdout + result.stderr)
 
@@ -414,9 +431,9 @@ class WaitStateTest(WaitCase):
         self.state(f"idle {stamp(180)}")
         self.processes('''now=$(date +%s.%N)
 [ -f "$HOME/first-ps" ] || echo "$now" > "$HOME/first-ps"
-echo "100 1 claude"
+echo "100 1 5000 claude"
 if awk -v a="$(cat "$HOME/first-ps")" -v b="$now" 'BEGIN { exit !(b - a < 1.5) }'; then
-    echo "200 100 bash"; echo "$now" > "$HOME/last-child"
+    echo "200 100 1 bash"; echo "$now" > "$HOME/last-child"
 fi
 ''')
         result, _ = self.wait(quiet=1.0)
@@ -424,6 +441,89 @@ fi
         self.assertEqual(result.returncode, STOPPED, result.stdout + result.stderr)
         last = float((self.account("implementer") / "last-child").read_text(encoding="utf-8"))
         self.assertGreaterEqual(ended - last, 0.9)
+
+    def test_a_child_that_started_with_the_session_is_no_process_left(self):
+        # A local tool server started with Claude Code, before the first tool call, and
+        # runs on with a child of its own: the unit stopped, and the wait ends.
+        self.state(f"idle {stamp(180)}")
+        self.processes(SESSION_CHILD)
+        self.end_session_after("implementer", 200)
+        result, _ = self.wait()
+        self.assertEqual(result.returncode, STOPPED, result.stdout + result.stderr)
+        self.assertIn("the unit stopped with no report", result.stdout)
+
+    def test_a_child_that_started_with_the_session_and_an_unpushed_commit_give_code_8(self):
+        self.state(f"idle {stamp(180)}")
+        self.processes(SESSION_CHILD)
+        self.end_session_after("implementer", 200)
+        self.ok(["git", "-C", self.clones["jig"], "commit", "-q", "--no-verify",
+                 "--allow-empty", "-m", "a report that is not pushed"])
+        result, _ = self.wait()
+        self.assertEqual(result.returncode, UNPUSHED, result.stdout + result.stderr)
+        self.assertIn("a commit that is not pushed in ~/ws/src/jig ", result.stdout)
+
+    def test_a_report_only_in_the_review_directory_ends_as_stopped(self):
+        # A unit that could not push left its report beside its state file and stopped,
+        # with a tool server of the session still running: the end with no report.
+        self.state(f"idle {stamp(180)}")
+        self.processes(SESSION_CHILD)
+        self.state_file().with_name("demo-report.md").write_text("OK\n", encoding="utf-8")
+        self.end_session_after("implementer", 200)
+        result, _ = self.wait()
+        self.assertEqual(result.returncode, STOPPED, result.stdout + result.stderr)
+
+    def test_a_child_that_started_after_the_first_tool_call_gives_no_end(self):
+        # Beside the tool server of the session, a tool call started a command in the
+        # background 10 s ago, after the first tool call: a new turn comes at its end.
+        self.state(f"idle {stamp(180)}")
+        self.processes(SESSION_CHILD + 'echo "300 100 10 bash"\n')
+        self.end_session_after("implementer", 30)
+        result, _ = self.wait()
+        self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
+
+    def test_a_child_that_started_within_a_second_of_the_first_tool_call_counts(self):
+        # The two times are rounded to whole seconds, so a child 1 s older than the
+        # first tool call can be a process of that call, and it holds the end back.
+        self.state(f"idle {stamp(180)}")
+        self.first_tool(stamp(100))
+        self.processes('echo "100 1 5000 claude"; echo "200 100 101 bash"\n')
+        self.end_session_after("implementer", 30)
+        result, _ = self.wait()
+        self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
+
+    def test_with_no_first_tool_file_every_child_of_claude_code_is_left_out(self):
+        # No tool call ran in this start, as when the first turn ended at an API error,
+        # so a child of Claude Code that still runs started with the session.
+        self.state(f"idle {stamp(180)}")
+        self.first_tool_file().unlink()
+        self.processes(WITH_CHILD)
+        self.end_session_after("implementer", 200)
+        result, _ = self.wait()
+        self.assertEqual(result.returncode, STOPPED, result.stdout + result.stderr)
+
+    def test_with_no_first_tool_file_a_process_beside_claude_code_still_counts(self):
+        # The pane's process is a wrapper that started Claude Code and also a command of
+        # its own; that command is no child of Claude Code, so it still counts.
+        self.state(f"idle {stamp(180)}")
+        self.first_tool_file().unlink()
+        self.processes('echo "100 1 5000 sg"; echo "101 100 5000 claude"; '
+                       'echo "102 100 5000 sleep"\n')
+        self.end_session_after("implementer", 30)
+        result, _ = self.wait()
+        self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
+
+    def test_a_first_tool_file_that_does_not_parse_counts_as_a_process_left(self):
+        # A file with no time cannot tell the children apart, so none is left out and
+        # the wait runs on, as at a read of the processes that fails.
+        self.state(f"idle {stamp(180)}")
+        self.processes(SESSION_CHILD)
+        self.end_session_after("implementer", 30)
+        for text in ("", "yesterday", stamp(60)[:19]):
+            with self.subTest(text):
+                (self.account("implementer") / "tmux-calls").unlink(missing_ok=True)
+                self.first_tool(text)
+                result, _ = self.wait()
+                self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_a_starting_line_two_minutes_old_is_a_fault_of_the_hooks(self):
         self.state(f"starting {stamp(130)}")

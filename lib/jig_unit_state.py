@@ -11,7 +11,10 @@ The word tool writes "busy <tool name> <time>", or "dialog <time>" when the tool
 is the one by which the session asks the user a question; model writes
 "busy model <time>"; idle writes "idle <time>"; dialog writes "dialog <time>".
 The time has the form of date -Iseconds. The file holds a state word, a tool name
-and a time, and never text of the session.
+and a time, and never text of the session. The word tool also writes, once in
+each start of the session, the time of its first tool call to a second file
+beside the state file, so that jig wait can tell the processes that started with
+the session from those that a tool call started.
 
 The path of the file comes from the environment variable JIG_UNIT_STATE, which
 jig start gives to the Claude Code process of the units it starts; a hook
@@ -38,6 +41,11 @@ import tempfile
 STATE_VARIABLE = "JIG_UNIT_STATE"
 # The tool by which a session asks the user a question: a dialog like a permission one.
 QUESTION_TOOL = "AskUserQuestion"
+# The state file's name ends in STATE_SUFFIX; the file beside it, with this end
+# replaced by FIRST_TOOL_SUFFIX, holds the time of the first tool call of the
+# session's start, in the form of date -Iseconds.
+STATE_SUFFIX = "-state"
+FIRST_TOOL_SUFFIX = "-first-tool"
 # The hook command names the installed jig through current, as the status line
 # does, because one settings file serves every project of the account.
 #
@@ -124,6 +132,31 @@ def write_state(path, line):
         raise
 
 
+def first_tool_path(path):
+    """Return the first-tool file beside a state file, or None when the state file's
+    name does not end in -state, so that no other file of the account is written."""
+    path = pathlib.Path(path)
+    if not path.name.endswith(STATE_SUFFIX) or path.name == STATE_SUFFIX:
+        return None
+    return path.with_name(path.name[:-len(STATE_SUFFIX)] + FIRST_TOOL_SUFFIX)
+
+
+def write_first_tool(path, time):
+    """Write the time of the first tool call of this start, once.
+
+    jig wait leaves out the processes that Claude Code started before this time, such
+    as a local tool server that lives as long as the session, because they are no work
+    of a tool call. A later call must not move the time forward, or a background
+    command that an earlier call started would count as one of those processes, and
+    jig wait could end while that command still runs. jig start removes the file at
+    each start, so the time is always one of this start.
+    """
+    first = first_tool_path(path)
+    if first is None or first.exists():
+        return
+    write_state(first, time)
+
+
 def run_hook(word, stdin):
     """Write the state line of one hook event; never raise and never print."""
     try:
@@ -133,9 +166,15 @@ def run_hook(word, stdin):
     path = os.environ.get(STATE_VARIABLE)
     if not path:
         return
-    line = state_line(word, hook_input, now())
+    time = now()
+    line = state_line(word, hook_input, time)
     if line is None:
         return
+    try:
+        if word == "tool":
+            write_first_tool(path, time)
+    except Exception:  # noqa: BLE001 - a hook that fails could block the tool call
+        pass
     try:
         write_state(path, line)
     except Exception:  # noqa: BLE001 - a hook that fails could block the tool call

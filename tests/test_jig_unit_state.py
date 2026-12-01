@@ -10,6 +10,7 @@ import importlib.machinery
 import importlib.util
 import json
 import sys
+import time
 
 from tests.support import ROOT, TempTestCase, run
 
@@ -91,3 +92,63 @@ class UnitStateFormTest(TempTestCase):
             ("StopFailure", None, "idle"),
             ("PermissionRequest", "*", "dialog"),
         ))
+
+
+class FirstToolTest(TempTestCase):
+    """The hook of a tool call also writes the time of the first tool call of a start,
+    beside the state file, for jig wait to tell the processes of the session from those
+    of tool calls."""
+
+    def hook(self, word, state, tool="Bash"):
+        env = self.env(JIG_UNIT_STATE=str(state)) if state else self.env()
+        return run(["python3", "-I", HOOK, word], env=env,
+                   stdin=json.dumps({"tool_name": tool}))
+
+    def test_the_first_tool_call_writes_a_time_that_a_later_call_keeps(self):
+        # The first call writes a time that jig wait reads; a call a second later
+        # leaves it as it is, while the state file takes the later call's line.
+        state = self.tmp / "demo-state"
+        first = self.tmp / "demo-first-tool"
+        result = self.hook("tool", state)
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+        written = first.read_text(encoding="utf-8")
+        self.assertIsNotNone(WAIT.parse_first_tool(written))
+        self.assertEqual(written.count("\n"), 1)
+        time.sleep(1.1)
+        self.hook("tool", state, tool="Read")
+        self.assertEqual(first.read_text(encoding="utf-8"), written)
+        self.assertTrue(state.read_text(encoding="utf-8").startswith("busy Read "))
+
+    def test_only_the_hook_of_a_tool_call_writes_the_first_tool_file(self):
+        state = self.tmp / "demo-state"
+        for word in ("model", "idle", "dialog"):
+            with self.subTest(word):
+                self.hook(word, state)
+                self.assertTrue(state.exists())
+                self.assertFalse((self.tmp / "demo-first-tool").exists())
+
+    def test_with_no_state_variable_no_first_tool_file_is_written(self):
+        # A session that jig start did not start: the hook leaves the account alone.
+        result = self.hook("tool", None)
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+        self.assertEqual(list(self.home.rglob("*first-tool*")), [])
+
+    def test_a_state_file_with_another_name_gets_no_first_tool_file(self):
+        # With no -state at the end of the name, no file beside it can be named, so
+        # none is written; the state line is still written.
+        state = self.tmp / "unit-status"
+        self.hook("tool", state)
+        self.assertTrue(state.exists())
+        self.assertEqual(sorted(path.name for path in self.tmp.iterdir()
+                                if path.name.startswith("unit")), ["unit-status"])
+
+    def test_a_first_tool_file_that_cannot_be_written_still_gives_the_state_line(self):
+        # The longest state file name whose temporary file still fits the limit of a
+        # name, 255 bytes: the first-tool name is longer, so its write fails. The hook
+        # exits 0 and the state file still takes its line, so the call is never blocked.
+        state = self.tmp / ("d" * 239 + "-state")
+        result = self.hook("tool", state)
+        self.assertEqual((result.returncode, result.stdout), (0, ""))
+        self.assertTrue(state.read_text(encoding="utf-8").startswith("busy Bash "))
+        self.assertEqual([path.name for path in self.tmp.iterdir() if path.name[0] == "d"],
+                         [state.name])

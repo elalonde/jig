@@ -124,10 +124,20 @@ CLAUDE_PROCESS = "claude"
 # a missing file is told apart from a read that fails.
 READ_STATE = 'if [ -e "$1" ]; then exec cat -- "$1"; fi; exit 3'
 STATE_MISSING = 3
-# The pane's process, then every process of the account, for the test of a process
-# left under Claude Code.
-READ_PROCESSES = ('tmux display-message -p -t "$1" "#{pane_pid}" && '
-                  'exec ps -e -o pid= -o ppid= -o comm=')
+# For the test of a process left under Claude Code: the pane's process, the worker's
+# clock in seconds, the first line of the first-tool file or the word none, then every
+# process of the account with the seconds since it started. The clock and the ages
+# come from the worker, so the two hosts need not agree on the time.
+READ_PROCESSES = ('tmux display-message -p -t "$1" "#{pane_pid}" && date +%s && '
+                  '{ if [ -e "$2" ]; then printf "%s\\n" "$(head -n 1 -- "$2")"; '
+                  'else echo none; fi; } && '
+                  'exec ps -e -o pid= -o ppid= -o etimes= -o comm=')
+NO_FIRST_TOOL = "none"
+# A child of Claude Code that started more than this many seconds before the first
+# tool call started with the session. The margin covers the rounding of both times to
+# whole seconds; it can only make a process count, so it can delay an end but never
+# give a false one.
+FIRST_TOOL_MARGIN = 1
 
 # The context readout is read in the unit's account by the code of lib/jig_context.py,
 # sent there on stdin; a line is sent to the unit as jig send sends one.
@@ -252,28 +262,73 @@ def read_state(running):
     return "failed", None
 
 
+def first_tool_path(running):
+    """Return the file that holds the time of the unit's first tool call in this start,
+    which the hook of a tool call writes beside the state file."""
+    return f"ws/reviews/{running.project}/{running.unit}-first-tool"
+
+
+def parse_first_tool(text):
+    """Return the time of a first-tool line in seconds since the epoch, or None when the
+    line is not a time with an offset, as date -Iseconds writes it."""
+    try:
+        moment = datetime.datetime.fromisoformat(text.strip())
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        return None
+    return moment.timestamp()
+
+
+def subtree(pid, children):
+    """Return pid and every process under it."""
+    found, level = [pid], [pid]
+    while level:
+        level = [child for parent in level for child in children.get(parent, [])]
+        found.extend(level)
+    return found
+
+
 def process_left(running):
-    """Say whether a process other than Claude Code runs under the session's pane.
+    """Say whether a process that a tool call started runs under the session's pane.
 
     The pane's process is Claude Code itself, or a wrapper that started it; the nearest
-    process named claude under the pane counts as Claude Code. Every other process under
-    the pane is left, for example a command that the session runs in the background,
-    whose end starts a new turn. When the processes cannot be read, the answer is that
-    one is left, so that a failed read never ends the wait.
+    process named claude under the pane counts as Claude Code. A process that a tool
+    call started is left, for example a command that the session runs in the
+    background, whose end starts a new turn.
+
+    A child of Claude Code that started before the session's first tool call, such as
+    a local tool server that lives as long as the session, is no work of a tool call:
+    it and the processes under it are left out, or a unit that stopped would never end
+    its wait. With no first-tool file, no tool call ran in this start, so every child
+    of Claude Code is such a child. A tool call starts its process after its hook has
+    written the file, so a process of a tool call always counts.
+
+    When the processes or the first-tool file cannot be read, the answer is that one
+    is left, so that a failed read never ends the wait.
     """
     code, out, _ = jig_units.run_remote(
-        running.account, ["sh", "-c", READ_PROCESSES, "sh", f"={running.session}:"])
+        running.account, ["sh", "-c", READ_PROCESSES, "sh", f"={running.session}:",
+                          first_tool_path(running)])
     lines = out.splitlines()
-    if code != 0 or not lines or not lines[0].strip().isdigit():
+    if (code != 0 or len(lines) < 3 or not lines[0].strip().isdigit()
+            or not lines[1].strip().isdigit()):
         return True
-    pane = int(lines[0])
-    names, children = {}, {}
-    for row in lines[1:]:
-        fields = row.split(None, 2)
-        if len(fields) < 3 or not fields[0].isdigit() or not fields[1].isdigit():
+    pane, clock = int(lines[0]), int(lines[1])
+    if lines[2].strip() == NO_FIRST_TOOL:
+        first_tool = None
+    else:
+        first_tool = parse_first_tool(lines[2])
+        if first_tool is None:
+            return True
+    names, ages, children = {}, {}, {}
+    for row in lines[3:]:
+        fields = row.split(None, 3)
+        if len(fields) < 4 or not all(field.isdigit() for field in fields[:3]):
             continue
         pid, parent = int(fields[0]), int(fields[1])
-        names[pid] = fields[2].strip()
+        names[pid] = fields[3].strip()
+        ages[pid] = int(fields[2])
         children.setdefault(parent, []).append(pid)
     if pane not in names:
         return True
@@ -285,7 +340,11 @@ def process_left(running):
         below.extend(level)
         if claude is None:
             claude = next((pid for pid in level if names[pid] == CLAUDE_PROCESS), None)
-    return any(pid != claude for pid in below)
+    left_out = {claude}
+    for child in children.get(claude, []) if claude is not None else []:
+        if first_tool is None or clock - ages[child] < first_tool - FIRST_TOOL_MARGIN:
+            left_out.update(subtree(child, children))
+    return any(pid not in left_out for pid in below)
 
 
 def context_tokens(running):
