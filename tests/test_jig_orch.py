@@ -639,6 +639,55 @@ class TestDeliveryScreens(unittest.TestCase):
         self.assertEqual(session.enters, 1)
 
 
+RULE = "─" * 60
+BAR = "  ⏵⏵ auto mode on (shift+tab to cycle)"
+# What Claude Code draws in an empty box by itself: a placeholder, faint, and a
+# suggested prompt, in a grey of the 256 colours. Each has the cursor, in inverse video,
+# on its first character.
+PLACEHOLDER = '\x1b[7mT\x1b[27m\x1b[2mry "write a test for the parser"\x1b[22m'
+SUGGESTION = "\x1b[7mr\x1b[27m\x1b[38;5;246mun the tests again\x1b[39m"
+# The spinner line of a turn at work, just above the input box.
+SPINNER = "✽ Ruminating… (18s · ↓ 1.2k tokens)"
+
+
+def drawn_screen(box, above="● ready"):
+    """A Claude Code screen at its input box, with the escapes of tmux capture-pane -e."""
+    return "\n".join([above, "", RULE, "> " + box, RULE, BAR]) + "\n"
+
+
+class TestBoxIsEmpty(unittest.TestCase):
+    """box_is_empty() tells what a person typed from what Claude Code draws by itself."""
+
+    def empty(self, box):
+        return jig_tmux.box_is_empty(jig_tmux.drawn_box(drawn_screen(box)))
+
+    def test_placeholder_and_suggestion_are_not_typed_text(self):
+        # Faint or grey text after the cursor is the harness's own; the box is empty.
+        self.assertTrue(self.empty(""))
+        self.assertTrue(self.empty(PLACEHOLDER))
+        self.assertTrue(self.empty(SUGGESTION))
+        self.assertTrue(self.empty("\x1b[90mor this\x1b[39m"))
+        self.assertTrue(self.empty("\x1b[38;2;153;153;153mor this\x1b[39m"))
+
+    def test_typed_text_in_the_terminal_colour_is_typed(self):
+        # Text in the terminal's own colour is typed, also with the cursor on it, after
+        # it, or before a grey completion; a pasted marker is typed however it is drawn.
+        self.assertFalse(self.empty("draft"))
+        self.assertFalse(self.empty("\x1b[7md\x1b[27m"))
+        self.assertFalse(self.empty("dr\x1b[7m \x1b[27m"))
+        self.assertFalse(self.empty("fi\x1b[7mx\x1b[27m\x1b[2m the tests\x1b[22m"))
+        self.assertFalse(self.empty("\x1b[2m[Pasted text #1 +40 lines]\x1b[22m"))
+        self.assertFalse(self.empty("\x1b[31mred\x1b[39m"))
+
+    def test_shell_mark_is_typed_and_a_screen_without_a_box_has_none(self):
+        # "!" puts the box into shell mode, which a person did; a screen without the
+        # input bar or without two rules has no box to call empty.
+        self.assertFalse(jig_tmux.box_is_empty(["! "]))
+        self.assertIsNone(jig_tmux.drawn_box("● ready\n"))
+        self.assertIsNone(jig_tmux.drawn_box(DIALOG_SCREEN))
+        self.assertIsNone(jig_tmux.drawn_box("● ready\n> \n" + BAR + "\n"))
+
+
 class TestRestart(OrchTestCase):
     def test_killed_session_is_restarted_and_its_transcript_copied(self):
         self.start()
@@ -2658,6 +2707,166 @@ class TestLoopDown(OrchTestCase):
 
 # A process in place of Claude Code that notes a SIGTERM in the file of its first
 # argument and then exits.
+class TestWakeLine(OrchTestCase):
+    """The loop types the wake line into its own session when the session is deaf.
+
+    The loop runs in process. Each call of poll() is one activity poll a minute after
+    the last, with the screen that the poll read. The process test is a fixture flag,
+    tmux is a fake that answers the pane mode and gives the styled screens of the box
+    check, and the typing is a fake that records each line.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.module = load_orch()
+        with mock.patch.dict(os.environ, self.base_env(), clear=True):
+            self.loop = self.module.Orch(PROJECT)
+        self.loop.state.mkdir(parents=True, exist_ok=True)
+        self.loop.problems, self.loop.deaf = {}, self.module.Deaf()
+        self.loop.fetch_worked = True
+        self.loop.box_sleep = lambda seconds: None
+        self.watcher = False
+        self.loop.watcher_runs = lambda pane: self.watcher
+        # The styled screens of the box check: those in boxes first, one a reading,
+        # then box for good.
+        self.box, self.boxes = drawn_screen(""), []
+        self.mode, self.failure, self.typed = "0", None, []
+        self.minute = 0
+
+    def fake_tmux(self, *args):
+        if args[0] == "display-message":
+            return subprocess.CompletedProcess(args, 0, f"{self.mode}\n", "")
+        if args[0] == "capture-pane" and "-e" in args:
+            screen = self.boxes.pop(0) if self.boxes else self.box
+            return subprocess.CompletedProcess(args, 0, screen, "")
+        raise AssertionError(f"unexpected tmux call {args}")
+
+    def deliver(self, session, text):
+        if self.failure is None:
+            self.typed.append((self.minute, text))
+        return self.failure
+
+    def poll(self, screen=None, kind="live"):
+        """Run the watcher part of one activity poll; return the lines it typed."""
+        self.minute += 1
+        before = len(self.typed)
+        shown = jig_tmux.plain(drawn_screen("")) if screen is None else screen
+        with mock.patch.object(self.module.jig_tmux, "tmux", self.fake_tmux), \
+                mock.patch.object(self.module.jig_tmux, "deliver", self.deliver):
+            self.loop.watch_watcher(self.module.Reading(kind), shown, at_minute(self.minute))
+        return [text for _, text in self.typed[before:]]
+
+    def wake_line(self, since):
+        return (f"jig: no event watcher runs since {since}. Act on the last lines it "
+                f"printed, then start it again: jig orch {PROJECT} events --next")
+
+    def record(self):
+        return (self.loop.state / "watcher").read_text(encoding="utf-8")
+
+    def log(self):
+        return (self.loop.state / "supervisor.log").read_text(encoding="utf-8")
+
+    def test_idle_screen_with_no_watcher_types_one_line_at_the_third_poll(self):
+        # The session waits at an empty box with no watcher from the first poll on. The
+        # first line comes at the third poll, with the time of the first, and is logged;
+        # the next poll types nothing.
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(self.record(), f"none since {self.module.stamp(at_minute(1))} 0\n")
+        self.assertEqual(self.poll(), [])
+        line = self.wake_line("10:01")
+        self.assertEqual(self.poll(), [line])
+        self.assertIn(f" nudge: {line}\n", self.log())
+        self.assertTrue(self.record().endswith(" 1\n"), self.record())
+        self.assertEqual(self.poll(), [])
+
+    def test_watcher_at_the_second_poll_sets_the_count_to_zero(self):
+        # A watcher at the second poll ends the deaf period. The next period starts at
+        # the third poll, so its line comes at the fifth.
+        self.poll()
+        self.watcher = True
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(self.record(), "runs\n")
+        self.watcher = False
+        self.assertEqual([self.poll(), self.poll()], [[], []])
+        self.assertEqual(self.poll(), [self.wake_line("10:03")])
+
+    def test_dialog_and_running_turn_and_no_reading_type_nothing(self):
+        # A screen with a dialog, one with a running turn and a poll with no reading
+        # each set the count to 0, so three deaf polls never come in a row; the period
+        # stays open over them.
+        running = jig_tmux.plain(drawn_screen("", above=SPINNER))
+        for screen in (DIALOG_SCREEN, running):
+            self.assertEqual([self.poll(), self.poll(), self.poll(screen)], [[], [], []])
+        self.assertEqual([self.poll(), self.poll(), self.poll(kind=None)], [[], [], []])
+        self.assertEqual(self.record().split()[:2], ["none", "since"])
+        self.assertEqual(self.typed, [])
+
+    def test_copy_mode_typed_text_and_a_changed_box_type_nothing(self):
+        # The line is due at the third poll, but the pane is in copy mode; then the box
+        # holds typed text; then the box changes from a placeholder to an empty box
+        # within the 10 seconds. Each poll types nothing, and the line goes at the first
+        # poll with a quiet box.
+        self.poll(), self.poll()
+        self.mode = "1"
+        self.assertEqual(self.poll(), [])
+        self.mode, self.box = "0", drawn_screen("draft")
+        self.assertEqual(self.poll(), [])
+        self.box, self.boxes = drawn_screen(""), [drawn_screen(PLACEHOLDER)]
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(self.poll(), [self.wake_line("10:01")])
+
+    def test_box_with_only_text_of_the_harness_types_the_line(self):
+        # A placeholder and a suggested prompt are no typed text.
+        self.box = drawn_screen(PLACEHOLDER)
+        self.poll(), self.poll()
+        self.assertEqual(len(self.poll()), 1)
+        self.box = drawn_screen(SUGGESTION)
+        self.poll(), self.poll()
+        self.assertEqual(len(self.poll()), 1)
+
+    def test_failed_fetch_types_nothing(self):
+        # While the last fetch from origin failed, the due line waits; it goes at the
+        # first poll after a fetch that worked.
+        self.loop.fetch_worked = False
+        self.assertEqual([self.poll() for _ in range(5)], [[]] * 5)
+        self.loop.fetch_worked = True
+        self.assertEqual(len(self.poll()), 1)
+
+    def test_next_lines_come_3_15_60_and_360_polls_after_the_line_before(self):
+        # A session that stays deaf gets its lines at polls 3, 6, 21, 81, 441 and 801.
+        for _ in range(801):
+            self.poll()
+        self.assertEqual([minute for minute, _ in self.typed], [3, 6, 21, 81, 441, 801])
+        self.assertTrue(self.record().endswith(" 6\n"), self.record())
+
+    def test_failed_typing_is_logged_and_the_line_is_due_at_the_next_poll(self):
+        self.poll(), self.poll()
+        self.failure = "the text did not reach the input box"
+        self.assertEqual(self.poll(), [])
+        self.assertIn(" nudge: not sent: the text did not reach the input box\n", self.log())
+        self.failure = None
+        self.assertEqual(len(self.poll()), 1)
+
+    def test_status_prints_the_watcher_line(self):
+        # No file, then each form of the file, then a file more than 3 activity polls
+        # old.
+        def watcher():
+            lines = self.orch("status").stdout.splitlines()
+            return [line for line in lines if " watcher: " in line]
+
+        self.assertEqual(watcher(), [f"jig orch: {PROJECT}: watcher: unknown"])
+        path = self.loop.state / "watcher"
+        path.write_text("runs\n", encoding="utf-8")
+        self.assertEqual(watcher(), [f"jig orch: {PROJECT}: watcher: runs"])
+        since = datetime.datetime.now().astimezone().replace(second=0, microsecond=0)
+        path.write_text(f"none since {since.isoformat()} 2\n", encoding="utf-8")
+        self.assertEqual(watcher(), [f"jig orch: {PROJECT}: watcher: none since "
+                                     f"{since.strftime('%H:%M')}, 2 wake lines"])
+        old = time.time() - 4 * 60
+        os.utime(path, (old, old))
+        self.assertEqual(watcher(), [f"jig orch: {PROJECT}: watcher: unknown"])
+
+
 SIGNAL_NOTER = ("import pathlib, signal, sys, time\n"
                 "def ended(number, frame):\n"
                 "    pathlib.Path(sys.argv[1]).write_text('SIGTERM\\n')\n"

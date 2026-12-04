@@ -17,8 +17,10 @@ usage: jig orch <project> start | stop | status | events [--old | --next [<ID>[:
           pane (live, dead or none), whether the session is the loop's own, and the
           last line of its log; then a line with the activity state of the project and
           its since, and a line for each wait: the other project, its state and since,
-          and what is waited for; last the line "waiting: " with the line of
-          orch/waiting, or "waiting: none" when that file is missing
+          and what is waited for; then the line "watcher: " with runs, none, none
+          since <HH:MM> and the wake lines typed, or unknown; last the line
+          "waiting: " with the line of orch/waiting, or "waiting: none" when that
+          file is missing
   events  the session's watcher on the event file, orch/events.log: prints each line
           after the last line "start <session ID>", or from the top when there is none,
           then each new line as it is appended, and runs until it is stopped, its
@@ -181,6 +183,24 @@ variable JIG_ORCH_PROJECT=<project>, in the start command of the pane only. With
 jig's Stop hook (lib/jig_unit_state.py guard) refuses once a turn that ends while no
 event watcher of the session runs, and tells the model to start the watcher.
 
+The wake line. A session is deaf when it waits at its input box while no event watcher
+of it runs: no event can give it a turn. This happens when the model ends a turn
+without the watcher, or when the turn that the watcher gave fails at an API error,
+after which Claude Code runs no Stop hook. At each activity poll the loop reads its own
+session live at its input bar with no running turn, and looks for a watcher among the
+processes under the Claude Code that runs with the session ID of orch/session-ids. At
+the third such deaf poll in a row, when the last fetch from origin worked, the pane is
+in no tmux mode and the input box stays empty and the same for 10 seconds, the loop
+types "jig: no event watcher runs since <HH:MM>. Act on the last lines it printed, then
+start it again: jig orch <project> events --next" with the checks of jig send, and logs
+"nudge: <line>", or "nudge: not sent: <reason>" when the checks fail. The next lines of
+the same deaf period come 3, 15, 60 and then every 360 activity polls after the line
+before, each again only at a poll where all of this holds. A watcher that runs, or a new
+start of the session, ends the period. Each activity poll writes orch/watcher: "runs",
+"none", or "none since <time> <n>" with the start of the period and the wake lines typed
+in it; jig orch status prints it as the line "watcher:", and as unknown when the file is
+missing or more than 3 activity polls old.
+
 Forks of the old session. A session that exits while it still has background work can
 be carried on by Claude Code with Remote Control in a background process, started with
 --fork-session --resume and the old transcript; that process would act on the project
@@ -259,7 +279,8 @@ appended, so neither a later tick nor a restart appends it again; a new date, or
 text, appends it once more. A reminder line does not count as a change for the hourly tick. A
 state.md that cannot be read is logged once until it can be read again.
 
-Delivery. The loop types nothing into the session: each event is one line appended to
+Delivery. The loop types no event into the session, only the wake line (below): each
+event is one line appended to
 the event file, orch/events.log, which the session follows with jig orch <project>
 events. Before it starts a session the loop appends "start <session ID>", with the ID
 that it gives Claude Code by --session-id, so that a person or a check can find the
@@ -331,7 +352,8 @@ model writes into the line can be wrong. A missing file holds no wait.
 Files, under ~/ws/reviews/<project>/: orch/events.log (the event file), orch/supervisor.log,
 orch/loop.lock (the pid of the loop), orch/session-ids (the tmux session ID and the
 Claude Code session ID of the session the loop started last, on one line), orch/announced, orch/reported, orch/reminded,
-orch/activity, orch/waits, orch/waiting (written by the orchestrator), orch/stopped
+orch/activity, orch/waits, orch/waiting (written by the orchestrator), orch/watcher,
+orch/stopped
 (the record of a stop by jig orch stop),
 orch/fetch.err (the error output of the last fetch), out/orch.txt (the tee),
 transcripts/orch/<run>/. In the project's clone: the idle lines in impl/orch/updates.log.
@@ -455,6 +477,16 @@ STALL_MINUTES = 15
 RESUME_POLLS = 3
 # A problem that would repeat at every activity poll goes to the log once in this time.
 PROBLEM_SECONDS = 3600.0
+# A deaf session waits at its input box while no event watcher of it runs, so no event
+# can give it a turn. The first wake line is due once it has been deaf at this many
+# activity polls in a row; each next line is due this many activity polls after the line
+# before it, the last gap for every line after the fourth.
+DEAF_POLLS = 3
+WAKE_GAPS = (3, 15, 60, 360)
+WAKE_LINE = ("jig: no event watcher runs since {since}. Act on the last lines it printed, "
+             "then start it again: jig orch {project} events --next")
+# The loop's record of the watcher, under orch/, for jig orch status.
+WATCHER_FILE = "watcher"
 
 # A session that exits this often within the window stops the loop.
 QUICK_EXITS = 3
@@ -1071,6 +1103,64 @@ class Freeze:
             self.left -= 1
             return True
         return False
+
+
+class Deaf:
+    """The deaf period of the loop's own session, counted in activity polls.
+
+    The period opens at the first poll at which the session is deaf, and it ends when
+    a watcher of the session runs again or the session starts anew. A running turn or
+    a dialog in between does not end it, but it starts the row of deaf polls again.
+    Polls are counted, not seconds, so a freeze of the host adds nothing to a count.
+    """
+
+    def __init__(self):
+        self.end()
+
+    def end(self):
+        # The wall-clock time of the first deaf poll, the deaf polls in a row, the wake
+        # lines typed, and the polls since the last of them.
+        self.since, self.row, self.lines, self.after_line = None, 0, 0, 0
+
+    def step(self, deaf, now):
+        """Take one activity poll at which the session is deaf or not; say whether a
+        wake line is due and the session has been deaf long enough for it."""
+        if self.lines:
+            self.after_line += 1
+        if not deaf:
+            self.row = 0
+            return False
+        if self.since is None:
+            self.since = now
+        self.row += 1
+        if self.row < DEAF_POLLS:
+            return False
+        return not self.lines or self.after_line >= WAKE_GAPS[min(self.lines,
+                                                                   len(WAKE_GAPS)) - 1]
+
+    def typed(self):
+        self.lines += 1
+        self.after_line = 0
+
+
+def watcher_line(path, now, poll):
+    """Say in words the loop's record of the watcher: runs, none, none since a time with
+    the number of wake lines, or unknown when the record is missing, unreadable or more
+    than STALE_POLLS activity polls old."""
+    try:
+        written = datetime.datetime.fromtimestamp(path.stat().st_mtime).astimezone()
+        fields = path.read_text(encoding="utf-8").split()
+    except (OSError, UnicodeDecodeError):
+        return "unknown"
+    if (now - written).total_seconds() > STALE_POLLS * poll:
+        return "unknown"
+    if fields in (["runs"], ["none"]):
+        return fields[0]
+    if len(fields) == 4 and fields[:2] == ["none", "since"] and fields[3].isdigit():
+        since = parse_stamp(fields[2])
+        if since is not None:
+            return f"none since {clock(since, now)}, {int(fields[3])} wake lines"
+    return "unknown"
 
 
 def holds_wait(path, last_unit):
@@ -2048,6 +2138,7 @@ class Orch:
                      f"report lines wait until a fetch works, tried every "
                      f"{self.report_poll:g} s", tee=True)
         self.fetch_failing = True
+        self.fetch_worked = False
 
     def follow_branch(self):
         """Read BRANCH from the conf file again, and watch the new branch when it moved.
@@ -2109,7 +2200,7 @@ class Orch:
             return
         if self.fetch_failing:
             self.log(f"fetch of {self.branch} from origin works again")
-        self.fetch_failing = False
+        self.fetch_failing, self.fetch_worked = False, True
         self.watch_changes()
         self.find_reports()
 
@@ -2350,6 +2441,10 @@ class Orch:
         self.report_poll = report_poll
         self.fetch_cap = min(FETCH_CAP_SECONDS, report_poll)
         self.fetching, self.fetch_failing, self.next_fetch = None, False, 0.0
+        # A wake line goes only after a fetch that worked: while the network is down,
+        # the turn it starts would fail as the last one did.
+        self.fetch_worked = False
+        self.deaf, self.box_sleep = Deaf(), time.sleep
         self.moved_from, self.branch_problem = None, None
         self.waiting, self.queue, self.held = {}, [], None
         self.hourly, self.next_tick = hourly, time.monotonic() + hourly
@@ -2454,6 +2549,7 @@ class Orch:
                     self.fork_watch[old] = time.monotonic() + self.fork_window
                 started = True
                 no_bar, reported = 0, False
+                self.deaf.end()
                 continue
             if not started:
                 # Nothing is read yet before the first start; the session's start line
@@ -2475,7 +2571,7 @@ class Orch:
                              f"does not answer it: tmux attach -t {self.session}", tee=True)
             if screen is not None:
                 self.read_state = activity_state(False, True, no_bar, screen)
-            self.watch_activity()
+            self.watch_activity(reading, screen)
             self.rest(poll)
         if not self.stopped_file.exists():
             # Not jig orch stop, which writes its record first: some other sender, or a
@@ -2521,9 +2617,9 @@ class Orch:
             self.cleared_stop = True
             self.forget_stop()
 
-    def watch_activity(self):
-        """Once an activity poll, write the activity file, look for stalls and for an
-        idle orchestrator.
+    def watch_activity(self, reading=None, screen=None):
+        """Once an activity poll, write the activity file, look for stalls, for an idle
+        orchestrator and for a deaf session.
 
         The state is unit while the lock of a unit holds, and else that of the last
         poll that read the session. A poll that did not read it never writes down: one
@@ -2538,6 +2634,7 @@ class Orch:
         unit = unit_running(self.conf, self.project, now)
         state = "unit" if unit else self.read_state
         self.judge_others(now)
+        self.watch_watcher(reading, screen, now)
         if state is None:
             return
         self.write_activity(state, now)
@@ -2546,6 +2643,69 @@ class Orch:
             # Through the queue, as a stall line, and no change for the hourly tick.
             self.queue.append((line, QUIET))
             self.log(f"queued: {line}")
+
+    def watch_watcher(self, reading, screen, now):
+        """Once an activity poll: see whether the session is deaf, type the wake line
+        when one is due, and write orch/watcher.
+
+        The session is deaf when this poll read it live at its input bar with no
+        running turn, and no event watcher runs under its Claude Code. The screen
+        decides and not the activity state, so a deaf session while a unit runs counts
+        too. A poll with no reading leaves the deaf period as it is.
+        """
+        live = reading is not None and reading.kind == "live" and screen is not None
+        runs = self.watcher_runs(reading.pane) if live else None
+        if runs:
+            self.deaf.end()
+        waiting = live and jig_tmux.has_input_bar(screen) \
+            and not jig_tmux.running_turn(screen)
+        if self.deaf.step(waiting and runs is False, now) and self.fetch_worked:
+            self.wake(now)
+        if runs:
+            text = "runs"
+        elif self.deaf.since is None:
+            text = "none"
+        else:
+            text = f"none since {stamp(self.deaf.since)} {self.deaf.lines}"
+        try:
+            write_whole(self.state / WATCHER_FILE, f"{text}\n")
+        except OSError as error:
+            self.problem("watcher", f"cannot write {self.state / WATCHER_FILE}: "
+                                    f"{error.strerror}")
+
+    def watcher_runs(self, pane):
+        """Say whether an event watcher of the project runs under the session's Claude
+        Code: True, False, or None when that Claude Code process is not found.
+
+        Claude Code is the process at or below the pane's that runs with the session ID
+        of orch/session-ids; a watcher of another session, such as one a person started
+        by hand, does not count.
+        """
+        session_id = self.recorded_session()
+        claude = session_process(pane.pid, session_id) if session_id else None
+        if claude is None:
+            return None
+        return jig_unit_state.watcher_below(claude, self.project,
+                                            jig_unit_state.read_processes())
+
+    def wake(self, now):
+        """Type the wake line into a quiet box, with the checks of jig send.
+
+        Nothing is typed into a pane in copy mode or into a box that holds typed text
+        or changed in the last 10 seconds: a person may be at the keys. The line stays
+        due for the next poll then, and also after a failed delivery.
+        """
+        if jig_tmux.pane_in_mode(self.session) is not False:
+            return
+        if jig_tmux.quiet_box(self.session, sleep=self.box_sleep) is not None:
+            return
+        line = WAKE_LINE.format(since=clock(self.deaf.since, now), project=self.project)
+        failure = jig_tmux.deliver(self.session, line)
+        if failure:
+            self.log(f"nudge: not sent: {failure}")
+            return
+        self.deaf.typed()
+        self.log(f"nudge: {line}")
 
     def judge_others(self, now):
         """Look at the loops of the other projects: the stalls of the projects this one
@@ -2776,6 +2936,8 @@ class Orch:
             print(f"jig orch: {self.project}: {line}")
         # Only the line: whether it still holds a wait depends on the last end of a
         # unit, which only the running loop knows.
+        print(f"jig orch: {self.project}: watcher: "
+              f"{watcher_line(self.state / WATCHER_FILE, now, poll)}")
         print(f"jig orch: {self.project}: waiting: {waiting_line(self.state / WAITING_FILE)}")
         return NO_LOOP if descriptor is not None else DONE
 
