@@ -2539,6 +2539,57 @@ class TestLoopDown(OrchTestCase):
         self.assertEqual(self.poll(other_day, 24 * 60),
                          ["loop-down: alpha since 2026-03-02 10:00:00: no log"])
 
+    def judged(self, loop, minute):
+        """Run the look at the other loops of one activity poll at the given minute, as
+        the loop runs it with its fixture wall clock; return the lines it queued."""
+        self.minute = minute
+        env = self.base_env()
+        env.update(LOGNAME="orchestrator", USER="orchestrator")
+        before = len(loop.queue)
+        with mock.patch.dict(os.environ, env, clear=True):
+            loop.judge_others(at_minute(minute))
+        return [line for line, _ in loop.queue[before:]]
+
+    def frozen_loop(self, stall_minutes=15):
+        loop = self.loop()
+        loop.freeze = self.orch.Freeze(60.0)
+        loop.stalls = self.orch.Stalls(stall_minutes * 60, 60.0)
+        return loop
+
+    def test_polls_right_after_a_freeze_of_the_host_call_no_loop_down(self):
+        # alpha was busy at minute 0, and the host froze after the poll of minute 1.
+        # The poll of minute 5 comes 4 polls after the one before: it and the next 2
+        # are quiet, though alpha's file is more than 3 polls old. Its loop never wrote
+        # again, so the poll of minute 8 gives the line.
+        self.activity("alpha", "busy", 0)
+        loop = self.frozen_loop()
+        self.assertEqual(self.judged(loop, 1), [])
+        self.assertEqual([self.judged(loop, minute) for minute in (5, 6, 7)], [[]] * 3)
+        self.assertEqual(self.judged(loop, 8), ["loop-down: alpha since 10:00:00: no log"])
+
+    def test_a_gap_of_three_polls_or_less_skips_nothing(self):
+        # The poll of minute 4 comes 3 polls after the one of minute 1: no freeze, so
+        # the file of minute 0, 4 polls old, gives the line at once.
+        self.activity("alpha", "busy", 0)
+        loop = self.frozen_loop()
+        self.assertEqual(self.judged(loop, 1), [])
+        self.assertEqual(self.judged(loop, 4), ["loop-down: alpha since 10:00:00: no log"])
+
+    def test_a_stall_due_at_a_freeze_gives_its_line_only_after_the_quiet_polls(self):
+        # jig waits on alpha since minute 0, with a stall time of 5 minutes; alpha's
+        # loop writes idle each minute. The stall falls due at the gap to minute 6, and
+        # its line comes at minute 9, after the 3 quiet polls.
+        loop = self.frozen_loop(stall_minutes=5)
+        loop.waits_file.parent.mkdir(parents=True, exist_ok=True)
+        loop.waits_file.write_text(f"alpha\t{self.orch.stamp(at_minute(0))}\tthe block\n",
+                                   encoding="utf-8")
+        lines = []
+        for minute in (1, 6, 7, 8, 9):
+            self.activity("alpha", "idle", minute)
+            lines.append(self.judged(loop, minute))
+        self.assertEqual(lines[:4], [[]] * 4)
+        self.assertEqual(lines[4], ["stall: alpha idle since 10:00 (waits on: the block)"])
+
     def test_activity_file_that_does_not_parse_gives_the_time_it_was_first_found_so(self):
         # At minute 1 the file holds no activity line and alpha has the record of a
         # stop: no line. At minute 2 the record is gone: the line names minute 1, when

@@ -166,6 +166,14 @@ log cannot be read. The next line for that project comes only after its loop ran
 again. What was told is kept in memory only, so a restarted loop of jig can tell of
 the same stop once more.
 
+A freeze of the host. When the host sleeps or freezes, every loop wakes in the same
+second and runs its late poll; a loop that reads first finds the activity file of a
+live loop as it was before the freeze. So at each activity poll the loop compares the
+wall clock with the time of its own previous activity poll, and when they lie more than
+3 activity polls apart, this poll and the next 2 append no loop-down line and no stall
+line. Those lines come at a later poll when their cause is still there. The activity
+file, the idle event and the resumed line go on as usual.
+
 Forks of the old session. A session that exits while it still has background work can
 be carried on by Claude Code with Remote Control in a background process, started with
 --fork-session --resume and the old transcript; that process would act on the project
@@ -427,6 +435,9 @@ ACTIVITY_SECONDS = 60.0
 STATES = ("unit", "down", "idle", "busy")
 # An activity file older than this many activity polls has no loop that writes it.
 STALE_POLLS = 3
+# After a gap of more than STALE_POLLS activity polls in its own polls, the loop judges
+# no other loop for this many activity polls, the one after the gap included.
+FREEZE_POLLS = 3
 # A unit's lock older than this many times its expected minutes is the lock of a unit
 # that died: jig wait gives up on a unit at the same age.
 LOCK_FACTOR = 3
@@ -930,14 +941,16 @@ class Stalls:
             return "down", written
         return state, since
 
-    def step(self, waits, read, now):
+    def step(self, waits, read, now, quiet=False):
         """Return the stall and resumed lines of one activity poll.
 
         waits holds the lines of the waits file; read(other) returns read_activity of
         the other project's file. A stall is over only when the other project runs a
         unit, or is busy on RESUME_POLLS polls in a row: a short turn, as one that only
         reads an event, leaves it, so two projects that wait on each other do not wake
-        each other in turn.
+        each other in turn. A quiet poll, just after a freeze of the host, starts no
+        stall and keeps none as sent, so that a stall that is still there gets its line
+        at the first poll that is not quiet.
         """
         lines, current = [], set()
         for other, waited_since, what in waits:
@@ -950,7 +963,7 @@ class Stalls:
                 if state == "unit" or watch.busy >= RESUME_POLLS:
                     watch.stalled = False
                     lines.append(f"resumed: {other} {state}")
-            elif state in ("idle", "down") and since not in watch.sent \
+            elif not quiet and state in ("idle", "down") and since not in watch.sent \
                     and (now - since).total_seconds() >= self.stall_seconds:
                 watch.stalled, watch.busy = True, 0
                 watch.sent.add(since)
@@ -999,13 +1012,14 @@ class LoopsDown:
             return written
         return None
 
-    def step(self, projects, read, last_line, now):
+    def step(self, projects, read, last_line, now, quiet=False):
         """Return the loop-down lines of one activity poll.
 
         read(other) returns whether the other project has the record of a deliberate
         stop, and then read_activity of its activity file; last_line(other) returns the
         line of its log that the loop-down line ends with. A project with no activity
-        file had no loop on this host, so it gets no line.
+        file had no loop on this host, so it gets no line. A quiet poll, just after a
+        freeze of the host, tells of no stop and keeps none as told.
         """
         lines = []
         for other in projects:
@@ -1016,11 +1030,39 @@ class LoopsDown:
             since = self.down_since(other, found, now)
             if since is None:
                 self.told.discard(other)
-            elif not stopped and other not in self.told:
+            elif not quiet and not stopped and other not in self.told:
                 self.told.add(other)
                 lines.append(f"loop-down: {other} since {clock(since, now, seconds=True)}: "
                              f"{one_line(last_line(other))}")
         return lines
+
+
+class Freeze:
+    """Whether an activity poll comes just after a freeze of the host.
+
+    The loop's schedule runs on a clock that jumps forward over a freeze, so at a
+    resume every loop of the host runs its late poll at once, and the files of the
+    other loops still show the time before the freeze. A gap of more than STALE_POLLS
+    polls by the wall clock since this loop's own previous activity poll marks such a
+    resume; that poll and the next ones, FREEZE_POLLS in all, are quiet. The polls are
+    counted, not timed, and a new gap among them starts a new count.
+    """
+
+    def __init__(self, poll):
+        self.poll = poll
+        self.previous = None
+        self.left = 0
+
+    def step(self, now):
+        """Take one activity poll at the wall-clock time now; say whether it is quiet."""
+        if self.previous is not None \
+                and (now - self.previous).total_seconds() > STALE_POLLS * self.poll:
+            self.left = FREEZE_POLLS
+        self.previous = now
+        if self.left:
+            self.left -= 1
+            return True
+        return False
 
 
 def holds_wait(path, last_unit):
@@ -2313,7 +2355,8 @@ class Orch:
             self.log(f"stall time: {problem}; the loop uses {STALL_MINUTES} minutes")
         self.stalls = Stalls(stall_override or seconds, activity)
         self.downs = LoopsDown(activity)
-        self.idle = Idle(self.project, stall_override or seconds,
+        self.freeze = Freeze(activity)
+        self.idle =Idle(self.project, stall_override or seconds,
                          datetime.datetime.now().astimezone())
         try:
             return self.supervise(poll)
@@ -2483,8 +2526,7 @@ class Orch:
         now = datetime.datetime.now().astimezone()
         unit = unit_running(self.conf, self.project, now)
         state = "unit" if unit else self.read_state
-        self.watch_waits(now)
-        self.watch_loops(now)
+        self.judge_others(now)
         if state is None:
             return
         self.write_activity(state, now)
@@ -2494,7 +2536,19 @@ class Orch:
             self.queue.append((line, QUIET))
             self.log(f"queued: {line}")
 
-    def watch_waits(self, now):
+    def judge_others(self, now):
+        """Look at the loops of the other projects: the stalls of the projects this one
+        waits on, and, in the loop of jig, the loops that are down. Just after a freeze
+        of the host the poll is quiet, so a live loop that has not written since the
+        freeze is not called down or stalled."""
+        quiet = self.freeze.step(now)
+        if quiet and self.freeze.left == FREEZE_POLLS - 1:
+            self.log(f"the host was frozen since the last activity poll; no stall or "
+                     f"loop-down line for {FREEZE_POLLS} activity polls")
+        self.watch_waits(now, quiet)
+        self.watch_loops(now, quiet)
+
+    def watch_waits(self, now, quiet=False):
         try:
             text = self.waits_file.read_text(encoding="utf-8")
         except FileNotFoundError:
@@ -2527,11 +2581,11 @@ class Orch:
             return found
 
         # Through the queue, so that these lines keep their order among the others.
-        for line in self.stalls.step(waits, read, now):
+        for line in self.stalls.step(waits, read, now, quiet):
             self.queue.append((line, QUIET))
             self.log(f"queued: {line}")
 
-    def watch_loops(self, now):
+    def watch_loops(self, now, quiet=False):
         """In the loop of jig only: tell of each loop of another project of the host that
         is down with no record of a deliberate stop, once for each stop.
 
@@ -2557,7 +2611,7 @@ class Orch:
         def last_line(other):
             return last_log_line(other_orch_dir(home, other) / LOG_FILE) or "no log"
 
-        for line in self.downs.step(other_projects(), read, last_line, now):
+        for line in self.downs.step(other_projects(), read, last_line, now, quiet):
             self.queue.append((line, QUIET))
             self.log(f"queued: {line}")
 
