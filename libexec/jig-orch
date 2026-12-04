@@ -2634,15 +2634,18 @@ class Orch:
         unit = unit_running(self.conf, self.project, now)
         state = "unit" if unit else self.read_state
         self.judge_others(now)
+        if state is not None:
+            self.write_activity(state, now)
+            line = self.idle.step(state, self.state / WAITING_FILE, now)
+            if line:
+                # Through the queue, as a stall line, and no change for the hourly tick.
+                self.queue.append((line, QUIET))
+                self.log(f"queued: {line}")
+        # After the activity file: the first write of a live state clears the record
+        # of the last deliberate stop, and it must come before a jig orch stop that
+        # follows a start at once can write its new record. The process scan and the
+        # box check of the watcher take time.
         self.watch_watcher(reading, screen, now)
-        if state is None:
-            return
-        self.write_activity(state, now)
-        line = self.idle.step(state, self.state / WAITING_FILE, now)
-        if line:
-            # Through the queue, as a stall line, and no change for the hourly tick.
-            self.queue.append((line, QUIET))
-            self.log(f"queued: {line}")
 
     def watch_watcher(self, reading, screen, now):
         """Once an activity poll: see whether the session is deaf, type the wake line
