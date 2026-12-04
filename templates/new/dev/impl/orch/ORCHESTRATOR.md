@@ -102,7 +102,8 @@ blocks that need sudo or his GitHub login.
 
 ## Durable state
 
-All in `impl/orch/`, committed after every unit: `ORCHESTRATOR.md` (this
+All in `impl/orch/`, committed after every unit, and for the reports of held
+report lines (Running a batch) once, at the wake that prints them: `ORCHESTRATOR.md` (this
 file), `state.md` (always current, at most about 200 lines), `briefs/<ID>.md`,
 `updates.log` (every update, with a timestamp), `handoff.md` (written
 at rollover), `backlog.md` (the findings of a spec or plan review that are not
@@ -124,8 +125,9 @@ never alone. In `updates.log` the first line of each entry starts with
   reused for another prompt. A restart keeps its ID.
 - One large session at a time per project and account. Two implementer units
   never run at once.
-- Read the newest report, `state.md`, findings files, inbox files you were
-  told about, and the screen that `jig wait` prints. Never read `impl/log/`
+- Read the newest report, and at a wake each report of the held report lines
+  that it printed (Running a batch), `state.md`, findings files, inbox files
+  you were told about, and the screen that `jig wait` prints. Never read `impl/log/`
   whole, a transcript, or `updates.log`, unless `state.md` names a file.
 - Clean-room rules, in every project: use your ssh keys into the worker
   accounts only through jig (`jig start`, `jig wait`, `jig send`,
@@ -210,7 +212,8 @@ in silence is the failure. Before you end a turn, check that one of these
 holds:
 
 - a unit or a batch runs, and the watcher runs with the ID of each running
-  unit;
+  unit, except a row that a batch started while the watcher held report
+  lines;
 - you wait on purpose, because no work is ready, or the next step waits on
   Eric or on another project; you told Eric so once, in one plain line; and
   you wrote the waiting file for this wait;
@@ -263,12 +266,27 @@ When `log: <ID>` reaches origin, `jig batch` runs `jig report @PROJECT@ <ID>`,
 and starts the next row only when the report's status is `OK` and the
 validation passed. It closes the reporting worker with `jig close` before the
 next start in the same account, and otherwise 1 minute after the report.
-Every report commit also wakes you: the supervisor appends
-`report: <ID> <status>` to the event file, and your watcher prints it. In a batch, pass the
+Every report commit also reaches you: the supervisor appends
+`report: <ID> <status>` to the event file, and your watcher prints it, at once or,
+for an `OK` report of a row of a running batch, with the next line that wakes
+you (held report lines, below). In a batch, pass the
 ID of each running row to the watcher, which runs `jig wait` on each; `jig batch`
 stops at a unit that stopped with no report (its exit 8) and at a fault of the
 state file (its exit 17), as at the other ends of `jig wait`. A rerun of the
 same file skips the rows that are closed OK already.
+
+Held report lines. The watcher holds a line `report: <ID> OK` (or
+`OK: <note>`) of a row of a running `jig batch`: such a report needs no step
+from you, because `jig batch` starts the next row itself. The watcher prints
+the held lines with the next line that it does not hold, or when the batch of
+a held line no longer runs. A held line stays after the mark, so a watcher
+that ends early loses none. A report of a unit that no running batch names
+wakes you at once. At a wake, read each report of the held lines that it
+printed, not only the newest, and commit `impl/orch/` once for them. While
+lines are held, `jig batch` starts the next rows and runs its own `jig wait`
+on each, so give the watcher no unit ID for them: `jig batch` stops at each
+end of a wait other than the report, and its line `stopping:` or `ended:`
+then wakes you.
 
 Tasks at once. From jig 0.10.13, `jig batch` starts each ready row whose
 account has no running row of the batch, so a spec row and an implementer row
@@ -286,7 +304,8 @@ can run at the same time; two rows of one account never do.
   row go on to its report, and prints
   `batch: <batch file> stopping: <the stop line>; waits for <ID> [<ID> ...]`.
   Act on the line `stopping:` as on the stop line.
-- Pass the ID of each running row to the watcher.
+- Pass the ID of each running row to the watcher, at each wake, but not a row
+  that started while the watcher held report lines.
 - In `handoff.md`, name each running batch with its running units.
 
 - Pre-check rows: a pre-check unit is a read-only session that checks a unit's
@@ -384,7 +403,7 @@ each move of `BRANCH` stays an owner block that Eric runs.
   report of that unit is on origin, so a watcher that starts again with
   `<unit ID>:<minutes>` after the end of that unit exits at once with that
   refusal. Never run two watchers at once, because they share one mark.
-  The supervisor types nothing into this
+  The supervisor types only the wake line into this
   session: it appends each event as one line to the event file,
   `~/ws/reviews/@PROJECT@/orch/events.log` (the `inbox:` and `readback:`
   lines, the lines `report: <ID> <status>` and the reminders), and the line
@@ -397,6 +416,12 @@ each move of `BRANCH` stays an owner block that Eric runs.
   the last two start lines: `jig orch @PROJECT@ events --old`. Act on each
   of these events that `state.md` and `handoff.md` do not show as handled,
   because an event that came while the old session ended is among them.
+- The watcher is the only wait, and runs at every end of a turn. It already prints
+  the end of a batch, `batch: <batch file> ended: <code>`, so no other wait on a
+  batch is needed. Never run a loop on `pgrep` of a pattern, by hand or in a script.
+  `No event watcher runs. ...` is the line of jig's end-of-turn hook: start the
+  watcher now. `jig: no event watcher runs since ...` is the supervisor's wake line:
+  act on the last lines that the watcher printed, then start it again.
 - After each step, run `jig ctx`. It prints the context size that the status
   line wrote for this session, and its exit code says what to do next:
   - 0: go on.

@@ -512,8 +512,8 @@ class JigNewTest(JigNewCase):
                      "show as handled"):
             self.assertIn(part, first)
         self.assertIn("the events of the old session (`jig orch demo events --old`)", rules)
-        self.assertNotIn("into this session", text.replace("types nothing into this session",
-                                                           ""))
+        self.assertNotIn("into this session",
+                         text.replace("types only the wake line into this session", ""))
         self.assertNotIn("supervisor sends", text)
         self.assertNotIn("announces", text)
         self.assertNotIn("Start no second one", text)
@@ -611,7 +611,9 @@ class JigNewTest(JigNewCase):
         # each line of jig batch.
         text = self.made_text("impl/orch/ORCHESTRATOR.md")
         for line in ("Before you end a turn, check that one of these holds: - a unit or a "
-                     "batch runs, and the watcher runs with the ID of each running unit; - "
+                     "batch runs, and the watcher runs with the ID of each running unit, "
+                     "except a row that a batch started while the watcher held report "
+                     "lines; - "
                      "you wait on purpose, because no work is ready, or the next step waits "
                      "on Eric or on another project; you told Eric so once, in one plain "
                      "line; and you wrote the waiting file for this wait; - you ran "
@@ -723,7 +725,7 @@ class JigNewTest(JigNewCase):
                      "vectors depends on the spec task that makes them.",
                      "A second batch runs only in accounts that no running batch uses.",
                      "Act on the line `stopping:` as on the stop line.",
-                     "Pass the ID of each running row to the watcher.",
+                     "Pass the ID of each running row to the watcher, at each wake,",
                      "In `handoff.md`, name each running batch with its running units."):
             self.assertIn(rule, part)
 
@@ -1063,6 +1065,69 @@ class JigNewTest(JigNewCase):
                      "folder is an absolute path, or a path that starts with `~/` for the "
                      "home of that account."):
             self.assertIn(text, kickoff)
+
+    def test_session_rules_name_the_watcher_as_the_only_wait_in_six_lines(self):
+        # One bullet of the session rules says that the watcher is the only wait and
+        # already prints the end of a batch, rules out a loop on pgrep, and tells the
+        # line of the end-of-turn hook from the wake line of the supervisor, each by
+        # the start of the text that jig prints. It fits in 6 lines of the file, and
+        # the supervisor is said to type only the wake line.
+        self.made()
+        raw = (self.home / "ws/src/demo-dev/impl/orch/ORCHESTRATOR.md").read_text(
+            encoding="utf-8")
+        rules = raw.split("## Session rules", 1)[1].split("\n## ", 1)[0]
+        start = rules.index("- The watcher is the only wait")
+        bullet = rules[start:].split("\n- ", 1)[0].rstrip("\n")
+        self.assertLessEqual(len(bullet.splitlines()), 6)
+        flat = " ".join(bullet.split())
+        for text in ("The watcher is the only wait, and runs at every end of a turn.",
+                     "It already prints the end of a batch, `batch: <batch file> ended: "
+                     "<code>`, so no other wait on a batch is needed.",
+                     "Never run a loop on `pgrep` of a pattern, by hand or in a script.",
+                     "`No event watcher runs. ...` is the line of jig's end-of-turn hook: "
+                     "start the watcher now.",
+                     "`jig: no event watcher runs since ...` is the supervisor's wake line: "
+                     "act on the last lines that the watcher printed, then start it again."):
+            self.assertIn(text, flat)
+        # The quoted starts are the lines that the hook and the loop really print.
+        hook = (ROOT / "lib" / "jig_unit_state.py").read_text(encoding="utf-8")
+        loop = (ROOT / "libexec" / "jig-orch").read_text(encoding="utf-8")
+        self.assertIn('"No event watcher runs. Start it', hook)
+        self.assertIn('"jig: no event watcher runs since {since}.', loop)
+        self.assertIn("The supervisor types only the wake line into this session:",
+                      " ".join(rules.split()))
+
+    def test_standing_prompt_reads_each_held_report_and_commits_once_for_them(self):
+        # The watcher holds the OK report lines of the rows of a running batch. The
+        # standing prompt says so where the orchestrator reads it: the durable state is
+        # committed once for the held reports, each held report is read at the wake,
+        # the rows that start while lines are held get no unit ID in the watcher, and
+        # the end of a turn does not ask for their IDs.
+        flat = self.made_text("impl/orch/ORCHESTRATOR.md")
+        durable = flat[flat.index("## Durable state"):flat.index("## Unit rules")]
+        units = flat[flat.index("## Unit rules"):flat.index("## Waiting on a session")]
+        turn = flat[flat.index("## The end of a turn"):flat.index("## Running a batch")]
+        batch = flat[flat.index("## Running a batch"):flat.index("## Session rules")]
+        self.assertIn("committed after every unit, and for the reports of held report "
+                      "lines (Running a batch) once, at the wake that prints them:", durable)
+        self.assertIn("Read the newest report, and at a wake each report of the held "
+                      "report lines that it printed (Running a batch),", units)
+        self.assertIn("the watcher runs with the ID of each running unit, except a row "
+                      "that a batch started while the watcher held report lines;", turn)
+        for text in ("The watcher holds a line `report: <ID> OK` (or `OK: <note>`) of a "
+                     "row of a running `jig batch`:",
+                     "The watcher prints the held lines with the next line that it does "
+                     "not hold, or when the batch of a held line no longer runs.",
+                     "A held line stays after the mark,",
+                     "A report of a unit that no running batch names wakes you at once.",
+                     "At a wake, read each report of the held lines that it printed, not "
+                     "only the newest, and commit `impl/orch/` once for them.",
+                     "While lines are held, `jig batch` starts the next rows and runs its "
+                     "own `jig wait` on each, so give the watcher no unit ID for them:",
+                     "its line `stopping:` or `ended:` then wakes you.",
+                     "Pass the ID of each running row to the watcher, at each wake, but "
+                     "not a row that started while the watcher held report lines."):
+            self.assertIn(text, batch)
 
     def test_claude_md_template_has_the_orchestrator_row_of_the_spec(self):
         # The orchestrator row of the template is the row of the spec's table, with the
