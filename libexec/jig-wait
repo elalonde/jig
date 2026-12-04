@@ -4,7 +4,8 @@
 usage: jig wait <project> <ID> [--expected <minutes>]
 
   0  the report commit, "log: <ID>", is on origin/<BRANCH> after the unit's last start
-  6  the tmux session ended, and the report commit is not on origin
+  6  the tmux session ended, and the report commit is not on origin; only once this
+     wait saw the session live, or the start in the lock is 2 minutes old
   7  the worker account could not be reached by ssh for 3 polls in a row
   3  a dialog: the state file says dialog, or the session's normal input bar is missing
      for 2 polls in a row
@@ -104,6 +105,11 @@ POLL_SECONDS = 30.0
 # How long a unit must be idle with nothing left running before it counts as stopped,
 # and how long a starting line may stay before it counts as hooks that never wrote.
 QUIET_SECONDS = 120.0
+# jig start takes the lock first and starts the session last, after a fetch and the
+# state file. A wait that begins in that gap finds the lock and no session, so a
+# session that is not there ends the wait only once this wait saw it live, or once the
+# start in the lock is this old.
+START_GRACE_SECONDS = 120.0
 # The dialog test (the input bar is missing) is in lib/jig_tmux.py, shared with jig orch.
 UNREACHABLE_POLLS = 3
 SCREEN_LINES = 30
@@ -460,6 +466,15 @@ class Wait:
         # readout is not read again.
         self.lines_done = False
         self.mark_failed = False
+        # Whether a poll of this wait found the session live.
+        self.seen_live = False
+
+    def session_settled(self):
+        """Say whether a session that is not there means that it ended: this wait saw it
+        live, or the unit started long enough ago for jig start to have made it."""
+        start = self.running.start
+        return (self.seen_live or start is None
+                or time.time() - start.timestamp() >= START_GRACE_SECONDS)
 
     def check_context(self):
         """Send the unit the soft or the hard line when its readout reached a limit and
@@ -543,12 +558,15 @@ class Wait:
                 return self.end(REPORT, "the report commit is on origin")
             live, screen = capture(running)
             outcome, state = read_state(running) if live == "live" else ("failed", None)
-            if live == "ended":
+            self.seen_live = self.seen_live or live == "live"
+            if live == "ended" and self.session_settled():
                 if report_landed(self.conf, running.unit):
                     return self.end(REPORT, "the report commit is on origin")
                 return self.end(ENDED, f"session {running.session} ended with no report")
             # A state file that cannot be read counts as an account that ssh cannot reach.
-            unreachable = unreachable + 1 if outcome == "failed" else 0
+            # A session that jig start has not made yet was found by an account that ssh
+            # reached, so it counts as no such poll.
+            unreachable = unreachable + 1 if live != "ended" and outcome == "failed" else 0
             if unreachable >= UNREACHABLE_POLLS:
                 return self.end(UNREACHABLE, f"{running.account} cannot be reached by ssh, "
                                              f"or its state file cannot be read")

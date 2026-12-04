@@ -76,6 +76,25 @@ SESSION_CHILD = ('echo "100 1 5000 claude"; echo "200 100 4999 node"; '
                  'echo "201 200 4999 sh"\n')
 
 
+# Counts its own captures: at the first the session is not there yet, as just after jig
+# start took the lock; at the second it shows the normal screen; after that it is gone.
+SESSION_LATE_THEN_GONE = """c=$(( $(cat "$HOME/captures" 2>/dev/null || echo 0) + 1 ))
+echo "$c" > "$HOME/captures"
+if [ "$c" = 2 ]; then printf '● work\\n> \\n  ⏵⏵ auto mode on\\n'; exit 0; fi
+echo "can't find session" >&2; exit 1
+"""
+
+# No session at any capture; at the fourth the report commit lands on origin.
+NO_SESSION_THEN_REPORT = """c=$(( $(cat "$HOME/captures" 2>/dev/null || echo 0) + 1 ))
+echo "$c" > "$HOME/captures"
+if [ "$c" = 4 ]; then
+    git -C {seed} commit -q --no-verify --allow-empty -m "log: demo"
+    git -C {seed} push -q origin master
+fi
+echo "can't find session" >&2; exit 1
+"""
+
+
 def stamp(seconds_ago=0):
     """Return a state line's time, seconds_ago before now, as date -Iseconds writes it."""
     moment = datetime.datetime.now().astimezone() - datetime.timedelta(seconds=seconds_ago)
@@ -166,6 +185,38 @@ class JigWaitTest(WaitCase):
         self.end_session_after("implementer", 4)
         result, _ = self.wait(FAST)
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
+
+    def captures(self):
+        return int((self.account("implementer") / "captures").read_text(encoding="utf-8"))
+
+    def test_a_session_not_made_yet_at_a_new_lock_gives_no_end_until_it_was_live(self):
+        # jig start took the lock 5 s ago and has not made the session yet: the first
+        # capture finds no session, which ends nothing. The second finds it live, and
+        # the third finds it gone, which now ends the wait with exit 6.
+        self.write_lock(start=datetime.datetime.now().astimezone().replace(microsecond=0)
+                        - datetime.timedelta(seconds=5))
+        self.set_screen_script("implementer", SESSION_LATE_THEN_GONE)
+        result, _ = self.wait(FAST)
+        self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
+        self.assertEqual(self.captures(), 3)
+
+    def test_a_missing_session_at_a_lock_three_minutes_old_ends_at_once(self):
+        self.write_lock(start=datetime.datetime.now().astimezone().replace(microsecond=0)
+                        - datetime.timedelta(minutes=3))
+        self.set_screen_script("implementer", SESSION_LATE_THEN_GONE)
+        result, _ = self.wait(FAST)
+        self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
+        self.assertEqual(self.captures(), 1)
+
+    def test_a_session_not_made_yet_does_not_count_as_an_account_out_of_reach(self):
+        # Four captures find no session at a new lock; the report then lands. Neither
+        # exit 6 nor exit 7 comes first.
+        self.write_lock()
+        self.push_subject("status: demo start")
+        self.set_screen_script("implementer", NO_SESSION_THEN_REPORT.format(seed=self.seed))
+        result, _ = self.wait(FAST)
+        self.assertEqual(result.returncode, REPORT, result.stdout + result.stderr)
+        self.assertEqual(self.captures(), 4)
 
     def test_wait_reports_a_dialog_at_once(self):
         self.write_lock()
