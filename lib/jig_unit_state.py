@@ -10,6 +10,9 @@ line to write:
 The word tool writes "busy <tool name> <time>", or "dialog <time>" when the tool
 is the one by which the session asks the user a question; model writes
 "busy model <time>"; idle writes "idle <time>"; dialog writes "dialog <time>".
+The word guard, at the end of a turn, writes nothing: in an orchestrator session
+that jig orch started, it refuses once the end of a turn while no event watcher of
+the session runs, as the function guard tells.
 The time has the form of date -Iseconds. The file holds a state word, a tool name
 and a time, and never text of the session. The word tool also writes, once in
 each start of the session, the time of its first tool call to a second file
@@ -78,6 +81,18 @@ HOOKS = (
     ("PermissionRequest", "*", "dialog"),
 )
 WORDS = ("tool", "model", "idle", "dialog")
+
+# The end-of-turn hook of an orchestrator session: it writes no state file, and it is
+# written beside the table above but not checked by jig start, which needs only the
+# hooks that jig wait reads.
+GUARD_WORD = "guard"
+GUARD_HOOK = ("Stop", None, GUARD_WORD)
+# jig orch gives this variable, with the project's name, to the Claude Code process of
+# each orchestrator session it starts. Every other session of the account lacks it, so
+# the guard passes there.
+PROJECT_VARIABLE = "JIG_ORCH_PROJECT"
+# Exit 2 of a Stop hook keeps the turn going and hands its stderr to the model.
+REFUSE = 2
 
 
 class SettingsError(Exception):
@@ -181,6 +196,143 @@ def run_hook(word, stdin):
         pass
 
 
+def watcher_follows(words, start, project):
+    """Say whether the words after position start are those of the event watcher."""
+    return words[start + 1:start + 5] == ["orch", project, "events", "--next"]
+
+
+def task_is_watcher(task, project):
+    """Say whether a background task of the hook input runs the event watcher of the
+    project: jig, or a path that ends in /jig, then orch <project> events --next.
+    Words before it, such as variables set for the command, do not matter."""
+    command = task.get("command") if isinstance(task, dict) else None
+    if not isinstance(command, str):
+        return False
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    return any((word == "jig" or word.endswith("/jig")) and watcher_follows(words, index,
+                                                                          project)
+               for index, word in enumerate(words))
+
+
+def process_is_watcher(arguments, project):
+    """Say whether the arguments of a process are those of the event watcher: the
+    jig-orch script, then <project> events --next."""
+    return any(word.endswith("jig-orch") and arguments[index + 1:index + 4]
+               == [project, "events", "--next"] for index, word in enumerate(arguments))
+
+
+def read_processes(proc="/proc"):
+    """Return {pid: (parent pid, arguments)} for each process of this account.
+
+    A process that ends while it is read is left out.
+    """
+    uid = os.getuid()
+    table = {}
+    try:
+        names = os.listdir(proc)
+    except OSError:
+        return table
+    for name in names:
+        if not name.isdigit():
+            continue
+        folder = os.path.join(proc, name)
+        try:
+            if os.stat(folder).st_uid != uid:
+                continue
+            with open(os.path.join(folder, "stat"), encoding="utf-8") as stream:
+                stat = stream.read()
+            with open(os.path.join(folder, "cmdline"), "rb") as stream:
+                raw = stream.read()
+            # The name in brackets can hold blanks and brackets, so the fields after
+            # it are counted from the last closing bracket.
+            parent = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            continue
+        table[int(name)] = (parent, [os.fsdecode(part) for part in raw.split(b"\0")[:-1]])
+    return table
+
+
+def descends(pid, root, table):
+    """Say whether the process pid is root or lies below it."""
+    seen = set()
+    while pid and pid not in seen:
+        if pid == root:
+            return True
+        seen.add(pid)
+        pid = table.get(pid, (0, []))[0]
+    return False
+
+
+def watcher_below(root, project, table):
+    """Say whether an event watcher of the project runs at or below the process root."""
+    return any(process_is_watcher(arguments, project) and descends(pid, root, table)
+               for pid, (_parent, arguments) in table.items())
+
+
+def session_ancestor(pid, session_id, table):
+    """Return the nearest ancestor of pid that runs Claude Code with --session-id and
+    this ID, or None."""
+    seen = set()
+    pid = table.get(pid, (0, []))[0]
+    while pid and pid not in seen:
+        seen.add(pid)
+        arguments = table.get(pid, (0, []))[1]
+        if any(word == "--session-id" and following == session_id
+               for word, following in zip(arguments, arguments[1:])):
+            return pid
+        pid = table.get(pid, (0, []))[0]
+    return None
+
+
+def guard(hook_input, environ, pid=None, proc="/proc"):
+    """Decide the end of a turn of an orchestrator session; return the exit code and
+    the line for the model.
+
+    The session waits for its event watcher, a background command whose end gives it
+    its next turn. A turn that ends with no watcher running leaves a session that no
+    event can wake, so the end is refused once and the model is told to start it. The
+    background tasks of the hook input are the first test; with no such list, the
+    processes below this session's Claude Code are. Every doubt passes.
+    """
+    project = environ.get(PROJECT_VARIABLE)
+    if not project:
+        return 0, None
+    try:
+        data = json.loads(hook_input)
+    except ValueError:
+        return 0, None
+    if not isinstance(data, dict) or data.get("stop_hook_active") is True:
+        return 0, None
+    tasks = data.get("background_tasks")
+    if isinstance(tasks, list):
+        found = any(task_is_watcher(task, project) for task in tasks)
+    else:
+        table = read_processes(proc)
+        session = session_ancestor(os.getpid() if pid is None else pid,
+                                   str(data.get("session_id")), table)
+        if session is None:
+            return 0, None
+        found = watcher_below(session, project, table)
+    if found:
+        return 0, None
+    return REFUSE, (f"No event watcher runs. Start it as a background command: "
+                    f"jig orch {project} events --next [<unit ID> ...]")
+
+
+def run_guard(stdin):
+    """Run the end-of-turn hook; return its exit code. A fault of its own passes."""
+    try:
+        code, line = guard(stdin.read(), os.environ)
+    except Exception:  # noqa: BLE001 - the hook never refuses for a fault of its own
+        return 0
+    if line:
+        print(line, file=sys.stderr)
+    return code
+
+
 def is_jigs(handler):
     return isinstance(handler, dict) and MARK in str(handler.get("command", ""))
 
@@ -235,7 +387,7 @@ def with_hooks(settings, path="the settings"):
         # An event whose only entries were jig's goes, so no empty list is left behind.
         if kept or not groups:
             merged[event] = kept
-    for event, matcher, word in HOOKS:
+    for event, matcher, word in (*HOOKS, GUARD_HOOK):
         merged.setdefault(event, []).append(entry(matcher, word))
     return {**settings, "hooks": merged}
 
@@ -301,6 +453,8 @@ def write_hooks(path):
 
 
 def main(argv):
+    if argv == [GUARD_WORD]:
+        return run_guard(sys.stdin)
     try:
         if len(argv) == 1 and argv[0] in WORDS:
             run_hook(argv[0], sys.stdin)

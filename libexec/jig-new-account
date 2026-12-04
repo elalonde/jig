@@ -86,6 +86,8 @@ UNIT_STATE_HOOKS = (
     ("Stop", None, "idle"),
     ("StopFailure", None, "idle"),
     ("PermissionRequest", "*", "dialog"),
+    # The end-of-turn hook of an orchestrator session, which writes no state.
+    ("Stop", None, "guard"),
 )
 
 

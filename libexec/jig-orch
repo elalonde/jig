@@ -174,6 +174,13 @@ wall clock with the time of its own previous activity poll, and when they lie mo
 line. Those lines come at a later poll when their cause is still there. The activity
 file, the idle event and the resumed line go on as usual.
 
+The end-of-turn hook. jig orch start writes jig's hooks into ~/.claude/settings.json
+of its account, keeping every other key and hook; a failed write is logged and the
+loop starts all the same. The loop gives the Claude Code of each session it starts the
+variable JIG_ORCH_PROJECT=<project>, in the start command of the pane only. With it,
+jig's Stop hook (lib/jig_unit_state.py guard) refuses once a turn that ends while no
+event watcher of the session runs, and tells the model to start the watcher.
+
 Forks of the old session. A session that exits while it still has background work can
 be carried on by Claude Code with Remote Control in a background process, started with
 --fork-session --resume and the old transcript; that process would act on the project
@@ -357,6 +364,7 @@ import jig_ids  # noqa: E402
 import jig_profile  # noqa: E402
 import jig_tmux  # noqa: E402
 import jig_trust  # noqa: E402
+import jig_unit_state  # noqa: E402
 import jig_units  # noqa: E402
 
 worker = jig_units.worker
@@ -1617,6 +1625,9 @@ class Orch:
         inner = (
             f"export PATH={shlex.quote(os.environ.get('PATH', ''))}:$PATH; "
             "unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT; "
+            # Only this Claude Code gets the variable, and so the end-of-turn hook:
+            # not the tmux session, whose other panes are a person's own.
+            f"export {jig_unit_state.PROJECT_VARIABLE}={shlex.quote(self.project)}; "
             f"tmux wait-for {shlex.quote(channel)}; "
             f"exec claude {add_dirs}--model {MODEL} --effort {EFFORT} "
             f"--name {shlex.quote(self.session)} --remote-control {shlex.quote(self.session)} "
@@ -2637,6 +2648,22 @@ class Orch:
             self.forget_stop()
             raise
 
+    def write_hooks(self):
+        """Write jig's hooks into the Claude Code settings of this account.
+
+        They hold the end-of-turn hook that refuses an orchestrator's turn that ends
+        with no event watcher. A failed write starts the loop all the same, because the
+        wake line still reaches a session that waits with no watcher.
+        """
+        path = jig_unit_state.settings_path()
+        try:
+            jig_unit_state.write_hooks(path)
+        except (OSError, jig_unit_state.SettingsError) as error:
+            reason = getattr(error, "strerror", None) or error
+            line = f"cannot write jig's hooks into {path}: {reason}"
+            print(f"jig orch: {line}", file=sys.stderr, flush=True)
+            self.log(line)
+
     def start_loop(self, descriptor):
         """Start the loop with the lock that start holds; refuse without a loop."""
         try:
@@ -2652,6 +2679,7 @@ class Orch:
                                    lambda line: print(line, file=sys.stderr, flush=True))[1]
             if refusal:
                 worker.refuse("folders", refusal)
+            self.write_hooks()
             with open(self.log_path, "a", encoding="utf-8") as log:
                 child = subprocess.Popen(
                     [sys.executable, str(pathlib.Path(__file__).resolve()), self.project,

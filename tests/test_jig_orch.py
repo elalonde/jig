@@ -305,6 +305,14 @@ class TestStart(OrchTestCase):
         self.assertEqual(added, [str(self.home / "ws" / "prompts" / PROJECT), str(self.reviews),
                                  str(self.srv / "in" / PROJECT), str(self.srv / "out" / PROJECT),
                                  str(self.srv / "blocks" / PROJECT)])
+        # Only the start command of the pane gives Claude Code the project's variable,
+        # and start wrote jig's hooks, the end-of-turn hook among them, into the
+        # account's settings.
+        command = self.tmux("display-message", "-p", "-t", f"={SESSION}:",
+                            "#{pane_start_command}").stdout
+        self.assertIn(f"export JIG_ORCH_PROJECT={PROJECT};", command)
+        account = json.loads((self.home / ".claude" / "settings.json").read_text())
+        self.assertIn("jig_unit_state.py guard", json.dumps(account["hooks"]["Stop"]))
         settings = json.loads((self.clone / ".claude" / "settings.local.json").read_text())
         self.assertEqual(settings["effortLevel"], "high")
         self.assertEqual(settings["modelSettings"]["claude-opus-5-5"]["effortLevel"], "high")

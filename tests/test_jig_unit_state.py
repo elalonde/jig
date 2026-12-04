@@ -152,3 +152,88 @@ class FirstToolTest(TempTestCase):
         self.assertTrue(state.read_text(encoding="utf-8").startswith("busy Bash "))
         self.assertEqual([path.name for path in self.tmp.iterdir() if path.name[0] == "d"],
                          [state.name])
+
+
+WATCHER = "jig orch demo events --next u1"
+
+
+class GuardTest(TempTestCase):
+    """The end-of-turn hook of an orchestrator session, with fixture hook inputs and a
+    fixture process table in place of /proc."""
+
+    def hook(self, hook_input, project="demo"):
+        env = self.env(JIG_ORCH_PROJECT=project) if project else self.env()
+        text = hook_input if isinstance(hook_input, str) else json.dumps(hook_input)
+        return run(["python3", "-I", HOOK, "guard"], env=env, stdin=text)
+
+    def process(self, proc, pid, parent, *arguments):
+        folder = proc / str(pid)
+        folder.mkdir(parents=True)
+        (folder / "stat").write_text(f"{pid} (x) S {parent} 1 1\n", encoding="utf-8")
+        (folder / "cmdline").write_bytes(b"".join(word.encode() + b"\0" for word in arguments))
+
+    def processes(self, watcher_parent):
+        """A fixture table: Claude Code of session s1 as 10, a shell under it as 11 that
+        runs this hook as 12, and a watcher of demo under the given parent."""
+        proc = self.tmp / "proc"
+        self.process(proc, 1, 0, "init")
+        self.process(proc, 10, 1, "claude", "--session-id", "s1")
+        self.process(proc, 11, 10, "bash")
+        self.process(proc, 12, 11, "python3", "jig_unit_state.py", "guard")
+        self.process(proc, 13, 1, "bash")
+        self.process(proc, 20, watcher_parent, "python3", "/opt/jig/0.10.15/libexec/jig-orch",
+                     "demo", "events", "--next")
+        return proc
+
+    def test_a_session_without_the_project_variable_passes(self):
+        result = self.hook({"background_tasks": []}, project=None)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+    def test_a_turn_that_a_refusal_continued_passes(self):
+        result = self.hook({"background_tasks": [], "stop_hook_active": True})
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+    def test_the_watcher_among_the_background_tasks_passes(self):
+        tasks = [{"command": "make check"}, {"command": f"JIG_CTX_SOFT=200000 {WATCHER}"}]
+        self.assertEqual(self.hook({"background_tasks": tasks}).returncode, 0)
+        tasks = [{"command": f"/opt/jig/current/bin/{WATCHER}"}]
+        self.assertEqual(self.hook({"background_tasks": tasks}).returncode, 0)
+
+    def test_no_watcher_among_the_tasks_refuses_with_the_line(self):
+        # An empty list, and a list with only the watcher of another project, refuse
+        # the end of the turn and tell the model what to start.
+        line = ("No event watcher runs. Start it as a background command: "
+                "jig orch demo events --next [<unit ID> ...]\n")
+        for tasks in ([], [{"command": "jig orch other events --next"}]):
+            with self.subTest(tasks=tasks):
+                result = self.hook({"background_tasks": tasks})
+                self.assertEqual((result.returncode, result.stderr), (2, line))
+
+    def test_input_that_is_not_json_passes(self):
+        self.assertEqual(self.hook("not json").returncode, 0)
+
+    def test_without_the_task_list_a_watcher_under_the_session_passes(self):
+        # With no list of tasks, the processes decide: a watcher under the Claude Code
+        # of the session passes, one beside it refuses, and a hook with no Claude Code
+        # of that session above it passes.
+        env = {"JIG_ORCH_PROJECT": "demo"}
+        hook_input = json.dumps({"session_id": "s1"})
+        under = self.processes(watcher_parent=11)
+        self.assertEqual(jig_unit_state.guard(hook_input, env, pid=12, proc=under)[0], 0)
+        (self.tmp / "proc").rename(self.tmp / "under")
+        beside = self.processes(watcher_parent=13)
+        self.assertEqual(jig_unit_state.guard(hook_input, env, pid=12, proc=beside)[0], 2)
+        other = json.dumps({"session_id": "s2"})
+        self.assertEqual(jig_unit_state.guard(other, env, pid=12, proc=beside)[0], 0)
+
+    def test_the_hooks_hold_the_guard_beside_idle_once_and_start_does_not_ask_for_it(self):
+        path = self.tmp / ".claude" / "settings.json"
+        jig_unit_state.write_hooks(path)
+        self.assertEqual(jig_unit_state.write_hooks(path), "kept")
+        settings = json.loads(path.read_text(encoding="utf-8"))
+        commands = [handler["command"] for group in settings["hooks"]["Stop"]
+                    for handler in group["hooks"]]
+        self.assertEqual(commands, [f"{jig_unit_state.COMMAND} idle",
+                                    f"{jig_unit_state.COMMAND} guard"])
+        del settings["hooks"]["Stop"][1]
+        self.assertEqual(jig_unit_state.missing_hooks(settings), [])

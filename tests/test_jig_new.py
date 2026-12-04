@@ -1276,7 +1276,9 @@ class JigNewTest(JigNewCase):
         written = json.loads(settings.read_text(encoding="utf-8"))
         self.assertEqual(written["model"], "opus")
         self.assertEqual(written["hooks"]["Stop"][0], {"hooks": [own]})
-        self.assertEqual(len(written["hooks"]["Stop"]), 2)
+        # Beside the account's own hook: jig's idle hook, then its end-of-turn hook.
+        self.assertEqual([group["hooks"][0]["command"].split()[-1]
+                          for group in written["hooks"]["Stop"][1:]], ["idle", "guard"])
         self.assertNotIn("/old/", json.dumps(written))
         again = self.new(PROJECT)
         self.assertEqual(again.returncode, 0, again.stderr)
