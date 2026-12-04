@@ -30,7 +30,9 @@ from tests.units_support import NORMAL_SCREEN, UnitsTestCase
 # sleep/wait-<ID> gives for that call. A wait that lands the report also commits
 # findings-<ID>, when it exists, as impl/log/<ID>-findings.md, the file that a pre-check
 # or review session writes. A start writes the hold file when hold-at-start-<ID> exists,
-# and a wait that lands the report does so when hold-after-<ID> exists. jig batch also
+# and the report of a unit does so after its commit when hold-after-<ID> exists: by then
+# the unit's wait has ended, so the hold comes between the end of a unit and the next
+# start, whatever the timing of the host. jig batch also
 # imports jig close for its prompt reader; then the double is the real jig close.
 DOUBLE = """#!/usr/bin/env python3
 import datetime
@@ -116,10 +118,6 @@ else:
     if tool == "start" and code == 0:
         commit(f"status: {unit} start", append="start started")
     elif tool == "wait" and code == 0:
-        hold = fake / f"hold-after-{unit}"
-        if hold.exists():
-            hold.unlink()
-            (pathlib.Path(os.environ["JIG_HOLD_DIR"]) / args[0]).write_text("held")
         status = take(f"status-{unit}", "OK:_done").replace("_", " ")
         findings = fake / f"findings-{unit}"
         commit(f"log: {unit}", write=status + "\\n",
@@ -128,6 +126,10 @@ else:
         print(f"screen of {unit} after exit {code}")
     elif tool == "report" and code == 0:
         commit(f"report: {unit}")
+        hold = fake / f"hold-after-{unit}"
+        if hold.exists():
+            hold.unlink()
+            (pathlib.Path(os.environ["JIG_HOLD_DIR"]) / args[0]).write_text("held")
     elif tool == "close" and code == 0:
         report = pathlib.Path(clone) / "impl" / "log" / f"{unit}-report.md"
         word = report.read_text().split(":", 1)[0].strip()
@@ -738,14 +740,9 @@ class BatchStoppedTest(BatchCase):
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertEqual(self.calls(), self.one_unit("u1") * 3 + self.one_unit("u2"))
 
-    # Skipped because the result depends on timing. The wait double writes the hold
-    # file before it commits the report and exits. On a busy host the batch can look
-    # for the hold in that gap, while u1 still runs, and its stop line then names u2,
-    # not u1. The batch still does not start u1 again, but the test fails.
-    @unittest.skip("the wait double writes the hold file before it exits, so the row "
-                   "that the stop line names depends on timing")
     def test_a_hold_before_a_start_again_stops_the_batch(self):
-        # The hold comes while the first start runs: the row does not start again.
+        # The first start of u1 stops, and the hold comes at its report: the batch
+        # starts u1 no second time, and neither u2, and names u1 in its stop line.
         self.control("status-u1", "STOPPED:_a OK:_done")
         self.control("hold-after-u1", "")
         result = self.batch(self.row("u1"), self.row("u2"))
