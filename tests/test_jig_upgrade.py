@@ -299,8 +299,9 @@ class UpgradeTest(TempTestCase):
                           result.stdout)
         settings = json.loads(self.settings_path(ORCH).read_text(encoding="utf-8"))
         self.assertEqual(settings["statusLine"], {"type": "command", "command": "line"})
+        # At Stop: the own hook, then jig's two, the state line and the guard.
         self.assertEqual(settings["hooks"]["Stop"][0], {"hooks": [own]})
-        self.assertEqual(len(settings["hooks"]["Stop"]), 2)
+        self.assertEqual(len(settings["hooks"]["Stop"]), 3)
         self.assertNotIn("SessionStart", settings["hooks"])
         self.assertNotIn("/old/", json.dumps(settings))
         before = {account: self.settings_path(account).read_bytes()

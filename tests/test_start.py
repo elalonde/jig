@@ -1599,19 +1599,24 @@ class StartUnitStateTest(StartCase):
 
     def test_hooks_of_the_settings_run_this_file_with_the_word_of_each_event(self):
         # The hooks name the installed jig, a time limit of 10 seconds, and the
-        # matcher of every tool for the tool events.
+        # matcher of every tool for the tool events. Stop has two entries: the state
+        # line, and the guard of an orchestrator turn that ends with no watcher.
         settings = jig_unit_state.with_hooks({})
         command = "python3 -I /opt/jig/current/lib/jig_unit_state.py"
-        expected = {"PreToolUse": ("*", "tool"), "PostToolUse": ("*", "model"),
-                    "PostToolUseFailure": ("*", "model"), "UserPromptSubmit": (None, "model"),
-                    "Stop": (None, "idle"), "StopFailure": (None, "idle"),
-                    "PermissionRequest": ("*", "dialog")}
+        expected = {"PreToolUse": [("*", "tool")], "PostToolUse": [("*", "model")],
+                    "PostToolUseFailure": [("*", "model")],
+                    "UserPromptSubmit": [(None, "model")],
+                    "Stop": [(None, "idle"), (None, "guard")],
+                    "StopFailure": [(None, "idle")], "PermissionRequest": [("*", "dialog")]}
         self.assertEqual(set(settings["hooks"]), set(expected))
-        for event, (matcher, word) in expected.items():
-            [group] = settings["hooks"][event]
-            self.assertEqual(group.get("matcher"), matcher, event)
-            self.assertEqual(group["hooks"], [{"type": "command", "command": f"{command} {word}",
-                                               "timeout": 10}], event)
+        for event, entries in expected.items():
+            groups = settings["hooks"][event]
+            self.assertEqual(len(groups), len(entries), event)
+            for group, (matcher, word) in zip(groups, entries):
+                self.assertEqual(group.get("matcher"), matcher, event)
+                self.assertEqual(group["hooks"], [{"type": "command",
+                                                   "command": f"{command} {word}",
+                                                   "timeout": 10}], event)
         self.assertEqual(jig_unit_state.missing_hooks(settings), [])
 
     def test_hook_writes_the_line_of_each_word_and_prints_nothing(self):
