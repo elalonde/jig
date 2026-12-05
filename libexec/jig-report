@@ -35,7 +35,10 @@ The filled report is committed alone as "report: <ID>" in the orchestrator's clo
 pushed. A refused push gets one fetch and one rebase with --autostash, so an uncommitted
 change in the clone, such as the idle lines that jig orch appends to
 impl/orch/updates.log, stays in place and uncommitted. When a "report: <ID>" commit already follows the newest "log: <ID>", this says
-so and does nothing. JIG_SSH holds the ssh command, and tests set it.
+so and does nothing. Before it reads the report, the clone is brought to origin by a
+fast-forward; when the clone holds commits that origin does not have, the refusal is
+"the -dev clone <path> has <N> local commits; push them first", and the clone does not
+change. JIG_SSH holds the ssh command, and tests set it.
 Exits 0 when the report is filled, or was already; 1 on a refusal; 2 on a usage error.
 """
 
@@ -124,6 +127,12 @@ def sync_clone(clone, branch, unit):
     current = helpers.git_out(clone, "symbolic-ref", "-q", "--short", "HEAD")
     if current != branch:
         refuse("clone", f"{clone} has {current or 'a detached HEAD'} checked out, not {branch}")
+    # Commits of the orchestrator's own that it has not pushed block the fast-forward,
+    # and the last line of git does not say so; the count tells it what to do, and the
+    # check comes before the merge, so that the clone stays as it is.
+    local = helpers.git_out(clone, "rev-list", "--count", f"refs/remotes/origin/{branch}..HEAD")
+    if local.isdigit() and int(local) > 0:
+        refuse("clone", f"the -dev clone {clone} has {local} local commits; push them first")
     merged = helpers.git(clone, "merge", "-q", "--ff-only", f"refs/remotes/origin/{branch}")
     if merged.returncode != 0:
         refuse("clone", f"{clone} cannot fast-forward: {helpers.last_line(merged)}")

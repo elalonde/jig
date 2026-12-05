@@ -395,12 +395,31 @@ class ReportRefusalTest(ReportCase):
         self.assertEqual((self.orch_clone / REPORT).read_text(encoding="utf-8"),
                          "an edit of my own\n")
 
-    def test_report_refuses_a_clone_with_unpushed_commits(self):
+    def test_report_refuses_a_clone_with_unpushed_commits_and_names_their_number(self):
+        # Two commits of the orchestrator's own wait in its clone while origin has the
+        # report: the refusal counts them and says to push them, and the clone keeps
+        # its head. With the clone in step with that report and one more commit of its
+        # own, origin has nothing new, and the line counts one.
         self.begin()
         before = self.push_report()
-        (self.orch_clone / "mine.md").write_text("mine\n", encoding="utf-8")
+        for name in ("mine.md", "more.md"):
+            (self.orch_clone / name).write_text(f"{name}\n", encoding="utf-8")
+            self.git_commit_all(self.orch_clone)
+        head = self.ok(["git", "-C", self.orch_clone, "rev-parse", "HEAD"])
+        result = self.report()
+        self.assert_refused_unchanged(result, "clone", before)
+        self.assertIn(f"refused: clone: the -dev clone {self.orch_clone} has 2 local "
+                      f"commits; push them first", result.stderr)
+        self.assertEqual(self.ok(["git", "-C", self.orch_clone, "rev-parse", "HEAD"]),
+                         head)
+        self.ok(["git", "-C", self.orch_clone, "fetch", "-q"])
+        self.ok(["git", "-C", self.orch_clone, "reset", "-q", "--hard", "@{upstream}"])
+        (self.orch_clone / "last.md").write_text("last\n", encoding="utf-8")
         self.git_commit_all(self.orch_clone)
-        self.assert_refused_unchanged(self.report(), "clone", before)
+        result = self.report()
+        self.assert_refused_unchanged(result, "clone", before)
+        self.assertIn(f"refused: clone: the -dev clone {self.orch_clone} has 1 local "
+                      f"commits; push them first", result.stderr)
 
     def test_report_refuses_when_the_worker_part_fails(self):
         self.begin()
