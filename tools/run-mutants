@@ -16,7 +16,9 @@ import subprocess
 import sys
 import tempfile
 
-TEST_TIMEOUT_SECONDS = 300
+# Each test module gets this long. Some modules start many processes, and at a host load
+# of 10 to 15 a limit of 300 s ended modules that would have passed.
+TEST_TIMEOUT_SECONDS = 900
 
 
 class Failed(Exception):

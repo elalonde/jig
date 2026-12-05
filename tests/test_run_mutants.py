@@ -1,3 +1,8 @@
+import importlib.machinery
+import importlib.util
+import pathlib
+import subprocess
+import types
 import unittest
 
 from tests.support import ROOT, TempTestCase, run
@@ -126,6 +131,31 @@ class RunMutantsTest(TempTestCase):
         self.assertEqual(self.runner().returncode, 0)
         self.assertEqual((self.product / "thing.txt").read_text(), "good\n")
         self.assertFalse((self.product / ".git").exists())
+
+
+class TestTimeLimitTest(unittest.TestCase):
+    """Each test module gets 900 s, and the message of one that runs past it says so."""
+
+    def test_a_module_past_its_time_limit_fails_with_the_limit_of_900_s(self):
+        # The run of the module stands in for one that never finishes: it records the
+        # time limit it was given and raises as the end of that limit does.
+        loader = importlib.machinery.SourceFileLoader("run_mutants_under_test", str(RUNNER))
+        module = importlib.util.module_from_spec(
+            importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        given = []
+
+        def never_finishes(command, **options):
+            given.append(options["timeout"])
+            raise subprocess.TimeoutExpired(command, options["timeout"])
+
+        module.subprocess = types.SimpleNamespace(
+            run=never_finishes, DEVNULL=subprocess.DEVNULL,
+            TimeoutExpired=subprocess.TimeoutExpired)
+        with self.assertRaises(module.Failed) as raised:
+            module.run_test(pathlib.Path("."), "tests.test_slow")
+        self.assertEqual(given, [900])
+        self.assertEqual(str(raised.exception), "tests.test_slow did not finish in 900 s")
 
 
 if __name__ == "__main__":
