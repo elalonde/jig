@@ -1,10 +1,16 @@
+import contextlib
 import datetime
+import importlib.machinery
+import importlib.util
+import io
+import os
 import shutil
 import stat
 import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 from tests.support import NO_CLEAN_ROOM, ROOT
 from tests.test_jig_ctx import context_file
@@ -977,6 +983,190 @@ class WaitContextTest(WaitCase):
         self.polled(process)
         self.assertEqual(self.sent(), [SOFT_LINE.format(160000).replace("200000", "150000")])
         self.ends_on_the_report(process)
+
+
+class Ended(Exception):
+    """Raised by the fixture clock to end a wait after the polls a test asked for."""
+
+
+class SteppedTime:
+    """A fixture clock for jig wait, in the place of its time module.
+
+    Both clocks start at the given wall time. Each sleep moves them by the sleep, and the
+    sleeps named in jumps move them by that many seconds more, as a freeze of the host
+    does: the guest was stopped, and its clocks jumped over the stop at the resume. With
+    polls, the sleep after that many polls raises Ended, so that a test can stop a wait
+    that would run on.
+    """
+
+    def __init__(self, start, jumps=None, polls=None):
+        self.wall = float(start)
+        self.mono = 1000.0
+        self.jumps = jumps or {}
+        self.polls = polls
+        self.sleeps = 0
+
+    def time(self):
+        return self.wall
+
+    def monotonic(self):
+        return self.mono
+
+    def sleep(self, seconds):
+        self.sleeps += 1
+        if self.polls is not None and self.sleeps >= self.polls:
+            raise Ended()
+        step = seconds + self.jumps.get(self.sleeps, 0)
+        self.wall += step
+        self.mono += step
+
+
+def load_wait():
+    """Load a fresh copy of jig wait as a module, so that a test can give it a clock."""
+    path = ROOT / "libexec" / "jig-wait"
+    loader = importlib.machinery.SourceFileLoader("jig_wait_under_test", str(path))
+    module = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+class WaitFreezeTest(WaitCase):
+    """A freeze of the host between two polls, with a fixture clock and a fixture lock.
+
+    jig wait runs in this process with the clock of SteppedTime, and polls every 30 s
+    of that clock, so a step of more than 90 s is a freeze. The unit expects 2 minutes,
+    so its timeout comes 360 s after the start of the lock, unless a freeze moves it.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.start = int(time.time())
+        self.write_lock(start=datetime.datetime.fromtimestamp(self.start).astimezone(),
+                        expected=2)
+        self.set_screen("implementer", NORMAL_SCREEN)
+
+    def freeze_file(self):
+        return self.lock_dir / "jig-implementer.freeze"
+
+    def run_wait(self, clock, **settings):
+        """Run jig wait on the unit with the clock; return its exit code, or None when
+        the clock ended it, with its stdout and stderr."""
+        module = load_wait()
+        module.time = clock
+        env = self.base_env(JIG_WAIT_POLL="30", **settings)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = module.main(["jig", "demo"])
+            except Ended:
+                code = None
+        return code, out.getvalue(), err.getvalue()
+
+    def at(self, offset):
+        """The local time HH:MM of the given seconds after the start of the lock."""
+        return datetime.datetime.fromtimestamp(self.start + offset).astimezone().strftime(
+            "%H:%M")
+
+    def test_a_step_of_four_polls_moves_the_timeout_by_the_step(self):
+        # The second sleep jumps 600 s, so the step between the polls at 30 s and at
+        # 660 s is 630 s. Without the move the wait would end at the poll after the
+        # step, past the 360 s; it ends 630 s later instead, and the freeze is in the
+        # file with the start of the lock and the times of the two polls.
+        clock = SteppedTime(self.start, jumps={2: 600})
+        code, out, err = self.run_wait(clock)
+        self.assertEqual(code, TIMEOUT, out + err)
+        self.assertEqual(clock.wall - self.start, 990, out)
+        self.assertIn(f"jig wait: demo: the host did not run for 630 s; the timeout "
+                      f"comes at {self.at(990)}", out)
+        self.assertIn("plus 630 s in which the host did not run", out)
+        self.assertEqual(self.freeze_file().read_text(encoding="utf-8"),
+                         f"{self.start}\t{self.start + 30}\t{self.start + 660}\n")
+
+    def test_a_step_of_three_polls_moves_nothing(self):
+        # A step of exactly 90 s is a slow poll, not a freeze: no line, no file, and
+        # the timeout comes at 360 s.
+        clock = SteppedTime(self.start, jumps={2: 60})
+        code, out, err = self.run_wait(clock)
+        self.assertEqual(code, TIMEOUT, out + err)
+        self.assertEqual(clock.wall - self.start, 360, out)
+        self.assertNotIn("did not run", out + err)
+        self.assertFalse(self.freeze_file().exists())
+
+    def test_a_wait_that_starts_after_the_freeze_keeps_the_timeout_of_the_first(self):
+        # The first wait sees a freeze of 630 s and is stopped at the poll after it. A
+        # second wait that starts at 700 s, past the 360 s of the expected time, does
+        # not end with the timeout at once: it reads the freeze from the file and ends
+        # at its first poll at or after 990 s, the timeout of the first wait.
+        code, out, _ = self.run_wait(SteppedTime(self.start, jumps={2: 600}, polls=3))
+        self.assertIsNone(code, out)
+        clock = SteppedTime(self.start + 700)
+        code, out, err = self.run_wait(clock)
+        self.assertEqual(code, TIMEOUT, out + err)
+        self.assertEqual(clock.wall - self.start, 1000, out)
+        self.assertNotIn("did not run for", out)
+
+    def test_two_waits_that_see_one_freeze_move_the_timeout_by_it_once(self):
+        # Two waits poll 15 s apart, and each sees the same stop of 600 s: one from 30 s
+        # to 660 s, the other from 45 s to 675 s. Each adds its line, and together they
+        # cover 645 s, so a third wait, which polls from 700 s, ends at its first poll
+        # at or after 360 + 645 s, not after 360 + 1260 s.
+        self.run_wait(SteppedTime(self.start, jumps={2: 600}, polls=3))
+        self.run_wait(SteppedTime(self.start + 15, jumps={2: 600}, polls=3))
+        self.assertEqual(len(self.freeze_file().read_text(encoding="utf-8").splitlines()), 2)
+        clock = SteppedTime(self.start + 700)
+        code, out, err = self.run_wait(clock)
+        self.assertEqual(code, TIMEOUT, out + err)
+        self.assertEqual(clock.wall - self.start, 1030, out)
+        self.assertIn("plus 645 s", out)
+
+    def test_a_missing_freeze_file_moves_nothing_and_says_nothing(self):
+        # A unit past its timeout with no freeze file ends at the first poll, with no
+        # line about the file.
+        clock = SteppedTime(self.start + 400)
+        code, out, err = self.run_wait(clock)
+        self.assertEqual(code, TIMEOUT, out + err)
+        self.assertEqual(clock.sleeps, 0)
+        self.assertNotIn("freeze", out + err)
+
+    def test_a_freeze_file_that_does_not_parse_moves_nothing_and_says_so_once(self):
+        # A file with one bad line and one line of an hour of this start moves nothing:
+        # the timeout comes at 360 s, and the line about the file comes once over all
+        # the polls.
+        self.freeze_file().write_text(
+            f"a broken line\n{self.start}\t{self.start}\t{self.start + 3600}\n",
+            encoding="utf-8")
+        clock = SteppedTime(self.start)
+        code, out, err = self.run_wait(clock)
+        self.assertEqual(code, TIMEOUT, out + err)
+        self.assertEqual(clock.wall - self.start, 360, out)
+        self.assertEqual(err.count("jig wait: demo: the freeze file does not parse"), 1, err)
+
+    def test_idle_with_no_process_ends_as_stopped_only_two_minutes_after_a_freeze(self):
+        # The unit has been idle for 10 minutes with nothing left running, and the first
+        # sleep jumps 600 s. At the poll after the freeze every clock says that more than
+        # 2 minutes passed, but the wait ends with code 9 only 2 minutes of polls later.
+        self.set_state("implementer", f"idle {stamp(600)}\n")
+        self.write_lock(start=datetime.datetime.fromtimestamp(self.start).astimezone(),
+                        expected=45)
+        clock = SteppedTime(self.start, jumps={1: 600})
+        code, out, err = self.run_wait(clock)
+        self.assertEqual(code, STOPPED, out + err)
+        self.assertEqual(clock.wall - self.start, 630 + 120, out)
+
+    def test_a_starting_line_is_a_fault_only_two_minutes_after_a_freeze(self):
+        # The hooks have not written yet when the first sleep jumps 600 s. The starting
+        # line then looks 10 minutes old, but the fault comes 2 minutes of polls after
+        # the freeze.
+        self.set_state("implementer", f"starting {stamp()}\n")
+        self.write_lock(start=datetime.datetime.fromtimestamp(self.start).astimezone(),
+                        expected=45)
+        clock = SteppedTime(self.start, jumps={1: 600})
+        code, out, err = self.run_wait(clock)
+        self.assertEqual(code, STATE_FAULT, out + err)
+        self.assertIn("hooks did not write", out)
+        self.assertEqual(clock.wall - self.start, 630 + 120, out)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,18 @@ wait holds for every wait that already runs; a file that holds no valid value ke
 the last one. The timeout is always 3x the expected time since the session started,
 so a new wait never restarts it. A poll comes every JIG_WAIT_POLL seconds (30).
 
+A freeze of the host does not count toward the timeout. The guest that runs the
+accounts can be stopped for hours, and its clock jumps over the stop at the resume, so
+that without this a wait would end at once with code 4 on a unit that ran for minutes.
+A step of more than 3 polls between two polls is such a freeze. jig wait adds it to
+the file <lock>.freeze beside the lock (lib/jig_freeze.py), prints "the host did not
+run for <N> s" with the new time of the timeout, and moves the timeout later by the
+length of the freezes in that file. Every wait reads the file at each poll, so a wait
+that starts after the freeze keeps the move, and a freeze that two waits saw counts
+once. A file that does not parse moves nothing, and each wait says so once. After a
+freeze, the 2 minutes of the ends at codes 6, 8, 9 and 10 count again from the first
+poll after it.
+
 The state file. jig start writes "starting <time>" to ~/ws/reviews/<project>/<ID>-state
 in the worker account, and Claude Code hooks there (lib/jig_unit_state.py) replace that
 line as the session works: "busy <tool> <time>" while a tool call runs, "busy model
@@ -93,6 +105,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
 
 import jig_context  # noqa: E402
+import jig_freeze  # noqa: E402
 import jig_profile  # noqa: E402
 import jig_units  # noqa: E402
 from jig_tmux import DIALOG_POLLS, has_input_bar, non_blank  # noqa: E402
@@ -102,6 +115,11 @@ from jig_tmux import DIALOG_POLLS, has_input_bar, non_blank  # noqa: E402
 
 TIMEOUT_FACTOR = 3
 POLL_SECONDS = 30.0
+# A step of more than this many polls between two polls of this wait means that the
+# host did not run: the guest that runs the accounts was stopped, and its clock jumped
+# over the stop at the resume. A slow poll can make such a step too; it then only
+# delays an end, and never gives a false one.
+FREEZE_POLLS = 3
 # How long a unit must be idle with nothing left running before it counts as stopped,
 # and how long a starting line may stay before it counts as hooks that never wrote.
 QUIET_SECONDS = 120.0
@@ -468,13 +486,64 @@ class Wait:
         self.mark_failed = False
         # Whether a poll of this wait found the session live.
         self.seen_live = False
+        # The wall time of the last poll, to find a freeze of the host between two polls;
+        # the monotonic time of the first poll after the last freeze, or None; and the
+        # freezes that this wait saw, which still move its timeout when the freeze file
+        # cannot be written.
+        self.last_poll = None
+        self.resumed = None
+        self.freezes = []
+        self.freeze_fault_said = False
+
+    def ran_since_freeze(self, seconds):
+        """Say whether this wait has polled for the given seconds since the last freeze
+        of the host, or saw none. Each rule of 2 minutes counts its time again after a
+        freeze: the clock jumped over it, so a line or a start that looks 2 minutes old
+        at the resume may have had only seconds in which the host ran."""
+        return self.resumed is None or time.monotonic() - self.resumed >= seconds
+
+    def note_freeze(self, poll):
+        """At a step of more than FREEZE_POLLS polls since the last poll, add the step to
+        the freeze file beside the lock and say when the timeout now comes."""
+        now = time.time()
+        last, self.last_poll = self.last_poll, now
+        if last is None or now - last <= FREEZE_POLLS * poll:
+            return
+        self.resumed = time.monotonic()
+        running = self.running
+        begin, end = int(last), int(now)
+        self.freezes.append((begin, end))
+        try:
+            jig_freeze.add_freeze(running.lock, running.start, begin, end)
+        except OSError as error:
+            print(f"jig wait: {running.unit}: cannot add the freeze to "
+                  f"{jig_freeze.freeze_path(running.lock)}: {error.strerror or error}",
+                  file=sys.stderr, flush=True)
+        ends = datetime.datetime.fromtimestamp(deadline(running) + self.frozen()).astimezone()
+        print(f"jig wait: {running.unit}: the host did not run for {end - begin} s; "
+              f"the timeout comes at {ends:%H:%M}", flush=True)
+
+    def frozen(self):
+        """Return the seconds in which the host did not run since the unit started, by
+        the freeze file and the freezes of this wait. A file that does not parse moves
+        nothing, and says so once."""
+        running = self.running
+        intervals = jig_freeze.read_intervals(running.lock, running.start)
+        if intervals is None:
+            if not self.freeze_fault_said:
+                print(f"jig wait: {running.unit}: the freeze file does not parse",
+                      file=sys.stderr, flush=True)
+            self.freeze_fault_said = True
+            return 0
+        return jig_freeze.union_length(intervals + self.freezes)
 
     def session_settled(self):
         """Say whether a session that is not there means that it ended: this wait saw it
         live, or the unit started long enough ago for jig start to have made it."""
         start = self.running.start
         return (self.seen_live or start is None
-                or time.time() - start.timestamp() >= START_GRACE_SECONDS)
+                or (time.time() - start.timestamp() >= START_GRACE_SECONDS
+                    and self.ran_since_freeze(START_GRACE_SECONDS)))
 
     def check_context(self):
         """Send the unit the soft or the hard line when its readout reached a limit and
@@ -534,7 +603,8 @@ class Wait:
         if process_left(self.running):
             self.last_busy_poll = now
             return False
-        if now - self.began < self.quiet or state.age() < self.quiet:
+        if now - self.began < self.quiet or state.age() < self.quiet \
+                or not self.ran_since_freeze(self.quiet):
             return False
         return self.last_busy_poll is None or now - self.last_busy_poll >= self.quiet
 
@@ -546,7 +616,8 @@ class Wait:
             return None
         if state is None:
             return "the state file does not parse"
-        if state.word == "starting" and state.age() >= self.quiet:
+        if state.word == "starting" and state.age() >= self.quiet \
+                and self.ran_since_freeze(self.quiet):
             return "hooks did not write"
         return None
 
@@ -554,6 +625,7 @@ class Wait:
         running = self.running
         no_bar = unreachable = 0
         while True:
+            self.note_freeze(poll)
             if report_landed(self.conf, running.unit):
                 return self.end(REPORT, "the report commit is on origin")
             live, screen = capture(running)
@@ -594,9 +666,12 @@ class Wait:
                 self.last_busy_poll = time.monotonic()
             # Another jig wait may have put a new value beside the lock since the last poll.
             running.expected = jig_units.read_expected(running.lock) or running.expected
-            if time.time() >= deadline(running):
+            frozen = self.frozen()
+            if time.time() >= deadline(running) + frozen:
+                moved = f", plus {frozen} s in which the host did not run" if frozen else ""
                 return self.end(TIMEOUT, f"timeout: {TIMEOUT_FACTOR}x {running.expected} "
-                                         f"minutes since the start at {running.start.isoformat()}")
+                                         f"minutes since the start at "
+                                         f"{running.start.isoformat()}{moved}")
             time.sleep(poll)
 
     def dialog(self, state, bar):
@@ -609,6 +684,7 @@ class Wait:
 
 
 def deadline(running):
+    """Return the timeout before any freeze of the host moves it."""
     return running.start.timestamp() + TIMEOUT_FACTOR * running.expected * 60
 
 
@@ -667,7 +743,8 @@ def main(argv):
                 jig_units.refuse("expected", f"cannot write the expected minutes beside "
                                              f"{running.lock}: {error.strerror}")
             running.expected = expected
-            ends = datetime.datetime.fromtimestamp(deadline(running)).astimezone()
+            frozen = jig_freeze.frozen_seconds(running.lock, running.start) or 0
+            ends = datetime.datetime.fromtimestamp(deadline(running) + frozen).astimezone()
             print(f"jig wait: {unit}: expected {expected} minutes; the timeout comes at "
                   f"{ends.isoformat(timespec='seconds')}", flush=True)
     except jig_units.Refused as error:
