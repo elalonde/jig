@@ -39,10 +39,28 @@ The test `test_a_hold_before_a_start_again_stops_the_batch` in
 wait` now writes the hold file after the report of the unit, when its wait
 has ended.
 
+Tests of `jig new` are skipped when their fixture home is too long: 86
+tests failed the `make check` of the clean-clone proof of this release on
+unchanged code, the first proof made under the deeper scratch folders of
+0.10.14. These tests make their home under `TMPDIR`, and `jig new` refuses a
+block line of 75 characters or more, so the line `ORCH_HOME=<home>` of their
+block was too long. A real home is short, so `jig new` is right. The skip is
+in `skip_when_the_home_is_too_long` of `tests/test_jig_new.py`, called by
+`made` there and by `made_existing` of `tests/test_jig_new_existing.py`,
+which skips every test of the two files that calls one of them, and by the
+two tests `test_existing_new_marks_the_orchestrators_clone_in_every_run_of_either_form`
+and `test_existing_block_marks_the_dev_clone_of_the_spec_writer_and_the_implementer`
+of `tests/test_jig_new_existing.py`. It acts only when `ORCH_HOME=<home>`
+has 75 characters or more; with a usual `TMPDIR` every test runs. A fixture
+home that does not depend on the length of `TMPDIR`, and the end of the
+skip, are open.
+
 Files and formats: changed files: `libexec/jig-orch`, `lib/jig_tmux.py`,
 `lib/jig_unit_state.py`, `libexec/jig-new-account`, `libexec/jig-wait`,
 `libexec/jig-release`, `libexec/jig-report`,
-`templates/new/dev/impl/orch/ORCHESTRATOR.md`, and the tests of these tools.
+`templates/new/dev/impl/orch/ORCHESTRATOR.md`, the tests of these tools,
+and `tests/test_jig_new.py` and `tests/test_jig_new_existing.py` for the
+skipped tests.
 New hook: the `Stop` hook with the word `guard` among jig's hooks, which `jig
 new-account` and `jig upgrade <project> <version>` write into
 `~/.claude/settings.json` of each role account. New environment variable:
