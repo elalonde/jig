@@ -208,6 +208,30 @@ def push_kickoff(env, work, number, text, annotated=True):
     git_ok(env, "-C", work, "push", "-q", "origin", "master", f"refs/tags/{tag}")
 
 
+class SteppedClock:
+    """A clock for the code under test: each read moves it by a set step.
+
+    One read, the one numbered jump_at, moves it by jump instead, as the clock of a guest
+    jumps over a stop of the host at the resume. That read creates the file mark when
+    the test names one, so that a command can wait until the jump has been read.
+    """
+
+    def __init__(self, step, jump_at=None, jump=0.0, mark=None):
+        self.step, self.jump_at, self.jump, self.mark = step, jump_at, jump, mark
+        self.now = 1000.0
+        self.reads = 0
+
+    def __call__(self):
+        self.reads += 1
+        if self.reads == self.jump_at:
+            self.now += self.jump
+            if self.mark is not None:
+                self.mark.write_text("jumped\n", encoding="utf-8")
+        else:
+            self.now += self.step
+        return self.now
+
+
 def group_members(group):
     """Return the processes of a process group that still run, zombies left out."""
     members = []

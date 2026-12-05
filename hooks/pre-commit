@@ -31,8 +31,10 @@ commit-msg hook checks nothing. With any other command in the row, the pre-commi
 hook runs that command as it is and the commit-msg hook checks nothing.
 
 A command runs with sh -c from the root of the -dev clone, and the commit is refused
-when it does not exit 0 or runs past its cap. The check names the place of each
-match and never the term, so its output is safe to show here.
+when it does not exit 0 or runs past its cap. The cap counts only the time in which
+the host ran: a step of more than 30 seconds between two reads of the clock is a stop
+of the host, which does not count, and the hook names it on stderr. The check names
+the place of each match and never the term, so its output is safe to show here.
 
 When the row is heavy and the host config sets HEAVY_SLOTS, the hook first takes a
 heavy slot of the host, as jig run-check does, and waits while every slot is held;
@@ -86,6 +88,16 @@ HELD = "JIG_HEAVY_SLOT"
 DENIED_POLLS = 3
 HOLDER_FIELDS = 6
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+# How often the run of the check reads the clock to count its cap: at least once a
+# second, so that a step of more than FREEZE_SECONDS can only be a stop of the host.
+TICK_SECONDS = 0.5
+# A step of more than this between two reads of the clock means that the host did not
+# run. The guest that runs the accounts can be stopped for hours, and its clocks jump
+# forward over the stop when it resumes; counted, that jump would refuse a commit whose
+# check ran for seconds. A busy host delays a read by some seconds, not by this much.
+FREEZE_SECONDS = 30
+# The clock that the cap counts on; tests step their own.
+clock = time.monotonic
 # A unit's tmux session is <project>-<role>-<ID>, as jig run-check reads it.
 SESSION_NAME = re.compile(r".+-(?:spec|impl|rev)-(?P<id>[a-z0-9]{1,6})")
 
@@ -407,14 +419,31 @@ def kill_group(process):
 
 
 def run_check(command, dev, env, cap):
-    """Run the command in its own process group, so that a stop at the cap ends all of it."""
+    """Run the command in its own process group, so that a stop at the cap ends all of it.
+
+    The cap counts only the time in which the host ran, as in jig run-check: the clock
+    is read at least once a second, and a step of more than FREEZE_SECONDS between two
+    reads is a stop of the host, which does not count and is named on stderr.
+    """
     process = subprocess.Popen(["sh", "-c", command], cwd=dev, env=env,
                                stdin=subprocess.DEVNULL, start_new_session=True)
+    ran = 0.0
+    last = clock()
     try:
-        return process.wait(timeout=cap)
-    except subprocess.TimeoutExpired:
-        kill_group(process)
-        return None
+        while True:
+            try:
+                return process.wait(timeout=TICK_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
+            now = clock()
+            step, last = now - last, now
+            if step > FREEZE_SECONDS:
+                say(f"the host did not run for {round(step)} s")
+            else:
+                ran += step
+            if ran >= cap:
+                kill_group(process)
+                return None
     except Stopped:
         kill_group(process)
         raise

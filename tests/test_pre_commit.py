@@ -1,6 +1,11 @@
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
 import os
 import pathlib
 import pwd
+import shlex
 import shutil
 import signal
 import subprocess
@@ -10,7 +15,7 @@ import time
 import unittest
 
 from tests import clone_cases
-from tests.support import ROOT, TempTestCase, group_members, run
+from tests.support import ROOT, SteppedClock, TempTestCase, group_members, run
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -159,6 +164,52 @@ class PreCommitTest(PreCommitCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         listed = (self.dev / "listed.txt").read_text(encoding="utf-8").split()
         self.assertEqual(listed, ["checks.tsv"])
+
+
+def load_hook(path):
+    """Load a hook file as a module, so that a test can give it a clock of its own."""
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader(f"hook_under_test_{path.stem}", str(path))
+    module = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+class HookFreezeTest(TempTestCase):
+    """Each hook counts the cap of the term check only while the host runs."""
+
+    def setUp(self):
+        super().setUp()
+        self.mark = self.tmp / "jumped"
+
+    def check_through_a_stop(self, name, text):
+        """Run a check under a cap of 10 s through a step of 31 s; return the stderr."""
+        path = self.tmp / name
+        path.write_text(text, encoding="utf-8")
+        module = load_hook(path)
+        for signum in module.STOP_SIGNALS:
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
+        module.TICK_SECONDS = 0.02
+        # The first read starts the count, so the second is the first step: 31 s, and
+        # every other step is 0. The check ends once the jump has been read.
+        module.clock = SteppedClock(0.0, 2, 31.0, self.mark)
+        command = f"while [ ! -e {shlex.quote(str(self.mark))} ]; do sleep 0.01; done"
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = module.run_check(command, self.tmp, dict(os.environ), 10)
+        self.assertEqual(code, 0, stderr.getvalue())
+        return stderr.getvalue()
+
+    def test_the_pre_commit_hook_does_not_stop_a_check_at_a_stop_of_the_host(self):
+        # A step of 31 s does not reach the cap of 10 s, and the hook names the step.
+        stderr = self.check_through_a_stop("pre-commit", HOOK.read_text(encoding="utf-8"))
+        self.assertIn("jig pre-commit hook: the host did not run for 31 s", stderr)
+
+    def test_the_commit_msg_hook_does_not_stop_a_check_at_a_stop_of_the_host(self):
+        # The same for the commit-msg hook, which names itself in the line.
+        stderr = self.check_through_a_stop("commit-msg", MSG_HOOK_TEXT)
+        self.assertIn("jig commit-msg hook: the host did not run for 31 s", stderr)
 
 
 class PreCommitHeavyTest(PreCommitCase):
