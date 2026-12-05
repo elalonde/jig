@@ -5,6 +5,89 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.15
+
+What changed: jig now acts when an orchestrator session is deaf, that is, at
+its input bar with no event watcher running. A new `Stop` hook of jig, with
+the word `guard`, refuses once the end of an orchestrator's turn when no event
+watcher runs under its Claude Code, with the line `No event watcher runs.
+...`; it acts only in a session that `jig orch` started with the variable
+`JIG_ORCH_PROJECT`, and passes in every other session. When a session stays
+deaf, `jig orch` types one wake line into it, `jig: no event watcher runs
+since ...`, after a fetch that worked, and `jig orch status` prints the
+record of the watcher in the line `watcher:`. `jig orch` judges no other loop
+for 3 polls after a freeze of the host, so that a host that wakes from a
+pause does not report the other loops as stalled. `jig wait` ends with exit 6
+only when it saw the session live at an earlier poll or when the start time
+in the lock is at least 2 minutes old, so that a wait that starts before its
+session gives no early end.
+
+`jig orch events --next` holds a line `report: <ID> OK` (or `OK: <note>`) of
+a row of a running `jig batch`, because `jig batch` starts the next row
+itself, and prints the held lines with the next line that it does not hold,
+or when the batch of a held line no longer runs. The `ORCHESTRATOR.md`
+template of `jig new` says that the watcher is the only wait, what the line
+of the hook and the wake line ask for, and how to treat held report lines.
+`jig release verify` accepts only a CI run whose head commit is the release
+commit, read with the token on a public and on a private repo, and waits up
+to 20 minutes for it. `jig report` names the number of local commits of the
+`-dev` clone that block its fast-forward: `the -dev clone <path> has <N>
+local commits; push them first`.
+
+The test `test_a_hold_before_a_start_again_stops_the_batch` in
+`tests/test_jig_batch.py`, skipped in 0.10.14, runs again: its double of `jig
+wait` now writes the hold file after the report of the unit, when its wait
+has ended.
+
+Files and formats: changed files: `libexec/jig-orch`, `lib/jig_tmux.py`,
+`lib/jig_unit_state.py`, `libexec/jig-new-account`, `libexec/jig-wait`,
+`libexec/jig-release`, `libexec/jig-report`,
+`templates/new/dev/impl/orch/ORCHESTRATOR.md`, and the tests of these tools.
+New hook: the `Stop` hook with the word `guard` among jig's hooks, which `jig
+new-account` and `jig upgrade <project> <version>` write into
+`~/.claude/settings.json` of each role account. New environment variable:
+`JIG_ORCH_PROJECT=<project>`, set by `jig orch` in the start command of the
+orchestrator's Claude Code only. New state file: `orch/watcher` in the review
+directory of the project, the loop's record of the watcher (`runs`, `none`,
+or `none since <time> <n>`). New line of `jig orch status`: `watcher:`. The
+ledger and the trace are unchanged.
+
+Migration: a host and its projects move from 0.10.14 to 0.10.15 in this order.
+
+1. At a batch boundary of jig, as the orchestrator account, run `jig upgrade
+   0.10.15`, then `jig upgrade jig 0.10.15`, which writes jig's hooks, with
+   the hook `guard`, into the settings of each role account of jig, and tell
+   the orchestrator of each other running project, which runs `jig upgrade
+   <project> 0.10.15` at a batch boundary of its own project. The settings of
+   an account serve every project of the account, so the first such upgrade
+   puts the hook into the orchestrator account of every project of the host.
+2. In each project, after the upgrade and at a batch boundary, run `jig orch
+   <project> stop` and then `jig orch <project> start`, so that the loop runs
+   0.10.15, writes the hooks with the word `guard`, and starts the
+   orchestrator session with the variable `JIG_ORCH_PROJECT`. Until then the
+   hook passes in that session, because the variable is not set. The loops
+   need this restart: the skip after a freeze, the wake line, the variable and
+   the held report lines run in `jig orch`, and a running loop keeps the code
+   of its start. A watcher that the session starts after the upgrade runs the
+   new `events --next`.
+3. A project that runs a local `Stop` guard of its own for the event watcher
+   removes it: its entry in the `settings.local.json` of the clone and its
+   script, so that one end of a turn gets one refusal, not two.
+4. Each orchestrator puts the template text of 0.10.15 into its own
+   `ORCHESTRATOR.md`, because `jig upgrade` does not change the files of a
+   project's `-dev` repo: the new lines of the part "Session rules" (the
+   watcher is the only wait; the line of the hook and the wake line), the
+   sentence that the supervisor types only the wake line, and the held report
+   lines in the parts "Durable state", "Unit rules", "The end of a turn" and
+   "Running a batch".
+
+Requested by: Eric, 2026-12-04, for the deaf session, the skip after a
+freeze and the held report lines; another project, for the exit 6 of `jig
+wait`, the CI run of the release commit in `jig release verify` and the
+count of local commits in `jig report`.
+
+Units: 0 minor, 2 patch, 5 none
+
 ## 0.10.14
 
 What changed: `jig release prepare` makes its scratch folders under
