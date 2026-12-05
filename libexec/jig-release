@@ -205,13 +205,17 @@ pass:
     equal the staged files by name and hash.
   the tag: the tag v<version> on the product's origin points at the release commit of
     that version (its subject, VERSION and top change log entry, as above).
-  the CI state of master: on a public repo, the status badge of the workflow ci.yml on
-    master, read with no login, reads passing. On a private repo the badge cannot be
-    read with no login, so the newest run of ci.yml on master with the status completed
-    must have the conclusion success; the badge reports that same run. It is read with
-    the token from GET /repos/<owner>/<repo>/actions/workflows/ci.yml/runs with the
-    query branch=master&status=completed&per_page=1. Another conclusion fails with the
-    run's ID, its commit and its conclusion, and no such run fails too.
+  the CI state of master: the newest run of ci.yml on master whose head commit is the
+    release commit, read with the token on both kinds of repo from
+    GET /repos/<owner>/<repo>/actions/workflows/ci.yml/runs with the query
+    branch=master&head_sha=<release commit>&per_page=1, must have completed with the
+    conclusion success. Another conclusion fails with the run's ID, its commit and its
+    conclusion. While there is no such run, or it has not completed, the step prints
+    "waiting for the CI run of <commit>" once and reads again every 30 seconds; a read
+    that fails counts as one with no completed run. After 20 minutes it fails with
+    "no completed CI run of <commit> after 20 minutes". On a public repo the status
+    badge of ci.yml on master, read with no login, must then also read passing; a
+    private repo shows its badge to no reader without a login.
 
 Every command exits 0 when every step passes, 1 when one fails, 2 on a usage error.
 """
@@ -256,6 +260,10 @@ ENTRY_PARTS = ("What changed:", "Files and formats:", "Migration:", "Requested b
 RELEASE_FILES = ("README.md", "LICENSE", "THIRD-PARTY-NOTICES", "SOURCE-OFFER")
 SUMS = "SHA256SUMS"
 DEFAULT_CI_WAIT = 1800
+# How long verify waits for the CI run of the release commit to complete, and how
+# often it reads the runs again meanwhile.
+CI_RUN_WAIT_SECONDS = 20 * 60
+CI_RUN_POLL_SECONDS = 30
 SRV_ROOT = "/srv/jig"
 DEFAULT_IMPL_ACCOUNT = "implementer"
 GITHUB_API = "https://api.github.com"
@@ -1313,24 +1321,52 @@ def read_back(api, slug, tag, staged, token):
     return f"the {len(published)} files of the release match the staged files, read {way}"
 
 
-def master_run(api, slug, token):
-    """Return (passed, line) for the newest completed run of ci.yml on master.
+def release_run(api, slug, token, commit):
+    """Return the newest run of ci.yml on master at the commit, or None while there is none.
 
-    This is the run that the status badge reports, which a private repo shows to no
-    reader without a login.
+    The newest run on master can belong to an earlier commit while the run of the
+    release commit still runs, so only a run of the commit itself counts.
     """
     url = (f"{api}/repos/{slug}/actions/workflows/ci.yml/runs"
-           f"?branch=master&status=completed&per_page=1")
+           f"?branch=master&head_sha={commit}&per_page=1")
     answer = http_json(url, token=token)
     runs = answer.get("workflow_runs") if isinstance(answer, dict) else None
     if not isinstance(runs, list) or not all(isinstance(run, dict) for run in runs):
         raise StepFailed(f"{url} gave no list of workflow runs")
-    if not runs:
-        return False, "ci.yml has no completed run on master"
-    run = runs[0]
-    line = (f"run {run.get('id')} of ci.yml on master, at the commit {run.get('head_sha')}, "
-            f"has the conclusion {run.get('conclusion')}")
-    return run.get("conclusion") == "success", line
+    runs = [run for run in runs if run.get("head_sha") == commit]
+    return runs[0] if runs else None
+
+
+def wait_for_release_run(api, slug, token, commit, say, clock=time.monotonic,
+                         sleep=time.sleep):
+    """Return the line of the run of ci.yml on master at the release commit once it has
+    completed with success; raise StepFailed when it completed otherwise, or when no
+    completed run came within the wait.
+
+    A push to master starts the run, which can take minutes, so the step reads again
+    until it completes. A read that fails counts as a read with no completed run, so
+    that a short fault of the network does not fail a release whose run passes.
+    """
+    deadline = clock() + CI_RUN_WAIT_SECONDS
+    told = False
+    while True:
+        try:
+            run = release_run(api, slug, token, commit)
+        except StepFailed:
+            run = None
+        if run is not None and run.get("status") == "completed":
+            line = (f"run {run.get('id')} of ci.yml on master, at the commit {commit}, "
+                    f"has the conclusion {run.get('conclusion')}")
+            if run.get("conclusion") != "success":
+                raise StepFailed(line)
+            return line
+        if clock() >= deadline:
+            raise StepFailed(f"no completed CI run of {commit} after "
+                             f"{CI_RUN_WAIT_SECONDS // 60} minutes")
+        if not told:
+            say(f"waiting for the CI run of {commit}")
+            told = True
+        sleep(max(0.0, min(CI_RUN_POLL_SECONDS, deadline - clock())))
 
 
 class Published:
@@ -1685,13 +1721,12 @@ class Verify(Published):
         self.commit = target
 
     def ci_state(self):
+        self.say(wait_for_release_run(self.api, self.slug, self.token, self.commit,
+                                      self.say))
         if self.private:
-            passed, line = master_run(self.api, self.slug, self.token)
-            if not passed:
-                raise StepFailed(line)
-            self.say(line)
+            # A private repo shows its badge to no reader without a login.
             return
-        url = f"{self.web}/{self.slug}/actions/workflows/ci.yml/badge.svg?branch=master"
+        url =f"{self.web}/{self.slug}/actions/workflows/ci.yml/badge.svg?branch=master"
         text = http(url).decode("utf-8", errors="replace")
         if "passing" not in text:
             raise StepFailed(f"the badge {url} does not read passing")

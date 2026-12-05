@@ -931,7 +931,7 @@ class FakeGitHub(http.server.ThreadingHTTPServer):
     as on GitHub. The release asset API serves each file to the token, with the file
     itself or with a redirect to a storage address, as asset_answer says. The storage
     address refuses any request that carries a login, and the runs of ci.yml are served
-    from runs. repo_answer turns the answer about the repository into an HTTP error, a
+    from runs, newest first, to the token. repo_answer turns the answer about the repository into an HTTP error, a
     body that is not JSON, one with no field private, or a redirect.
 
     Each file of a release has a state, as on GitHub. A file in a state other than
@@ -1061,11 +1061,16 @@ class FakeGitHubHandler(http.server.BaseHTTPRequestHandler):
         elif parsed.path == f"/repos/{SLUG}":
             self.repo(hidden)
         elif parsed.path == f"/repos/{SLUG}/actions/workflows/ci.yml/runs":
-            if login != f"Bearer {TOKEN}" or \
-                    parsed.query != "branch=master&status=completed&per_page=1":
+            # As on GitHub, runs is newest first, and head_sha keeps only the runs of
+            # that commit; with no head_sha every run is served, newest first.
+            query = urllib.parse.parse_qs(parsed.query)
+            runs = [run for run in hub.runs
+                    if run.get("head_sha") in query.get("head_sha", [run.get("head_sha")])]
+            if login != f"Bearer {TOKEN}" or query.get("branch") != ["master"] or \
+                    query.get("per_page") != ["1"]:
                 self.send_error(404)
             else:
-                self.answer(200, {"total_count": len(hub.runs), "workflow_runs": hub.runs})
+                self.answer(200, {"total_count": len(runs), "workflow_runs": runs[:1]})
         elif parsed.path in hub.files and not hidden:
             if hub.readable(parsed.path):
                 self.answer(200, hub.files[parsed.path], "application/octet-stream")
@@ -1396,9 +1401,9 @@ class PublishPassTest(PublishCase):
         # reads each file back through the asset API with the token, follows each
         # redirect with no login, and touches no download URL. A second publish finds
         # every file on the release with the staged hash, read the same way, and
-        # uploads nothing. verify then passes when the newest completed run of ci.yml on
-        # master succeeded, and does not fail at the visibility; a run that failed fails
-        # it with its ID, commit and conclusion in the line, and no run fails it too.
+        # uploads nothing. verify then passes when the run of ci.yml on master at the
+        # release commit succeeded, and does not fail at the visibility; a run that
+        # failed fails it with its ID, commit and conclusion in the line.
         self.hub.private = True
         self.hub.runs = [{"id": 41, "head_sha": self.release_commit, "status": "completed",
                           "conclusion": "success"}]
@@ -1435,9 +1440,6 @@ class PublishPassTest(PublishCase):
             "the CI state of master",
             f"run 41 of ci.yml on master, at the commit {self.release_commit}, has the "
             f"conclusion failure")
-        self.hub.runs = []
-        self.assert_verify_failed_at("the CI state of master",
-                                     "ci.yml has no completed run on master")
 
     def test_dry_run_changes_nothing_and_prints_each_action(self):
         # The same state with --dry-run: exit 0, the visibility is read and printed, every
@@ -1849,12 +1851,19 @@ class VerifyTest(PublishCase):
         published = self.release("publish")
         self.assertEqual(published[0], 0, published)
         self.seen = len(self.hub.requests)
+        # The run of the release commit has passed, and a newer run of another commit
+        # failed: only the first counts.
+        self.hub.runs = [{"id": 52, "head_sha": "f" * 40, "status": "completed",
+                          "conclusion": "failure"},
+                         {"id": 51, "head_sha": self.release_commit, "status": "completed",
+                          "conclusion": "success"}]
 
-    def test_verify_of_a_public_repo_reads_only_the_visibility_with_the_token(self):
+    def test_verify_of_a_public_repo_reads_the_visibility_and_the_run_with_the_token(self):
         # Right after a publish on a public repo every step passes, in the order the
-        # visibility, the files, the tag and the CI state of master, and the read of the
-        # visibility is the only request of verify with a login. Then, with the token
-        # file gone, verify of the same release fails at the visibility with one line,
+        # visibility, the files, the tag and the CI state of master. The reads of the
+        # visibility and of the run of the release commit are the only requests of
+        # verify with a login, and the badge is read too. Then, with the token file
+        # gone, verify of the same release fails at the visibility with one line,
         # because it needs the token on a public repo too.
         result = self.release("verify", "0.7.0")
         self.assertEqual(result[0], 0, result)
@@ -1862,8 +1871,14 @@ class VerifyTest(PublishCase):
                                        "the CI state of master"), 1):
             self.assertIn(f"verify {number}/4: {name}\n", result[1])
         self.assertIn(f"the repo {SLUG} is public\n", result[1])
+        self.assertIn(f"run 51 of ci.yml on master, at the commit {self.release_commit}, "
+                      f"has the conclusion success\n", result[1])
         with_login = [path for _, path, login in self.hub.requests[self.seen:] if login]
-        self.assertEqual(with_login, [f"/repos/{SLUG}"])
+        self.assertEqual(with_login, [f"/repos/{SLUG}",
+                                      f"/repos/{SLUG}/actions/workflows/ci.yml/runs"
+                                      f"?branch=master&head_sha={self.release_commit}"
+                                      f"&per_page=1"])
+        self.assertEqual(len(self.hub.asked("/badge.svg", self.seen)), 1)
         (self.home / ".config" / "jig" / f"{PROJECT}-token").unlink()
         self.assert_verify_failed_at("the visibility", "cannot read the token file")
 
@@ -1884,6 +1899,85 @@ class VerifyTest(PublishCase):
         # On a public repo the badge of ci.yml on master reads failing.
         self.hub.badge = BADGE_FAILING
         self.assert_verify_failed_at("the CI state of master", "does not read passing")
+
+
+@unittest.skipUnless(loopback_works(), "no loopback network for the fake API")
+class ReleaseRunWaitTest(unittest.TestCase):
+    """The wait of verify for the CI run of the release commit, against the fake API, with
+    a clock that moves only when the wait sleeps, so that 20 minutes pass at once."""
+
+    COMMIT = "a" * 40
+
+    def setUp(self):
+        self.hub = FakeGitHub()
+        threading.Thread(target=self.hub.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(self.hub.server_close)
+        self.addCleanup(self.hub.shutdown)
+        self.now = 0.0
+        self.sleeps = []
+        self.said = []
+        self.on_sleep = None
+
+    def run_of(self, number, commit, status, conclusion=None):
+        return {"id": number, "head_sha": commit, "status": status, "conclusion": conclusion}
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+        if self.on_sleep:
+            self.on_sleep(len(self.sleeps))
+
+    def wait(self, token=TOKEN):
+        return release.wait_for_release_run(self.hub.url, SLUG, token, self.COMMIT,
+                                            self.said.append, clock=lambda: self.now,
+                                            sleep=self.sleep)
+
+    def test_a_completed_run_with_success_at_the_release_commit_passes_at_once(self):
+        self.hub.runs = [self.run_of(7, self.COMMIT, "completed", "success")]
+        self.assertEqual(self.wait(), f"run 7 of ci.yml on master, at the commit "
+                                      f"{self.COMMIT}, has the conclusion success")
+        self.assertEqual((self.sleeps, self.said), ([], []))
+
+    def test_a_run_in_progress_passes_once_it_completes_and_a_newer_run_is_not_read(self):
+        # A newer run of another commit has completed with success, and the run of the
+        # release commit is still in progress: the step waits, with one line, and
+        # reads every 30 seconds until the third read finds the run completed.
+        other = self.run_of(9, "b" * 40, "completed", "success")
+        mine = self.run_of(8, self.COMMIT, "in_progress")
+        self.hub.runs = [other, mine]
+
+        def complete(count):
+            if count == 2:
+                mine.update(status="completed", conclusion="success")
+
+        self.on_sleep = complete
+        self.assertEqual(self.wait(), f"run 8 of ci.yml on master, at the commit "
+                                      f"{self.COMMIT}, has the conclusion success")
+        self.assertEqual(self.sleeps, [30, 30])
+        self.assertEqual(self.said, [f"waiting for the CI run of {self.COMMIT}"])
+
+    def test_no_completed_run_for_20_minutes_fails_with_the_line(self):
+        # Once with no run of the commit at all, once with every read refused, as with
+        # a token that the API does not take: both wait the 20 minutes in reads 30
+        # seconds apart, say once that they wait, and fail with the same line.
+        self.hub.runs = [self.run_of(9, "b" * 40, "completed", "success")]
+        for case, token in (("no run", TOKEN), ("failed reads", "other-token")):
+            with self.subTest(case=case):
+                self.now, self.sleeps, self.said = 0.0, [], []
+                with self.assertRaises(release.StepFailed) as failed:
+                    self.wait(token)
+                self.assertEqual(str(failed.exception), f"no completed CI run of "
+                                                        f"{self.COMMIT} after 20 minutes")
+                self.assertEqual(self.sleeps, [30] * 40)
+                self.assertEqual(self.said, [f"waiting for the CI run of {self.COMMIT}"])
+
+    def test_a_completed_run_with_failure_fails_at_once(self):
+        self.hub.runs = [self.run_of(6, self.COMMIT, "completed", "failure")]
+        with self.assertRaises(release.StepFailed) as failed:
+            self.wait()
+        self.assertEqual(str(failed.exception), f"run 6 of ci.yml on master, at the commit "
+                                                f"{self.COMMIT}, has the conclusion failure")
+        self.assertEqual((self.sleeps, self.said), ([], []))
 
 
 @unittest.skipUnless(loopback_works(), "no loopback network for the fake API")
