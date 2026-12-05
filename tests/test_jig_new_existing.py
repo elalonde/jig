@@ -73,6 +73,7 @@ class JigNewExistingTest(JigNewCase):
         return result.stdout
 
     def made_existing(self):
+        self.skip_when_the_home_is_too_long()
         result = self.new(PROJECT, "--existing")
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
@@ -461,6 +462,7 @@ class JigNewExistingTrustTest(TrustStepMixin, JigNewCase):
     """The trust mark of the -dev clone in the form for a product that exists."""
 
     def test_existing_new_marks_the_orchestrators_clone_in_every_run_of_either_form(self):
+        self.skip_when_the_home_is_too_long()
         first = self.new(PROJECT, "--existing")
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertEqual(self.trust_lines(first.stdout), [f"trust {ORCH}: trusted"])
@@ -472,6 +474,7 @@ class JigNewExistingTrustTest(TrustStepMixin, JigNewCase):
             self.assertEqual(self.trust_lines(again.stdout), [f"trust {ORCH}: kept"])
 
     def test_existing_block_marks_the_dev_clone_of_the_spec_writer_and_the_implementer(self):
+        self.skip_when_the_home_is_too_long()
         self.assertEqual(self.new(PROJECT, "--existing").returncode, 0)
         for value in ("trusted", "kept"):
             result = self.run_trust_step()
