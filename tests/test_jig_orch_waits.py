@@ -186,6 +186,23 @@ class TestUnitLock(TempTestCase):
         self.lock(f"{PROJECT}-somebody", at(0), 60)
         self.assertFalse(orch.unit_running(self.conf, PROJECT, at(1)))
 
+    def test_a_freeze_of_the_host_beside_the_lock_keeps_a_late_unit(self):
+        # A lock with 30 expected minutes is 100 minutes old, past its 90. A freeze file
+        # beside it with 20 minutes of this start makes the limit 110 minutes, so the
+        # unit still runs; the same lock with no freeze file, or with a file that does
+        # not parse, is the lock of a dead unit.
+        name = f"{PROJECT}-implementer"
+        self.lock(name, at(0), 30)
+        self.assertFalse(orch.unit_running(self.conf, PROJECT, at(100)))
+        mark = int(at(0).timestamp())
+        freeze = self.locks / f"{name}.freeze"
+        freeze.write_text(f"{mark}\t{mark + 600}\t{mark + 1800}\n", encoding="utf-8")
+        self.assertTrue(orch.unit_running(self.conf, PROJECT, at(100)))
+        self.assertFalse(orch.unit_running(self.conf, PROJECT, at(110)))
+        freeze.write_text(f"{mark}\t{mark + 600}\t{mark + 1800}\nnot a freeze\n",
+                          encoding="utf-8")
+        self.assertFalse(orch.unit_running(self.conf, PROJECT, at(100)))
+
     def test_a_conf_file_without_the_account_reads_the_lock_of_orchestrator(self):
         # A conf file with no ORCH_ACCOUNT takes the account orchestrator, as the stall
         # check does, so a fresh lock of that account is a unit; a conf file that names

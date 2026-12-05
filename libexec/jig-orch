@@ -316,7 +316,8 @@ one line of three fields split by tabs, the state, since and written, the times 
 date -Iseconds form, by a temporary file and a rename. The state is the first that
 holds of: unit, a lock in the lock directory (JIG_LOCK_DIR, /run/jig/lock) named
 <project>-<account> for an account of the conf file, younger than 3 times the
-expected minutes beside it; down, the session is not live; idle, a dialog (no input
+expected minutes beside it, plus the freezes of the host in the freeze file beside it
+(the timeout of jig wait); down, the session is not live; idle, a dialog (no input
 bar for a few polls); busy, a spinner line of a running turn just above the input box;
 idle, else. The accounts of the conf file include the orchestrator account: the
 account that ORCH_ACCOUNT names, or orchestrator when the file has no such key.
@@ -390,6 +391,7 @@ import uuid
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 
 import jig_dirs  # noqa: E402
+import jig_freeze  # noqa: E402
 import jig_ids  # noqa: E402
 import jig_profile  # noqa: E402
 import jig_tmux  # noqa: E402
@@ -874,6 +876,11 @@ def unit_running(conf, project, now):
     minutes is taken as the lock of a dead unit, so that an orchestrator that sits idle
     beside it can still stall; without an expected time, or a start time that can be
     read, the lock alone counts.
+
+    The limit also grows by the seconds in which the host did not run, from the freeze
+    file that jig wait keeps beside the lock (lib/jig_freeze.py), as the timeout of jig
+    wait does: a unit that runs on after a long stop of the host is not taken for dead.
+    A freeze file that is missing or does not parse adds nothing.
     """
     names = orch_accounts(conf) + jig_units.accounts(conf)
     for account in dict.fromkeys(names):
@@ -882,8 +889,10 @@ def unit_running(conf, project, now):
             continue
         start = jig_units._parse_start(jig_units._read_lock(lock).get("start"))
         expected = jig_units.read_expected(lock)
-        if start is None or expected is None \
-                or (now - start).total_seconds() < LOCK_FACTOR * expected * 60:
+        if start is None or expected is None:
+            return True
+        frozen = jig_freeze.frozen_seconds(lock, start) or 0
+        if (now - start).total_seconds() < LOCK_FACTOR * expected * 60 + frozen:
             return True
     return False
 
