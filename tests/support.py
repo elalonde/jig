@@ -26,9 +26,11 @@ PUBLIC_ADDRESS = "@".join(["eric", "lalonde.com"])
 # the slots of the host, or skip a wait because an outer run holds a slot. A unit
 # session carries the path of its own state file, and the orchestrator account sets
 # the context limits of a unit; either would point a test at a real unit's file or
-# at other limits.
+# at other limits. A session that the orchestrator's supervisor loop started carries
+# the name of its project, and the Stop hook then checks that session's waits, so a
+# test run inside it would see a check that its fixture did not set up.
 UNSET = {"CI", "LINT_TERMS", "JIG_ROOT", "JIG_GITHUB_API", "JIG_SSH", "JIG_LOCK_DIR",
-         "JIG_UPGRADE_REPO",
+         "JIG_UPGRADE_REPO", "JIG_ORCH_PROJECT",
          "JIG_START_SETTLE", "JIG_SRV", "JIG_HOST", "JIGSHOT_CMD", "JIGSHOT_DIR",
          "JIG_WAIT_POLL", "JIG_WAIT_QUIET", "JIG_BATCH_DIR", "JIG_BATCH_CLOSE_DELAY",
          "JIG_UNIT_STATE", "JIG_UNIT_CTX_SOFT", "JIG_UNIT_CTX_HARD",
