@@ -409,12 +409,15 @@ class StartPreconditionTest(StartCase):
                 self.ok(["git", "-C", self.seed, "push", "-q", "origin", tag])
                 self.prompt.write_text(original.replace("Spec tag: spec-p0.",
                                                         f"Spec tag: {tag}."), encoding="utf-8")
-                self.assert_refused(self.start(), "tag")
+                # The check of the prompt's form, which runs first, refuses it.
+                result = self.start()
+                self.assert_refused(result, "validate")
+                self.assertIn(f"the spec tag {tag} on the ROLE line is not", result.stderr)
 
     def test_start_refuses_an_impl_tag_with_a_capital_or_a_second_letter(self):
         # Each tag is on origin, so that only its form can refuse it. Without the check
         # of each word that starts like a phase tag, the start would skip the word and
-        # go ahead.
+        # go ahead. The check of the prompt's form, which runs first, refuses it.
         original = self.prompt.read_text(encoding="utf-8")
         for tag in ("impl-p0B", "impl-p0bb"):
             with self.subTest(tag=tag):
@@ -424,7 +427,7 @@ class StartPreconditionTest(StartCase):
                                                         f"Spec tag: spec-p0, {tag}."),
                                        encoding="utf-8")
                 result = self.start()
-                self.assert_refused(result, "tag")
+                self.assert_refused(result, "validate")
                 self.assertIn(f"the tag {tag} on the ROLE line is not", result.stderr)
 
     def test_start_checks_an_impl_tag_of_a_letter_phase_on_origin(self):
@@ -450,7 +453,8 @@ class StartPreconditionTest(StartCase):
 
     def test_start_refuses_a_version_line_tag_of_a_bad_form(self):
         # Each tag is on origin, so that only its form can refuse it; without the form
-        # check, the start would read spec-1.2 out of either and go ahead.
+        # check, the start would read spec-1.2 out of either and go ahead. The check of
+        # the prompt's form, which runs first, refuses it.
         self.ok(["git", "-C", self.seed, "tag", "spec-1.2"])
         self.ok(["git", "-C", self.seed, "push", "-q", "origin", "spec-1.2"])
         original = self.prompt.read_text(encoding="utf-8")
@@ -461,8 +465,72 @@ class StartPreconditionTest(StartCase):
                 self.prompt.write_text(original.replace("Spec tag: spec-p0.",
                                                         f"Spec tag: {tag}."), encoding="utf-8")
                 result = self.start()
-                self.assert_refused(result, "tag")
+                self.assert_refused(result, "validate")
                 self.assertIn(f"the spec tag {tag} on the ROLE line is not", result.stderr)
+
+    def test_start_and_validate_refuse_each_bad_tag_word_with_the_same_line(self):
+        # Each word stands on the ROLE line of the good prompt, after "Spec tag:" or
+        # beside the spec tag, and is on origin, so that only its form can refuse it.
+        # jig validate prompt gives one failure line for it, and jig start is refused
+        # with that same line, which carries the refusal text of the word's form.
+        original = self.prompt.read_text(encoding="utf-8")
+        spec_forms = "spec-pN, spec-p<N>r<M>, spec-pNx, spec-pNxrM, spec-X.Y or spec-X.YrM"
+        phase_forms = "spec-pN, spec-p<N>r<M>, impl-pN, spec-pNx, spec-pNxrM or impl-pNx"
+        cases = [(f"Spec tag: {tag}.", f"the spec tag {tag} on the ROLE line is not "
+                  f"{spec_forms}") for tag in ("spec-p0B", "spec-p0bb", "spec-1.2.3")]
+        cases += [(f"Spec tag: spec-p0, {tag}.", f"the tag {tag} on the ROLE line is not "
+                   f"{phase_forms}") for tag in ("impl-p0B", "spec-p0rN", "impl-p0x1")]
+        for words, refusal in cases:
+            with self.subTest(words=words):
+                tag = words.split()[-1].rstrip(".")
+                self.ok(["git", "-C", self.seed, "tag", tag])
+                self.ok(["git", "-C", self.seed, "push", "-q", "origin", tag])
+                self.prompt.write_text(original.replace("Spec tag: spec-p0.", words),
+                                       encoding="utf-8")
+                checked = run([ROOT / "libexec" / "jig-validate", "prompt", self.prompt],
+                              env=self.base_env())
+                self.assertEqual(checked.returncode, 1, checked.stderr)
+                # The fixture project's profile has no clean room value, and the line
+                # that says so is not a failure.
+                failures = [line for line in checked.stderr.splitlines()
+                            if line.startswith("jig validate: ")]
+                self.assertEqual(failures, [f"jig validate: {self.prompt}: line 8: {refusal}"])
+                result = self.start()
+                self.assert_refused(result, "validate")
+                self.assertIn(failures[0], result.stderr)
+
+    def test_start_refuses_the_role_line_with_a_placeholder_for_the_newest_tag(self):
+        # The ROLE line names a tag and then, in words, a newer one with the letter N
+        # for its revision. The placeholder has no tag form, so the start is refused
+        # before it reads origin.
+        self.replace_in_prompt(
+            "Spec tag: spec-p0.",
+            "Spec tag: spec-p0, or the newest spec-p0rN tag on origin when it is newer.")
+        result = self.start()
+        self.assert_refused(result, "validate")
+        self.assertIn("the tag spec-p0rN on the ROLE line is not spec-pN, spec-p<N>r<M>, "
+                      "impl-pN, spec-pNx, spec-pNxrM or impl-pNx", result.stderr)
+
+    def test_start_accepts_each_tag_form_on_the_role_line(self):
+        # Every phase form stands beside the spec tag on the ROLE line, and every spec
+        # form after "Spec tag:" in turn, each tag on origin. Each start goes ahead.
+        phase_tags = ("spec-p0r1", "impl-p0", "spec-p0b", "spec-p0br1", "impl-p0b")
+        spec_tags = ("spec-p0", "spec-p0r1", "spec-p0b", "spec-p0br1", "spec-1.2",
+                     "spec-1.2r1")
+        for tag in dict.fromkeys(phase_tags + spec_tags):
+            if tag != "spec-p0":
+                self.ok(["git", "-C", self.seed, "tag", tag])
+                self.ok(["git", "-C", self.seed, "push", "-q", "origin", tag])
+        original = self.prompt.read_text(encoding="utf-8")
+        for tag in spec_tags:
+            with self.subTest(tag=tag):
+                self.prompt.write_text(original.replace(
+                    "Spec tag: spec-p0.", f"Spec tag: {tag}, beside {', '.join(phase_tags)}."),
+                    encoding="utf-8")
+                result = self.start()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.tmux("kill-session", "-t", f"={SESSION}").returncode, 0)
+                self.lock().unlink()
 
     def test_start_refuses_a_revision_tag_on_the_role_line_missing_on_origin(self):
         self.replace_in_prompt("Spec tag: spec-p0.", "Spec tag: spec-p0, spec-p0r3.")

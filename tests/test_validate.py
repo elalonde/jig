@@ -457,6 +457,53 @@ class ValidatePromptTest(ValidateCase):
                     "  Commit message standard. Spec tag: spec-p0. Read the Spec",
                     following))
 
+    def test_validate_prompt_refuses_a_placeholder_for_the_newest_tag(self):
+        # The ROLE line names a tag and then, in words, a newer one with the letter N
+        # for its revision. jig start refuses that placeholder, so this check fails the
+        # prompt too, with one line that names it and the forms it lacks.
+        lines = self.assert_invalid("prompt", self.role_prompt(
+            "  Commit message standard. Spec tag: spec-p4r14, or the newest spec-p4rN",
+            "  tag on origin when it is newer. Prohibited sources: none."))
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].endswith(
+            ": line 8: the tag spec-p4rN on the ROLE line is not spec-pN, spec-p<N>r<M>, "
+            "impl-pN, spec-pNx, spec-pNxrM or impl-pNx"), lines)
+
+    def test_validate_prompt_refuses_each_tag_word_of_a_bad_form_with_one_line(self):
+        # A bad word after "Spec tag:" is named once, as a spec tag, though it also
+        # starts like a phase tag; a bad word elsewhere in the section is named as a
+        # phase tag on the line that holds it. A full stop after a word is not part
+        # of it.
+        spec_forms = "spec-pN, spec-p<N>r<M>, spec-pNx, spec-pNxrM, spec-X.Y or spec-X.YrM"
+        phase_forms = "spec-pN, spec-p<N>r<M>, impl-pN, spec-pNx, spec-pNxrM or impl-pNx"
+        for tag in ("spec-p0B", "spec-p0bb", "spec-p0r2x", "spec-p0r2-1", "spec-1.2.3",
+                    "spec-1.2r1.4", "spec-x"):
+            with self.subTest(tag=tag):
+                lines = self.assert_invalid("prompt", self.role_prompt(
+                    f"  Commit message standard. Spec tag: {tag}."))
+                self.assertEqual(len(lines), 1, lines)
+                self.assertTrue(lines[0].endswith(
+                    f": line 8: the spec tag {tag} on the ROLE line is not {spec_forms}"),
+                    lines)
+        for tag in ("impl-p0B", "impl-p0bb", "impl-p0r1", "spec-p0rN", "spec-p0x1"):
+            with self.subTest(tag=tag):
+                lines = self.assert_invalid("prompt", self.role_prompt(
+                    "  Commit message standard. Spec tag: spec-p0.",
+                    f"  Phase close: {tag}."))
+                self.assertEqual(len(lines), 1, lines)
+                self.assertTrue(lines[0].endswith(
+                    f": line 9: the tag {tag} on the ROLE line is not {phase_forms}"), lines)
+
+    def test_validate_prompt_accepts_each_tag_form_in_the_role_section(self):
+        # Every spec form after "Spec tag:", with every phase form beside it, each
+        # once followed by a full stop.
+        phase_tags = "spec-p3, spec-p3r25, impl-p3, spec-p3b, spec-p3br2 and impl-p3b."
+        for tag in ("spec-p3", "spec-p3r25", "spec-p3b", "spec-p3br2", "spec-1.2",
+                    "spec-12.30r10"):
+            with self.subTest(tag=tag):
+                self.assert_valid("prompt", self.role_prompt(
+                    f"  Commit message standard. Spec tag: {tag}. Also {phase_tags}"))
+
     def test_validate_prompt_accepts_a_specwriter_prompt_without_the_comment_standard(self):
         first, blocks, last = prompt_parts()
         first = "# demo  paste into: jig-spec-demo (specwriter, ~/ws/src/jig-dev)"

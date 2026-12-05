@@ -33,6 +33,12 @@ The words "Spec tag:" in the ROLE section stand on one line, because jig start r
 the approved tag only from such a line; a ROLE section that ends one line with "Spec"
 and starts the next with "tag:" is refused (see lib/jig_spec_tag.py).
 
+Each word of the ROLE section that starts like an approval tag has a tag form: the
+word after "Spec tag:" a spec form, and every word that starts with spec-p or impl-p
+and a digit a phase form. A word that fails gets one line with the refusal text of jig
+start, from the same code in lib/jig_spec_tag.py. Whether the tag is on origin is left
+to jig start.
+
 The SESSION ECONOMY section holds the words "jig ctx": a unit runs that command after
 each step to learn its own context size, and a prompt that does not say so is refused.
 """
@@ -202,6 +208,21 @@ def split_tag_failures(lines):
             f"write 'Spec tag:' on one line"]
 
 
+def tag_form_failures(lines):
+    """Refuse each word of the ROLE section that looks like an approval tag but has no
+    tag form, with one line per word and the refusal text of jig start.
+
+    Without it, a prompt that names a placeholder such as spec-p4rN passes here and is
+    refused only when jig start runs it, which stops a batch after its first unit.
+    Whether the tag exists on origin is checked by jig start alone.
+    """
+    number, text = section_text(lines, "ROLE")
+    if number is None:
+        return []
+    return [f"line {number + index}: {failure}"
+            for index, failure in jig_spec_tag.form_failures(text)]
+
+
 def economy_failures(lines):
     """Refuse a SESSION ECONOMY section that does not tell the unit to run jig ctx.
 
@@ -338,6 +359,7 @@ def prompt_failures(lines):
     failures += read_failures(lines, clean_room_on(lines))
     failures += implementer_section_failures(lines)
     failures += split_tag_failures(lines)
+    failures += tag_form_failures(lines)
     failures += economy_failures(lines)
     failures += last_line_failures(max(len(lines), 1), last, first_id)
     return failures
