@@ -54,6 +54,14 @@ To kill the group, at the cap or at a signal, this sends SIGTERM to it and waits
 no process of the group is left, up to 30 seconds, and only then sends SIGKILL to what
 is left. A check that cleans up at SIGTERM thus gets to finish its cleanup, also in a
 child of the shell that runs the command, which ends at once.
+
+The cap and the grace count only the time in which the host ran. While the command
+runs, this reads the clock at least once a second, and a step of more than 30 seconds
+between two reads is a stop of the host, which does not count: the guest that runs the
+accounts can be stopped for hours, and its clocks jump over the stop at the resume.
+Each stop prints "jig run-check: the host did not run for <N> s" on stderr, and the
+same line goes into the output, before the wait and wall lines. The wall line keeps
+the whole time, stops included.
 """
 
 import os
@@ -86,6 +94,17 @@ TIMED_OUT = 124
 GRACE_SECONDS = 30
 # How often the wait after SIGTERM looks whether a process of the group is left.
 POLL_SECONDS = 0.05
+# How often the run of a command reads the clock to count its cap: at least once a
+# second, so that a step of more than FREEZE_SECONDS can only be a stop of the host.
+TICK_SECONDS = 0.5
+# A step of more than this between two reads of the clock means that the host did not
+# run. The guest that runs the accounts can be stopped for hours, and its clocks jump
+# forward over the stop when it resumes; counted, that jump would end at once a check
+# that ran for a few minutes. A busy host delays a read by some seconds, not by this
+# much, so a shorter step counts in full.
+FREEZE_SECONDS = 30
+# The clock that the cap, the grace and the wall time count on; tests step their own.
+clock = time.monotonic
 # The process table that group_runs reads; tests point it at a fixture folder.
 PROC = pathlib.Path("/proc")
 SRV_ROOT = "/srv/jig"
@@ -147,28 +166,66 @@ def read_row(repo, name):
     return None
 
 
+class Ran:
+    """Count the seconds in which the host ran, from one read of the clock to the next.
+
+    A step longer than FREEZE_SECONDS is a stop of the host: it does not count, and its
+    line goes to stderr at once and into freezes, for the output file.
+    """
+
+    def __init__(self):
+        self.last = clock()
+        self.seconds = 0.0
+        self.freezes = []
+
+    def step(self):
+        """Read the clock, count the step since the last read, and return the sum."""
+        now = clock()
+        step, self.last = now - self.last, now
+        if step > FREEZE_SECONDS:
+            line = f"the host did not run for {round(step)} s"
+            self.freezes.append(line)
+            say(line)
+        else:
+            self.seconds += step
+        return self.seconds
+
+
 def run(command, repo, output, cap, env=None):
-    """Run the command in its own process group; return its exit code and wall seconds."""
-    started = time.monotonic()
+    """Run the command in its own process group.
+
+    Return its exit code, the wall seconds, and the line of each stop of the host. The
+    cap counts only the time in which the host ran, so that a check is not ended at
+    the resume after a stop; a command that hangs while the host runs still ends at
+    its cap.
+    """
+    started = clock()
     with open(output, "wb") as stream:
         process = subprocess.Popen(["sh", "-c", command], cwd=repo, stdin=subprocess.DEVNULL,
                                    stdout=stream, stderr=subprocess.STDOUT, env=env,
                                    start_new_session=True)
+        ran = Ran()
         try:
-            code = process.wait(timeout=cap)
-        except subprocess.TimeoutExpired:
-            # The group holds every process the command started, so none outlives the cap
-            # and keeps writing to the output or holding a lock.
-            ignore_stop_signals()
-            kill_group(process)
-            code = TIMED_OUT
+            while True:
+                try:
+                    code = process.wait(timeout=TICK_SECONDS)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if ran.step() >= cap:
+                    # The group holds every process the command started, so none
+                    # outlives the cap and keeps writing to the output or holding a lock.
+                    ignore_stop_signals()
+                    kill_group(process, ran)
+                    code = TIMED_OUT
+                    break
         except Stopped:
             ignore_stop_signals()
-            kill_group(process)
+            kill_group(process, ran)
             raise
-    wall = time.monotonic() - started
+    wall = clock() - started
     # A signal shows as a negative code; the shell's 128 + signal is what a reader expects.
-    return (128 - code if code < 0 else code), wall
+    return (128 - code if code < 0 else code), wall, ran.freezes
 
 
 def group_runs(group):
@@ -203,24 +260,29 @@ def group_runs(group):
     return False
 
 
-def kill_group(process):
+def kill_group(process, ran=None):
     """Stop the command's process group: SIGTERM, then SIGKILL to what is left.
 
     The wait after SIGTERM lasts until no process of the group is left, not only until
     the shell at its head is gone: sh -c ends at once at SIGTERM while a child of it
-    still runs its cleanup, and a SIGKILL at that point would cut the cleanup off.
+    still runs its cleanup, and a SIGKILL at that point would cut the cleanup off. The
+    grace counts only the time in which the host ran, as the cap does, on the counter
+    of the run when there is one, so that its stops reach the output too.
     """
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
-    deadline = time.monotonic() + GRACE_SECONDS
+    if ran is None:
+        ran = Ran()
+    begun = ran.seconds
     while True:
         # Reap the shell once it ends, so that it no longer counts as a member.
         process.poll()
-        if not group_runs(process.pid) or time.monotonic() >= deadline:
+        if not group_runs(process.pid) or ran.seconds - begun >= GRACE_SECONDS:
             break
         time.sleep(POLL_SECONDS)
+        ran.step()
     # A process that ignored SIGTERM, or one still cleaning up when the grace ended,
     # ends here.
     try:
@@ -230,14 +292,20 @@ def kill_group(process):
     process.wait()
 
 
-def add_wall_line(output, wall, waited=None):
-    """End the output with the wall time, after the wait for a slot when there was one."""
+def add_wall_line(output, wall, waited=None, freezes=()):
+    """End the output with the wall time.
+
+    Before it come the line of each stop of the host, so that a reader knows the cap
+    did not stop a hang, and the wait for a slot when there was one.
+    """
     with open(output, "rb+") as stream:
         stream.seek(0, os.SEEK_END)
         if stream.tell() > 0:
             stream.seek(-1, os.SEEK_END)
             if stream.read(1) != b"\n":
                 stream.write(b"\n")
+        for line in freezes:
+            stream.write(f"jig run-check: {line}\n".encode())
         if waited is not None:
             stream.write(f"wait: {round(waited)}s\n".encode())
         stream.write(f"wall: {round(wall)}s\n".encode())
@@ -328,10 +396,10 @@ def run_check(project, name, words):
         except OSError:
             pass
 
-    code, wall = run(command, repo, output, cap, env)
+    code, wall, freezes = run(command, repo, output, cap, env)
     if slot is not None:
         slot.release()
-    add_wall_line(output, wall, waited)
+    add_wall_line(output, wall, waited, freezes)
     write_exit(exit_file, code)
     print(f"jig run-check: {name} exited {code} in {round(wall)}s; output in {output}")
     if copy is None:

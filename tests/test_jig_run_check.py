@@ -1,5 +1,7 @@
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import os
 import pathlib
 import pwd
@@ -163,6 +165,20 @@ class KillGroupTest(TempTestCase):
             time.sleep(0.05)
         self.assertFalse(runs(child), "the child that ignored SIGTERM still runs")
 
+    def test_a_stop_of_the_host_in_the_grace_does_not_cut_the_cleanup_off(self):
+        # The grace is 1 s, and the first step after SIGTERM is a jump of 31 s; then
+        # each read moves the fixture clock by 0.02 s. The child's cleanup of half a
+        # second must still finish, and the jump is named.
+        self.module.GRACE_SECONDS = 1
+        self.module.clock = SteppedClock(0.02, 2, 31.0)
+        process, _ = self.start("clean")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.kill(process)
+        self.assertEqual(self.done.read_text(encoding="utf-8") if self.done.exists() else None,
+                         "cleaned")
+        self.assertIn(FREEZE_LINE, stderr.getvalue())
+
     def test_a_group_that_ends_at_sigterm_is_not_kept_waiting_for_the_grace(self):
         # Every process of the group dies at SIGTERM, so the kill returns at once and
         # does not sit out the grace, here a long one.
@@ -171,6 +187,90 @@ class KillGroupTest(TempTestCase):
         took = self.kill(process)
         self.assertLess(took, 2)
         self.assertFalse(runs(child))
+
+
+class SteppedClock:
+    """A clock for the code under test: each read moves it by a set step.
+
+    One read, the one numbered jump_at, moves it by jump instead, as the clock of a guest
+    jumps over a stop of the host at the resume. That read creates the file mark when
+    the test names one, so that a command can wait until the jump has been read.
+    """
+
+    def __init__(self, step, jump_at=None, jump=0.0, mark=None):
+        self.step, self.jump_at, self.jump, self.mark = step, jump_at, jump, mark
+        self.now = 1000.0
+        self.reads = 0
+
+    def __call__(self):
+        self.reads += 1
+        if self.reads == self.jump_at:
+            self.now += self.jump
+            if self.mark is not None:
+                self.mark.write_text("jumped\n", encoding="utf-8")
+        else:
+            self.now += self.step
+        return self.now
+
+
+# The first read of the clock is the start of the wall time, the second the start of
+# the count, so the third is the first step that counts toward the cap.
+FIRST_STEP = 3
+FREEZE_LINE = "jig run-check: the host did not run for 31 s"
+
+
+class FreezeTest(TempTestCase):
+    """The cap counts only the time in which the host ran, read by a fixture clock."""
+
+    def setUp(self):
+        super().setUp()
+        self.module = load_run_check()
+        # Fast reads, so that a cap of 10 fixture seconds takes well under a second.
+        self.module.TICK_SECONDS = 0.02
+        self.output = self.tmp / "out.txt"
+        self.mark = self.tmp / "jumped"
+        # A stop at the cap ignores SIGTERM in this process, and every child that later
+        # tests start would inherit that, so the handlers are put back after each test.
+        for signum in self.module.STOP_SIGNALS:
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
+
+    def run_command(self, command, clock, cap=10):
+        """Run the command as jig run-check does; return the code, the stderr and the output."""
+        self.module.clock = clock
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code, wall, freezes = self.module.run(command, self.tmp, self.output, cap)
+        self.module.add_wall_line(self.output, wall, None, freezes)
+        return code, stderr.getvalue(), self.output.read_text(encoding="utf-8")
+
+    def test_a_step_of_31_s_does_not_stop_the_command_and_is_named(self):
+        # Under a cap of 10 s, the first step is 31 s and every other step is 0. The
+        # command ends once the jump has been read; the jump must not end it, and the
+        # line must name it on stderr and in the output, before the wall line.
+        clock = SteppedClock(0.0, FIRST_STEP, 31.0, self.mark)
+        command = f"while [ ! -e {shlex.quote(str(self.mark))} ]; do sleep 0.01; done; " \
+                  "echo done"
+        code, stderr, output = self.run_command(command, clock)
+        self.assertEqual(code, 0, output)
+        self.assertIn(FREEZE_LINE, stderr)
+        self.assertEqual(output.splitlines()[-3:], ["done", FREEZE_LINE, "wall: 31s"])
+
+    def test_a_step_of_30_s_counts_toward_the_cap(self):
+        # A step of exactly 30 s is a busy host, not a stop: under a cap of 10 s, it
+        # ends a command that would run for 5 s more, with the code of a time cap.
+        clock = SteppedClock(0.0, FIRST_STEP, 30.0)
+        code, stderr, output = self.run_command("sleep 5", clock)
+        self.assertEqual(code, self.module.TIMED_OUT, output)
+        self.assertNotIn("did not run", stderr + output)
+
+    def test_a_command_with_no_stop_of_the_host_ends_at_its_cap(self):
+        # Every step is 1 s, so the tenth step reaches the cap of 10 s and the command,
+        # which would sleep for 30 s, is stopped with the code of a time cap.
+        began = time.monotonic()
+        code, stderr, output = self.run_command("sleep 30", SteppedClock(1.0))
+        self.assertEqual(code, self.module.TIMED_OUT, output)
+        self.assertLess(time.monotonic() - began, 20)
+        self.assertNotIn("did not run", stderr + output)
 
 
 class GroupRunsProcTest(TempTestCase):
