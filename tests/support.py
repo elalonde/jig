@@ -251,8 +251,13 @@ def group_members(group):
 class TempTestCase(unittest.TestCase):
     """A test with a private directory and a HOME of its own inside it."""
 
+    # The folder that holds the private directory, or None for TMPDIR. A test whose
+    # fixture paths must stay short sets a short folder here, because TMPDIR can be a
+    # deep scratch folder.
+    TEMP_ROOT = None
+
     def setUp(self):
-        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="jig-test."))
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="jig-test.", dir=self.TEMP_ROOT))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.home = self.tmp / "home"
         self.home.mkdir()

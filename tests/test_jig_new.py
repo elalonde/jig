@@ -141,6 +141,13 @@ def as_template_row(row):
 class JigNewCase(TempTestCase):
     """The fixture layout of jig new: a srv root, an ssh double and fixture accounts."""
 
+    # jig new refuses a line of 75 characters or more in the block it prints, and the
+    # block holds the line ORCH_HOME=<home>. A clean-clone build of a release sets
+    # TMPDIR to a deep scratch folder, where that line of a fixture home would be too
+    # long and the tests would fail for a reason outside jig new, so the fixture lives
+    # under /tmp, whose path stays short wherever the tests run.
+    TEMP_ROOT = "/tmp"
+
     def setUp(self):
         super().setUp()
         self.srv = self.tmp / "srv"
@@ -191,21 +198,7 @@ class JigNewCase(TempTestCase):
                 found[path] = (info.st_mode, info.st_mtime_ns, content)
         return found
 
-    def skip_when_the_home_is_too_long(self):
-        """Skip a test whose jig new run would refuse this fixture's home path.
-
-        jig new refuses a block line of 75 characters or more, and its block has the
-        line ORCH_HOME=<home>. The fixture's home is a folder under TMPDIR, so a deep
-        TMPDIR, such as the scratch folder of a release's clean-clone proof, makes the
-        line too long and every such test fails for a reason that is not in jig new.
-        The home of a real account is a short path.
-        """
-        if len(f"ORCH_HOME={self.home}") >= 75:
-            self.skipTest("the fixture home under TMPDIR is too long for a line of the "
-                          "block of jig new")
-
     def made(self):
-        self.skip_when_the_home_is_too_long()
         result = self.new(PROJECT)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
