@@ -5,6 +5,92 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.16
+
+What changed: the time caps of jig count only the time that the host ran.
+When the guest that runs the accounts is stopped, its clock jumps over the
+stop at the resume, so up to 0.10.15 a check that had worked for a minute
+could end at once with the code of its time cap. `jig run-check` reads its
+clock every 0.5 s and takes a step of more than 30 s for a stop of the
+host: the step counts neither toward the cap of the row nor toward the
+grace before a kill, and each stop writes one line, `jig run-check: the
+host did not run for <N> s`, on stderr and into the output of the check.
+jig's hooks count the cap of the term check the same way, with the line
+`jig pre-commit hook: the host did not run for <N> s` (or `jig commit-msg
+hook: ...`).
+
+A stop of the host no longer counts toward the timeout of `jig wait`
+either. A step of more than 3 polls between two polls is such a stop: `jig
+wait` adds it to the file `<lock>.freeze` beside the lock of the unit,
+prints `the host did not run for <N> s` with the new time of the timeout,
+and moves the timeout later by the union of the stops in that file, so
+that a wait that starts after the stop keeps the move, and a stop that two
+waits saw counts once. A freeze file that does not parse moves nothing,
+and each wait says so once. After a stop, the 2 minutes of the ends at
+codes 6, 8, 9 and 10 count again from the first poll after it. `jig orch`
+adds the same union to the time after which it takes a running unit for
+dead, so that a unit that runs on after a long stop of the host is not
+reported as stalled.
+
+`jig validate prompt` checks each tag word of the ROLE section with the
+code of `jig start`, and prints one line `line <N>: <text>` for each bad
+word, with the refusal text of `jig start`. A prompt that `jig validate
+prompt` passes is no longer refused by `jig start` for its tag. `jig
+start`, which runs `jig validate prompt` first, now refuses a bad tag word
+at that check, with the same text as before.
+
+The tests of `jig new`, skipped in 0.10.15 when their fixture home was too
+long, run again: they make their fixture home under `/tmp`, whatever
+`TMPDIR` holds, so the line `ORCH_HOME=<home>` of their block stays short.
+The tests clear `JIG_ORCH_PROJECT` from their environment, so that a test
+run inside an orchestrator session behaves as any other run.
+`tools/run-mutants` gives each test module 900 s, not 300 s.
+
+Files and formats: changed files: `libexec/jig-run-check`,
+`hooks/pre-commit`, `libexec/jig-wait`, `libexec/jig-orch`,
+`libexec/jig-validate`, `libexec/jig-start`, `lib/jig_spec_tag.py`,
+`tools/run-mutants`, `tests/support.py`, and the tests of these tools,
+with `tests/test_jig_new.py` and `tests/test_jig_new_existing.py` for the
+end of the skip. New file: `lib/jig_freeze.py`, which reads the freeze
+file. New state file: `<lock>.freeze` beside the lock of a unit in the
+review directory of the project, one line for each stop of the host that
+a wait saw in the current start of the unit. New output lines: `the host
+did not run for <N> s` of `jig run-check`, of jig's hooks and of `jig
+wait`, and `line <N>: <text>` of `jig validate prompt` for each bad tag
+word. The ledger, the trace and the files of a project are unchanged.
+
+Migration: a host and its projects move from 0.10.15 to 0.10.16 in this
+order.
+
+1. At a batch boundary, as the orchestrator account, run `jig upgrade
+   0.10.16` once for the host, then `jig upgrade <project> 0.10.16`, and
+   tell the orchestrator of each other running project, which runs `jig
+   upgrade <project> 0.10.16` at a batch boundary of its own project.
+2. No project changes a file of its `-dev` repo or of its product for this
+   version.
+3. The new caps act on what starts after the upgrade: a check that a unit
+   starts after the upgrade runs the new `jig run-check`, and each `jig
+   start` after the upgrade installs the new hooks in the product clones
+   that it uses. A watcher or a `jig batch` that starts after the upgrade
+   runs the new `jig wait`; a wait that runs at the upgrade keeps the old
+   code until it ends.
+4. `jig orch` changed too: its check of a running unit now adds the time
+   that the host did not run. A running loop keeps the code of its start,
+   so each project, after its upgrade and at a batch boundary, runs `jig
+   orch <project> stop` and then `jig orch <project> start`.
+5. A project that keeps a rule of its own for a check that a time cap
+   ended after a stop of the host can drop that rule after its upgrade,
+   because the cap now counts only the time that the host ran, and the
+   output of the check names each stop.
+
+Requested by: another project, 2026-12-04, for the time caps, the timeout
+of `jig wait` and the unit state of `jig orch` over a stop of the host;
+another project, 2026-12-04, for the tag check of `jig validate prompt`.
+The end of the skip of the `jig new` tests, the clean test environment and
+the time limit of `tools/run-mutants` come from jig's own review.
+
+Units: 0 minor, 3 patch, 7 none
+
 ## 0.10.15
 
 What changed: jig now acts when an orchestrator session is deaf, that is, at
