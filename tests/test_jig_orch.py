@@ -1961,6 +1961,10 @@ SLOW_RUNNER_SECONDS = 30
 # Then it exits with the code in wait-exit-<ID> in HOME once that file exists, which a
 # test can write at the moment it wants, or after a minute, so that a child that a
 # failed test leaves behind still ends.
+# Stands in for a running jig batch: its name in the arguments of the process is what
+# makes it one. It only sleeps, and a test ends it when the batch should end.
+BATCH_DOUBLE = "#!/usr/bin/env python3\nimport time\ntime.sleep(600)\n"
+
 WAIT_DOUBLE = """#!/bin/bash
 echo "$@" > "$HOME/wait-args-$2"
 echo "jig wait: watching $2"
@@ -1984,6 +1988,9 @@ class TestNextEvent(TempTestCase):
         self.wait = self.tmp / "jig-wait"
         self.wait.write_text(WAIT_DOUBLE, encoding="utf-8")
         self.wait.chmod(0o755)
+        # The account files of running batches, so that no test reads those of the host.
+        self.batches = self.tmp / "batches"
+        self.batches.mkdir()
 
     def append(self, *lines):
         with open(self.path, "a", encoding="utf-8") as stream:
@@ -1992,7 +1999,8 @@ class TestNextEvent(TempTestCase):
     def start(self, *unit):
         """Start the watcher with its output on pipes; the cleanup ends it."""
         watcher = subprocess.Popen([str(ORCH), PROJECT, "events", "--next", *unit],
-                                   env=self.env(JIG_ORCH_WAIT=str(self.wait)),
+                                   env=self.env(JIG_ORCH_WAIT=str(self.wait),
+                                                JIG_BATCH_DIR=str(self.batches)),
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
         def end():
@@ -2201,6 +2209,138 @@ class TestNextEvent(TempTestCase):
                     watcher.terminate()
                     self.assertEqual(self.finished(watcher), [])
                 self.assert_gone(pid)
+
+    def run_batch(self, *units, text=None):
+        """Start a fake jig batch with a batch file of the given row IDs, and its account
+        file, which names the batch file by a path relative to the folder the batch runs
+        in. Return the process; the cleanup ends it."""
+        folder = self.tmp / "batch-run"
+        folder.mkdir(exist_ok=True)
+        rows = "".join(f"{unit}\t~/ws/prompts/{PROJECT}/{unit}.md\t30\t-\n" for unit in units)
+        (folder / "rows.tsv").write_text(rows if text is None else text, encoding="utf-8")
+        script = self.tmp / "bin" / "jig-batch"
+        script.parent.mkdir(exist_ok=True)
+        script.write_text(BATCH_DOUBLE, encoding="utf-8")
+        script.chmod(0o755)
+        batch = subprocess.Popen([str(script)], cwd=folder)
+
+        def end():
+            if batch.poll() is None:
+                batch.kill()
+                batch.wait()
+
+        self.addCleanup(end)
+        (self.batches / f"{PROJECT}-implementer").write_text(f"{batch.pid} rows.tsv\n",
+                                                            encoding="utf-8")
+        return batch
+
+    def test_an_ok_report_of_a_batch_row_is_held_until_a_report_that_is_not_ok(self):
+        # The OK report of a row needs no step, so the watcher runs on with the mark
+        # before it; the clock tick before it moves the mark once the watcher has read
+        # the line. The NEEDS SPEC report of the next row ends it: both lines come out,
+        # in the order of the file, and the mark is after both.
+        self.run_batch("u1", "u2")
+        self.append("start s1")
+        watcher = self.start()
+        self.append("hourly update", "report: u1 OK")
+        self.mark_is("2\n")
+        self.assert_still_waiting(watcher)
+        self.assertEqual(self.mark.read_text(encoding="utf-8"), "2\n")
+        self.append("report: u2 NEEDS SPEC: IQ-1")
+        self.assertEqual(self.finished(watcher), ["report: u1 OK",
+                                                  "report: u2 NEEDS SPEC: IQ-1"])
+        self.assertEqual(self.mark.read_text(encoding="utf-8"), "4\n")
+
+    def test_the_end_line_of_the_batch_comes_out_with_the_held_line(self):
+        # An OK report with a note is held as well; the end line of the batch then
+        # ends the watcher with it. A clock tick between them is left out, as always.
+        self.run_batch("u1")
+        self.append("start s1")
+        watcher = self.start()
+        self.append("report: u1 OK: one test skipped", "hourly update")
+        self.assert_still_waiting(watcher)
+        self.append("batch: rows.tsv ended: 0")
+        self.assertEqual(self.finished(watcher), ["report: u1 OK: one test skipped",
+                                                  "batch: rows.tsv ended: 0"])
+        self.assertEqual(self.mark.read_text(encoding="utf-8"), "4\n")
+
+    def test_a_report_outside_a_running_batch_ends_the_watcher_at_once(self):
+        # Each case gives the line no hold: a unit that is no row of the batch, no
+        # account file at all, an account file whose process is no jig batch, and a
+        # batch file that does not parse.
+        def no_batch():
+            pass
+
+        def other_process():
+            sleeper = subprocess.Popen(["sleep", "600"])
+            self.addCleanup(sleeper.wait)
+            self.addCleanup(sleeper.kill)
+            (self.batches / f"{PROJECT}-implementer").write_text(
+                f"{sleeper.pid} rows.tsv\n", encoding="utf-8")
+
+        cases = (("not a row", lambda: self.run_batch("u2")), ("no batch", no_batch),
+                 ("not a batch", other_process),
+                 ("bad batch file", lambda: self.run_batch(text="u1\tnot a prompt\n")))
+        self.append("start s1")
+        for case, setup in cases:
+            with self.subTest(case=case):
+                for path in self.batches.iterdir():
+                    path.unlink()
+                setup()
+                self.append("report: u1 OK")
+                self.assertEqual(self.finished(self.start()), ["report: u1 OK"])
+
+    def test_a_batch_that_ends_with_no_line_ends_the_watcher_with_the_held_line(self):
+        # The batch is killed and writes no end line: the next look at the held line
+        # finds no running batch, so the line comes out on its own.
+        batch = self.run_batch("u1")
+        self.append("start s1")
+        watcher = self.start()
+        self.append("hourly update", "report: u1 OK")
+        self.mark_is("2\n")
+        self.assert_still_waiting(watcher)
+        batch.kill()
+        batch.wait()
+        self.assertEqual(self.finished(watcher), ["report: u1 OK"])
+        self.assertEqual(self.mark.read_text(encoding="utf-8"), "3\n")
+
+    def test_a_held_line_stays_after_the_mark_when_the_watcher_is_ended(self):
+        # SIGTERM while a line is held prints nothing, and the mark stays before the
+        # line, past the clock tick before it. The next run holds the line again and
+        # prints it with the next line that it does not hold.
+        self.run_batch("u1")
+        self.append("start s1")
+        watcher = self.start()
+        self.append("hourly update", "report: u1 OK")
+        self.mark_is("2\n")
+        watcher.terminate()
+        self.assertEqual(self.finished(watcher), [])
+        self.assertEqual(self.mark.read_text(encoding="utf-8"), "2\n")
+        again = self.start()
+        self.assert_still_waiting(again)
+        self.append("inbox: one")
+        self.assertEqual(self.finished(again), ["report: u1 OK", "inbox: one"])
+        self.assertEqual(self.mark.read_text(encoding="utf-8"), "4\n")
+
+    def test_held_lines_come_before_the_output_of_a_wait_that_ends(self):
+        # A wait that the watcher runs ends with the timeout code while a line is held:
+        # the held line comes first, then the output of the wait, and the mark moves
+        # past the held line. The clock tick before the held line moves the mark when
+        # the watcher has read the line, which tells the test that it holds it.
+        self.run_batch("u1", "u2")
+        self.append("start s1")
+        watcher = self.start("u2")
+        self.child_pid("u2")
+        self.append("hourly update", "report: u1 OK")
+        self.mark_is("2\n")
+        self.assert_still_waiting(watcher)
+        (self.home / "wait-exit-u2").write_text("4\n", encoding="utf-8")
+        self.assertEqual(self.finished(watcher),
+                         ["report: u1 OK", "jig wait: watching u2",
+                          "u2 runs past three times its expected minutes",
+                          "jig wait u2 exit 4: u2 runs past three times its "
+                          "expected minutes"])
+        self.assertEqual(self.mark.read_text(encoding="utf-8"), "3\n")
 
 
 class TestWatcherOfAnEndedSession(OrchTestCase):

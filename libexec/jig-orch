@@ -46,7 +46,13 @@ usage: jig orch <project> start | stop | status | events [--old | --next [<ID>[:
           wait, then "jig wait <ID> exit <code>: <the wait's last line of output>",
           and exits 0; at the report commit it prints nothing for that wait and goes
           on, because the report line of the event file tells the news. Each child
-          keeps its own output. The children end with the command, also at SIGTERM,
+          keeps its own output.
+          It holds a line "report: <ID> OK" (or "OK: <note>") when <ID> is a row of
+          a running jig batch of the project: it goes on, and the mark stays before
+          that line. It prints the held lines, in the order of the file, with the
+          next line that it does not hold, or with the output of a wait that ends
+          other than at the report, or when the batch of a held line no longer
+          runs; a held line stays after the mark when the command ends before. The children end with the command, also at SIGTERM,
           SIGHUP or SIGINT. It also ends, with no line, when its parent process ends
   rollover
           run by the session itself to end its own Claude Code session, so that the
@@ -301,7 +307,9 @@ loop still looks for forks of the old session (60); JIG_ORCH_ACTIVITY the second
 between activity polls (60); JIG_ORCH_TMUX_SECONDS the time limit of each tmux call
 of the loop and of the commands, in seconds (10); JIG_ORCH_STALL_SECONDS the stall
 time in seconds, in place of ORCH_STALL_MINUTES; JIG_ORCH_WAIT the command that events --next runs as
-jig wait, with <project> <ID> as its arguments (jig-wait of this tree).
+jig wait, with <project> <ID> as its arguments (jig-wait of this tree); JIG_BATCH_DIR
+the folder of the account files of running batches, which events --next reads
+(/run/jig/batch).
 
 Activity. Once an activity poll, the loop writes its project's state to orch/activity:
 one line of three fields split by tabs, the state, since and written, the times in
@@ -419,6 +427,13 @@ WHOLE_NUMBER = re.compile(r"[0-9]+")
 HOURLY_LINE = b"hourly update"
 # The exit of jig wait when the unit's report commit is on origin.
 WAIT_REPORT = 0
+# The line that the loop appends for a report commit: the unit ID, then its status.
+REPORT_LINE = re.compile(rb"report: (\S+) (.*)")
+# How often the watcher asks again whether the batch of a held report line still runs,
+# so that a batch killed before it wrote its end line still ends the watcher.
+HOLD_CHECK_SECONDS = 1.0
+# Where each running jig batch keeps one file per account that it uses.
+BATCH_DIR = "/run/jig/batch"
 # How often the watcher looks for new lines, and whether its parent still runs.
 FOLLOW_SECONDS = 0.2
 # The orchestrator's log of its updates in its clone, where the loop also writes idle
@@ -3095,6 +3110,92 @@ class Child:
             self.output.close()
 
 
+_batching = None
+
+
+def batching():
+    """Return jig batch loaded as a module, the first time a report line needs it.
+
+    The watcher reads a batch file and tests a running batch exactly as jig batch does.
+    Most runs of the watcher never meet a report line, so they do not pay for the load.
+    """
+    global _batching
+    if _batching is None:
+        loader = importlib.machinery.SourceFileLoader(
+            "jig_batch", str(pathlib.Path(__file__).resolve().parent / "jig-batch"))
+        module = importlib.util.module_from_spec(
+            importlib.util.spec_from_loader("jig_batch", loader))
+        loader.exec_module(module)
+        _batching = module
+    return _batching
+
+
+def batch_rows(project):
+    """Return the IDs of the rows of every running jig batch of the project.
+
+    A batch runs while one of its account files names a pid that is a running jig
+    batch. Its batch file is read as jig batch reads it, a relative path from the
+    folder that the batch runs in. A batch file that cannot be read or does not parse
+    gives no row, and neither does the batch of another project whose name starts with
+    this one: its rows name prompts of that project, which the reader refuses here.
+    """
+    folder = pathlib.Path(os.environ.get("JIG_BATCH_DIR") or BATCH_DIR)
+    try:
+        names = sorted(entry.name for entry in folder.iterdir()
+                       if entry.name.startswith(f"{project}-"))
+    except OSError:
+        return set()
+    if not names:
+        return set()
+    try:
+        batch = batching()
+    except Exception:
+        # Without the reader no line is held, and each report wakes the session as it
+        # did before lines were held, which loses nothing.
+        return set()
+    rows = set()
+    for name in names:
+        found = batch.running_batch(folder / name)
+        if found is None:
+            continue
+        pid, shown = found
+        try:
+            where = pathlib.Path(os.readlink(f"/proc/{pid}/cwd"))
+        except OSError:
+            continue
+        try:
+            parsed = batch.read_batch(project, where / os.path.expanduser(shown))
+        except batch.Stop:
+            continue
+        rows.update(row.unit for row in parsed)
+    return rows
+
+
+class HeldReports:
+    """Tell which lines events --next holds back instead of ending at them.
+
+    It holds a report line whose status is OK, read as jig batch reads a status, of a
+    row of a running jig batch of the project: jig batch starts the next row itself,
+    so such a report needs no step from the session. The rows are read at most once per
+    look at the event file, and only when such a report line is there.
+    """
+
+    def __init__(self, project):
+        self.project = project
+        self.rows = None
+
+    def holds(self, line):
+        found = REPORT_LINE.fullmatch(line.strip())
+        if not found:
+            return False
+        status = found.group(2).decode("utf-8", "replace").split(":", 1)[0].strip()
+        if status != "OK":
+            return False
+        if self.rows is None:
+            self.rows = batch_rows(self.project)
+        return found.group(1).decode("utf-8", "replace") in self.rows
+
+
 def next_events(project, path, mark_path, out, units, poll=FOLLOW_SECONDS):
     """Wait for the next event after the mark, print it and what came with it, and
     return; with unit IDs, also return when one of their jig waits ends without a
@@ -3104,6 +3205,11 @@ def next_events(project, path, mark_path, out, units, poll=FOLLOW_SECONDS):
     signal cannot fall between them: a line printed with no mark written would be
     printed again by the next run, and a mark written with no line printed would lose
     it.
+
+    An OK report of a row of a running batch is held: the run goes on, and the mark
+    stays before that line. The held lines come out with the next line that is not
+    held, or when the batch of one of them no longer runs. A run that ends while it
+    holds lines leaves them after the mark, so the next run holds them again.
     """
     parent = os.getppid()
     children = []
@@ -3111,13 +3217,19 @@ def next_events(project, path, mark_path, out, units, poll=FOLLOW_SECONDS):
         for unit, minutes in units:
             children.append(Child(project, unit, minutes))
         mark, seen = None, None
+        # The held lines as last read, the length of the file at that read, and when
+        # the run last asked whether their batches still run.
+        holding, read_to, checked = [], 0, 0.0
         while os.getppid() == parent:
             try:
                 state = os.stat(path)
                 stamp = (state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns)
             except FileNotFoundError:
                 stamp = None
-            if mark is None or stamp != seen:
+            # A batch killed before its end line leaves no line to wake the run, so
+            # held lines are tested again on a clock as well.
+            due = holding and time.monotonic() - checked >= HOLD_CHECK_SECONDS
+            if mark is None or stamp != seen or due:
                 lines = complete_lines(path)
                 if mark is None:
                     mark = read_mark(mark_path, lines)
@@ -3126,9 +3238,20 @@ def next_events(project, path, mark_path, out, units, poll=FOLLOW_SECONDS):
                     # its last start line.
                     mark = mark_at_start(lines)
                 seen = stamp
+                checked = time.monotonic()
                 fresh = lines[mark:]
-                if fresh:
-                    shown = [line for line in fresh if line.strip() != HOURLY_LINE]
+                shown = [line for line in fresh if line.strip() != HOURLY_LINE]
+                holding = []
+                reports = HeldReports(project)
+                if shown and all(reports.holds(line) for line in shown):
+                    # Only clock ticks before the first held line may go behind the mark.
+                    first = mark + next(index for index, line in enumerate(fresh)
+                                        if line.strip() != HOURLY_LINE)
+                    if first != mark:
+                        write_whole(mark_path, f"{first}\n")
+                        mark = first
+                    holding, read_to = shown, len(lines)
+                elif fresh:
                     held = signal.pthread_sigmask(signal.SIG_BLOCK, END_SIGNALS)
                     try:
                         emit(out, shown)
@@ -3142,7 +3265,17 @@ def next_events(project, path, mark_path, out, units, poll=FOLLOW_SECONDS):
                 if child.process.poll() is None:
                     continue
                 if child.process.returncode != WAIT_REPORT:
-                    emit(out, child.lines())
+                    if not holding:
+                        emit(out, child.lines())
+                        return DONE
+                    # The held lines came first, so they come out first, and the mark
+                    # moves past them and nothing that was not printed.
+                    held = signal.pthread_sigmask(signal.SIG_BLOCK, END_SIGNALS)
+                    try:
+                        emit(out, holding + child.lines())
+                        write_whole(mark_path, f"{read_to}\n")
+                    finally:
+                        signal.pthread_sigmask(signal.SIG_SETMASK, held)
                     return DONE
                 # The report wakes the session by its own line in the event file.
                 children.remove(child)
