@@ -5,6 +5,94 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.17
+
+What changed: the text that every task loads is shorter. Each task loads
+`CLAUDE.md` and its prompt, and about 1,000 tokens of the common part of
+`CLAUDE.md` were rules that only the orchestrator acts on. The common part
+of the `CLAUDE.md` template of `jig new` now holds only the text that a
+task needs, and that text moves into the part "Unit rules" of the common
+part of the `ORCHESTRATOR.md` template, which the orchestrator loads in
+each session anyway. No rule changes; only the place of the text of a rule
+changes, and no tool check changes.
+
+In the `CLAUDE.md` template: the orchestrator's row of the table of
+accounts and roles is short and points to `impl/orch/ORCHESTRATOR.md`;
+the sentences on the split of the roles before the table are gone; the
+note on reviewers says only that a reviewer is a fresh session that writes
+a findings file. The clean-room rules keep rules 2, 4 and 5 under their old
+numbers, because records cite each rule by its number; rules 1 and 3 are
+the orchestrator's. The three bullets on the context limits, `jig ctx` and
+`OK` are two bullets that say each rule once. The paragraphs after "Comment
+standard" and "Commit message standard" on the ROLE line are gone, because
+`jig validate prompt` holds that rule. "Branches and tags" says that the
+prompt names the line. "Checks" says how a unit runs a check, and the
+vector paragraph and the section "Recompute list" now say that they are
+for a project with a vector set. The tool list names only what a unit
+runs.
+
+In the `ORCHESTRATOR.md` template, part "Unit rules": the full row of the
+orchestrator with the head of the table, the model of a reviewer and the
+account of each review, `BRANCH` and the line of a patch, a minor and a
+major, the columns of `checks.tsv` and `HEAVY_SLOTS`, the command of the
+row `recompute`, the product vector directory, the phase gate without
+`recompute`, the addition of the vector text before the unit that makes
+the first vector set, and the commands of the orchestrator and of Eric.
+
+In the prompt template: SESSION ECONOMY starts "the unit rules of
+CLAUDE.md hold. After each step, run jig ctx and act on its exit code.
+cut -c1-200; the full suite once per product commit, timed." and keeps its
+lines from "Wait on CI" to its end; it no longer repeats the limits, the
+action at each exit code of `jig ctx` or the `STOPPED` rule. The STEPS
+line names "CLAUDE.md, Unit rules" for a refused push and for a report
+that cannot be pushed, in place of their text. `jig validate prompt` still
+refuses a SESSION ECONOMY section without `jig ctx`. The report template
+does not change.
+
+Files and formats: changed files: `templates/new/dev/CLAUDE.md`,
+`templates/new/dev/impl/orch/ORCHESTRATOR.md`, `templates/prompt.md`, and
+their tests in `tests/test_jig_new.py` and `tests/test_validate.py`. No
+tool, no output line and no state file changes. The ledger and the trace
+are unchanged.
+
+Migration: a host and its projects move from 0.10.16 to 0.10.17 in this
+order.
+
+1. At a batch boundary, as the orchestrator account, run `jig upgrade
+   0.10.17` once for the host, then `jig upgrade <project> 0.10.17`, and
+   tell the orchestrator of each other running project, which runs `jig
+   upgrade <project> 0.10.17` at a batch boundary of its own project.
+2. The orchestrator of each running project replaces the common part of
+   its `CLAUDE.md` with the common part of the `CLAUDE.md` template of
+   0.10.17, with the names of its project and its accounts, and keeps its
+   project part. A section of the common part that the project already
+   left out stays out: the section on a known security defect of the
+   reference, in a project with `reference` no. A project without a vector
+   set takes out the sentence before the second paragraph of "Checks",
+   that second paragraph and the section "Recompute list", also when its
+   `CLAUDE.md` holds the paragraph and the section from the old template.
+   In a project with a vector set, the lines that the project added to the
+   section "Recompute list" stay. A section that a project holds in its
+   own form keeps that form: a project with its own comment style and
+   product rules keeps them in the place of the sections "Comment
+   standard" and "Product repo rules".
+3. It copies the moved text into the common part of its
+   `ORCHESTRATOR.md`, in its part "Unit rules", where its file does not
+   hold that text yet, and keeps its project part. The moved text is the
+   bullets of that part of the `ORCHESTRATOR.md` template of 0.10.17 from
+   "Your row of the table of accounts and roles" to "The jig commands that
+   you run", with the table between them. Rules 1 and 3 of the clean room
+   and the sentence on no value for `clean room` are already in the file
+   and are not written there twice.
+4. Each prompt that it writes after the upgrade has the form of the new
+   prompt template. A prompt written before the upgrade keeps its text,
+   also at a restart of its unit.
+5. A project that Eric paused gets no step while the pause holds. Its
+   orchestrator does the steps at its first upgrade after the end of the
+   pause.
+
+Requested by: Eric, 2026-12-05, to cut the text that every task loads.
+
 ## 0.10.16
 
 What changed: the time caps of jig count only the time that the host ran.
