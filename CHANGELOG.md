@@ -63,7 +63,10 @@ order.
 1. At a batch boundary, as the orchestrator account, run `jig upgrade
    0.10.17` once for the host, then `jig upgrade <project> 0.10.17`, and
    tell the orchestrator of each other running project, which runs `jig
-   upgrade <project> 0.10.17` at a batch boundary of its own project.
+   upgrade <project> 0.10.17` at a batch boundary of its own project. No
+   loop of `jig orch` restarts, because no tool changes: the new text
+   binds a session when it loads the files, a task at its start and the
+   orchestrator at its next session.
 2. The orchestrator of each running project replaces the common part of
    its `CLAUDE.md` with the common part of the `CLAUDE.md` template of
    0.10.17, with the names of its project and its accounts, and keeps its
@@ -94,6 +97,8 @@ order.
    pause.
 
 Requested by: Eric, 2026-12-05, to cut the text that every task loads.
+
+Units: 0 minor, 2 patch, 6 none
 
 ## 0.10.16
 
