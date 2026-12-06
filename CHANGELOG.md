@@ -53,7 +53,9 @@ Files and formats: changed files: `templates/new/dev/CLAUDE.md`,
 `templates/new/dev/impl/orch/ORCHESTRATOR.md`, `templates/prompt.md`, and
 their tests in `tests/test_jig_new.py` and `tests/test_validate.py`. No
 tool, no output line and no state file changes. The ledger and the trace
-are unchanged.
+are unchanged. A new test in `tests/test_jig_wait.py` checks that after a
+freeze of the host, a session that `jig start` has not made yet ends the
+wait with code 6 only 2 minutes of polls after the freeze.
 
 Migration: a host and its projects move from 0.10.16 to 0.10.17 in this
 order.

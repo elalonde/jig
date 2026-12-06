@@ -1168,6 +1168,20 @@ class WaitFreezeTest(WaitCase):
         self.assertIn("hooks did not write", out)
         self.assertEqual(clock.wall - self.start, 630 + 120, out)
 
+    def test_a_session_not_made_yet_ends_the_wait_only_two_minutes_after_a_freeze(self):
+        # jig start has just taken the lock and has not made the session, which no
+        # capture finds, and the first sleep jumps 600 s. At the poll after the freeze
+        # the lock looks 10 minutes old, but jig start may have had no time to make the
+        # session, so the wait ends with code 6 only 2 minutes of polls later.
+        self.write_lock(start=datetime.datetime.fromtimestamp(self.start).astimezone(),
+                        expected=45)
+        self.end_session_after("implementer", 0)
+        clock = SteppedTime(self.start, jumps={1: 600})
+        code, out, err = self.run_wait(clock)
+        self.assertEqual(code, ENDED, out + err)
+        self.assertIn("session jig-impl-demo ended with no report", out)
+        self.assertEqual(clock.wall - self.start, 630 + 120, out)
+
 
 if __name__ == "__main__":
     unittest.main()
