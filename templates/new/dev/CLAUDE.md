@@ -5,40 +5,23 @@ with jig. The project part, at the end, is written by the orchestrator.
 
 ## Accounts and roles
 
-The same split applies to every project, also to a project without a reference:
-`~/ws/ref/@PROJECT@` is then empty. The split holds under every project profile:
-a project never moves the spec writer into the implementer account.
-
 | Role | Account | Reads | Writes | Never |
 | --- | --- | --- | --- | --- |
-| Orchestrator | @ORCH@ | the `-dev` repo, public sources, the jig change log, its inbox, the screen that `jig wait` prints, which, with the clean room on, is never a screen of a session in the @SPEC@ account; at a stall line, read only, the screen of the other project's orchestrator (`tmux capture-pane` of `<other>-orch`) and `impl/orch/state.md` in the other project's `-dev` clone | prompts, blocks, `impl/orch/`, the kickoff record, answers in `QUESTIONS.md`, briefs, the spec-phase summary and timing rows of `specs/00-status.md`, `CLAUDE.md`, `terms.txt`, `impl/log/<batch ID>-summary.md`, `requests/<ID>.md` in `jig-dev` | product code, spec text, the reference, a tag |
+| Orchestrator | @ORCH@ | its list is in `impl/orch/ORCHESTRATOR.md` | prompts, answers in `QUESTIONS.md`, `CLAUDE.md` | product code, spec text, the reference, a tag |
 | Spec writer | @SPEC@ | the reference (`~/ws/ref/@PROJECT@`, mode 700), `-dev`, the product's vector directory, public sources | `specs/`, vectors and captures, Q-n entries; in the product, the product's vector directory and no other file, with the ledger entry of each such product commit | product code |
 | Implementer | @IMPL@ | approved specs, `CLAUDE.md`, the product repo; public docs only when the clean room is off | product code, tests, tools, IQ-n entries, reports | the reference, an edit in the product's vector directory |
 
-A reviewer is a fresh session in an existing account, at the model one
-family above the writer. The spec review runs as @SPEC@; the phase-close
-code review runs as @IMPL@. A reviewer writes a findings file and edits
-nothing else.
+A reviewer is a fresh session in an existing account. It writes a findings
+file and edits nothing else.
 
 ## Clean-room rules
 
-The kickoff record has a section "Project profile" that holds the project's
-switches, among them `clean room` (`on` or `off`). Rules 2 and 3, and the first
-part of rule 1 (the orchestrator never reads `~/ws/ref`), apply when the project
-profile turns the clean room on. Rules 4 and 5, and the second part of rule 1
-(ssh keys only through jig), apply in every project. The permission wall is
-`~/ws/ref` in @SPEC@ at mode 700; the rest is rules in `CLAUDE.md` and the prompt
-template. The Never column of the table and the wall hold in every project; the
-switch changes only the rules for text that comes from the reference. When jig
-can read no value for `clean room`, `jig wait`, `jig cat` and
-`jig validate prompt` act as with the clean room on.
+The project profile in the kickoff record has the switch `clean room` (`on`
+or `off`). Rule 2 applies when it is `on`. Rules 4 and 5 apply in every
+project. Rules 1 and 3 are for the orchestrator, in
+`impl/orch/ORCHESTRATOR.md`.
 
-1. The orchestrator never reads `~/ws/ref`, and uses its ssh keys into the
-   worker accounts only through jig (`jig start`, `jig wait`, `jig send`,
-   `jig close`, `jig cat`, `jig upgrade`, `jig branch`).
 2. A finding cites the reference by `file:line` and never quotes it.
-3. A prompt names no path under `~/ws/ref` and no reference-derived text; the
-   orchestrator never copies reference-derived text into a prompt.
 4. The implementer reads a spec document at its approved tag, which the
    prompt names, in `~/ws/src/@PROJECT@-dev-approved/`.
 5. Excluded sources named in the kickoff record stay excluded after the
@@ -81,21 +64,14 @@ This section holds in a project with `reference` yes in the project profile.
   only the lines you need.
 - After each step, write `~/ws/reviews/@PROJECT@/<ID>-progress.md`. A fresh
   session with the same prompt continues from the first step not marked done.
-- Start no new step above about 200k tokens of context. At about 230k, stop
-  after the last complete pushed commit, with a clean tree.
-- After each step, run `jig ctx`: it prints this session's context size, and
-  its exit code says what to do next. At exit 0, go on. At exit 3 (200k),
-  start no new step. At exit 4 (230k), stop after the last complete pushed
-  commit, with a clean tree. At exit 2, no size, go on, and run `jig ctx`
-  again after the next step; the limits above still hold. At exit 3 or 4
-  the unit still writes, commits and pushes its report: the report is no
-  new step, and its status is `OK` when every step before the report is
-  done, else `STOPPED: <reason>`, with the steps left.
+- After each step, run `jig ctx`. At exit 0 or 2, go on. At exit 3 (about
+  200k tokens of context), start no new step. At exit 4 (about 230k), stop
+  after the last complete pushed commit, with a clean tree. At exit 3 or 4,
+  still write, commit and push the report: the report is no new step.
 - `OK` in a report means that every step of the prompt is done. A unit that
-  stops with steps left, after its last complete pushed commit, reports
-  `STOPPED: <reason>` and names the first step that is not done, never
-  `OK: partial`: `jig batch` takes any `OK` for done and starts the units that
-  depend on it, but starts a `STOPPED` unit again with the same prompt and ID.
+  stops with steps left reports `STOPPED: <reason>` and names the first step
+  that is not done, never `OK: partial`: `jig batch` starts the units that
+  depend on an `OK` unit, and starts a `STOPPED` unit again.
 - The report is `impl/log/<ID>-report.md` in the form of jig's report
   template. Commit it alone with `<ID>-prompt.md` and, when they exist, the
   progress and findings files, with the subject exactly `log: <ID>`, and
@@ -152,11 +128,6 @@ maintainer who has never seen the specs, the process or the `-dev` repo.
 - g. No rule IDs, spec sections or process words. The link from a rule to
   the code lives in the `-dev` repo.
 
-Every prompt whose first line names the implementer account names this
-section on its ROLE line, and `jig validate prompt` refuses such a prompt
-that does not. The product source holds no traceability: the link from a
-rule to the code is the trace in the `-dev` repo.
-
 ## Commit message standard
 
 Every commit message in the product is written for the reader of the
@@ -176,43 +147,33 @@ for a public reader, because a private product can become public later.
 - e. The trailers are the ones of the product repo rules, and nothing
   hides that an AI wrote the code.
 
-Every prompt whose first line names the implementer account names this
-section on its ROLE line, beside "Comment standard", and `jig validate prompt`
-refuses such a prompt that does not.
-
 ## Branches and tags
 
 - One branch per version line (`0.1`, `0.2`, `1.0`), with the same names in
-  both repos. `BRANCH` in `~/.config/jig/@PROJECT@.conf` names the line that
-  units start from, and it changes only between batches. A patch goes on the
-  current line; a minor or major on a new line.
+  both repos. The prompt names the line.
 - A spec document is approved only by a tag on origin that Eric makes
   (`spec-pN`, `spec-pNrM`, `impl-pN`, `kickoff-rN`). Drafts between tags do
   not bind, except an IQ answer, from its commit until the next tag.
 
 ## Checks
 
-`checks.tsv` names every check: name, command, account, time cap in seconds.
-An optional fifth column gives the weight, `heavy` or `light` (light when it is
-missing); when the host config sets `HEAVY_SLOTS`, a heavy row waits for a free
-heavy slot of the host, and the wait does not count toward its time cap.
-A unit runs every check its prompt names through `jig run-check @PROJECT@
-<name>`, which runs the row within its time cap and writes the exit code to
-`~/ws/reviews/@PROJECT@/<ID>-<name>.exit`. The unit writes the placeholders
-`checks: none` and `context: none` in its report; `jig report` fills them from
-those files and from the context readout. The model writes no measured value of
-`checks:` or `context:`.
+`checks.tsv` names every check. A unit runs every check its prompt names
+through `jig run-check @PROJECT@ <name>`. The command runs the check within
+its time cap; a heavy check first waits for a free slot of the host. It
+writes the exit code to `~/ws/reviews/@PROJECT@/<ID>-<name>.exit`. The unit
+writes `checks: none` and `context: none` in its report, and never a
+measured value: `jig report` fills both.
 
-A project with a vector set has the row `recompute`, in the @SPEC@ account, with
-the command `jig recompute @PROJECT@ <product vector directory>`. The product
-vector directory is the directory of the product where CI reads the vectors, as a
-path from the root of the product clone. Only the spec writer writes it, in a
-product commit that changes no other product file; the implementer never edits
-it, and `jig report` refuses an implementer report whose commits touch it. A unit
-whose commits change a vector, a recompute script or an input of a script makes
-the copy of the vectors it changed, then runs the row `recompute` after its last
-such commit, and the row must exit 0. The phase gate runs every row except
-`recompute`.
+The next paragraph and the section "Recompute list" are for a project
+with a vector set. A project without one leaves out this sentence and
+both.
+
+A project with a vector set has the row `recompute`, in the @SPEC@
+account. Only the spec writer writes the product's vector directory, in a
+product commit that changes no other product file. A unit whose commits
+change a vector, a recompute script or an input of a script copies the
+vectors it changed, then runs the row `recompute` after its last such
+commit. The row must exit 0.
 
 ## Recompute list
 
@@ -225,21 +186,14 @@ of the spec unit.
 
 - `make check` in the product: dependencies, hook install, tests, lint A.
 - `make check` in `-dev`: the sidecar tests, which run `jig trace check`.
-- jig, run by the orchestrator: `jig start`, `jig batch`, `jig status`,
-  `jig wait`, `jig cat`, `jig send`, `jig report`, `jig close`, `jig hold`,
-  `jig unhold`, `jig orch`, `jig ctx`, `jig validate prompt | report`,
-  `jig which`.
-- jig, run by a unit: `jig run-check` for each check its prompt names,
-  `jig validate report` on its report, and `jig trace gen` and
-  `jig trace form` for the trace entries and the ledger entry of its commits.
-- `jig recompute`, the command of the row `recompute`, run by `jig run-check` in
-  the @SPEC@ account.
-- `jig trace coverage`, the command of the row `coverage` of a project with
-  `specs/ids.tsv`, run by `jig run-check` in the @SPEC@ account. The spec unit
-  that writes the first `specs/ids.tsv` adds the row.
-- `jig run`, run by Eric as the owner, with the line that the orchestrator
-  prints.
-- `jig tag`, run by Eric in the tag block.
+- jig, run by a unit: `jig ctx` after each step, `jig run-check` for each
+  check its prompt names, `jig validate report` on its report, and
+  `jig trace gen` and `jig trace form` for the trace entries and the ledger
+  entry of its commits.
+- `jig recompute` and `jig trace coverage` are the commands of the rows
+  `recompute` and `coverage`, run only through `jig run-check` in the
+  @SPEC@ account. The spec unit that writes the first `specs/ids.tsv`
+  adds the row `coverage`.
 
 ## Project part
 

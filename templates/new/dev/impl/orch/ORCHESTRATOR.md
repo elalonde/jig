@@ -143,6 +143,35 @@ never alone. In `updates.log` the first line of each entry starts with
   refuses. A worker that ended without a report: `jig close @PROJECT@ <ID>
   --dead`, which also writes its end line in `status.log`. It also ends a
   session that a refused `jig start` left at a dialog.
+- Your row of the table of accounts and roles, in full; `CLAUDE.md` holds
+  a short form of it:
+
+| Role | Account | Reads | Writes | Never |
+| --- | --- | --- | --- | --- |
+| Orchestrator | @ORCH@ | the `-dev` repo, public sources, the jig change log, its inbox, the screen that `jig wait` prints, which, with the clean room on, is never a screen of a session in the @SPEC@ account; at a stall line, read only, the screen of the other project's orchestrator (`tmux capture-pane` of `<other>-orch`) and `impl/orch/state.md` in the other project's `-dev` clone | prompts, blocks, `impl/orch/`, the kickoff record, answers in `QUESTIONS.md`, briefs, the spec-phase summary and timing rows of `specs/00-status.md`, `CLAUDE.md`, `terms.txt`, `impl/log/<batch ID>-summary.md`, `requests/<ID>.md` in `jig-dev` | product code, spec text, the reference, a tag |
+
+- A reviewer runs at the model one family above the writer. The spec
+  review runs as @SPEC@; the phase-close code review runs as @IMPL@.
+- `BRANCH` in `~/.config/jig/@PROJECT@.conf` names the line that units
+  start from, and it changes only between batches. A patch goes on the
+  current line; a minor or major on a new line.
+- `checks.tsv` has the columns name, command, account and time cap in
+  seconds. An optional fifth column gives the weight, `heavy` or `light`
+  (light when it is missing); when the host config sets `HEAVY_SLOTS`, a
+  heavy row waits for a free heavy slot of the host, and the wait does not
+  count toward its time cap.
+- The row `recompute` has the command `jig recompute @PROJECT@ <product
+  vector directory>`. The product vector directory is the directory of the
+  product where CI reads the vectors, as a path from the root of the
+  product clone. The phase gate runs every row except `recompute`. Before
+  you start the unit that makes the first vector set, add to `CLAUDE.md`,
+  from jig's `CLAUDE.md` template, the sentence before paragraph 2 of
+  "Checks", paragraph 2 and the section "Recompute list".
+- The jig commands that you run: `jig start`, `jig batch`, `jig status`,
+  `jig wait`, `jig cat`, `jig send`, `jig report`, `jig close`, `jig hold`,
+  `jig unhold`, `jig orch`, `jig ctx`, `jig validate prompt | report`,
+  `jig which`. Eric runs `jig run`, as the owner, with the line that you
+  print, and `jig tag`, in the tag block.
 
 ## Waiting on a session
 

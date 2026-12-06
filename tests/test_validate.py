@@ -529,31 +529,32 @@ class ValidatePromptTest(ValidateCase):
                       "allowed.>", read)
 
     def test_prompt_template_tells_the_unit_to_run_jig_ctx_after_each_step(self):
-        # Every unit learns from its prompt to read its own context size after each step,
-        # what each exit code asks of it, and that it still writes its report at a limit;
-        # the old fixed limits of 250k and 280k are gone.
+        # Every unit learns from its prompt to read its own context size after each step
+        # and to act on the exit code; the action at each exit code is in the unit rules
+        # of CLAUDE.md, which the economy section names, so the section does not say it
+        # again, and the old fixed limits are gone.
         _, blocks, _ = prompt_parts_of((TEMPLATES / "prompt.md").read_text(encoding="utf-8"))
         economy = " ".join(" ".join(blocks["SESSION ECONOMY"]).split())
-        self.assertIn("After each step, run jig ctx; at exit 3 start no new step; at exit 4 "
-                      "stop after the last complete pushed commit, with a clean tree; a stop "
-                      "with steps left reports \"STOPPED: <reason>\"; at exit 2 go on, and "
-                      "run jig ctx again after the next step.", economy)
-        self.assertIn("At exit 3 or 4 still write, commit and push the report: the report is "
-                      "no new step, and its status is OK when every step before the report "
-                      "is done, else STOPPED: <reason>, with the steps left.", economy)
-        self.assertNotIn("not OK", economy)
-        self.assertNotIn("250k", economy)
-        self.assertNotIn("280k", economy)
+        self.assertTrue(economy.startswith(
+            "SESSION ECONOMY: the unit rules of CLAUDE.md hold. After each step, run jig ctx "
+            "and act on its "
+            "exit code. cut -c1-200; the full suite once per product commit, timed. Wait on "
+            "CI with a command that exits when CI ends"), economy)
+        for old in ("exit 2", "exit 3", "exit 4", "200k", "230k", "250k", "280k", "grep first",
+                    "read by section", "~/ws/reviews/", "pass or fail from exit codes",
+                    "the report is no new step"):
+            self.assertNotIn(old, economy)
 
-    def test_prompt_template_says_ok_means_every_step_and_stopped_names_the_reason(self):
-        # A unit that stops at its context limit with steps left must not write
-        # "OK: partial", which a batch takes for OK; the template tells it what OK
-        # means and to write STOPPED with its reason in its place.
+    def test_prompt_template_leaves_the_ok_and_stopped_rule_to_the_unit_rules(self):
+        # What OK means and that a stop with steps left writes STOPPED with its reason
+        # are in the unit rules of CLAUDE.md and at the status line of the report
+        # template; the economy section of the prompt template no longer says them.
         _, blocks, _ = prompt_parts_of((TEMPLATES / "prompt.md").read_text(encoding="utf-8"))
         economy = " ".join(" ".join(blocks["SESSION ECONOMY"]).split())
-        self.assertIn("OK means that every step is done; a unit that stops with steps left, "
-                      "after its last complete pushed commit, writes \"STOPPED: <reason>\"",
-                      economy)
+        for old in ("STOPPED", "OK: partial", "OK means", "OK when"):
+            self.assertNotIn(old, economy)
+        self.assertIn("STOPPED: <reason>",
+                      (TEMPLATES / "report.md").read_text(encoding="utf-8"))
 
     def test_validate_prompt_refuses_a_session_economy_section_without_jig_ctx(self):
         # The same prompt without the command fails with one line that names the section,

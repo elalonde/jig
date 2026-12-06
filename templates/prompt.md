@@ -40,18 +40,9 @@ REQUIREMENTS: <numbered; what, not how; what must not change>.
 PROOF: P1 <positive check>; P2 <evidence that it really ran>; P3 <seeded
   break and where it must fail>; P4 <public effect>; Pn <local checks
   exit 0, trees clean>. A pass that cannot fail proves nothing.
-SESSION ECONOMY: grep first; read by section; cut -c1-200; long output
-  to ~/ws/reviews/<project>/<ID>-*.txt; pass or fail from exit codes;
-  the full suite once per product commit, timed. After each step, run
-  jig ctx; at exit 3 start no new step; at exit 4 stop after the last
-  complete pushed commit, with a clean tree; a stop with steps left
-  reports "STOPPED: <reason>"; at exit 2 go on, and run jig ctx again
-  after the next step. At exit 3 or 4 still write, commit and push the
-  report: the report is no new step, and its status is OK when every
-  step before the report is done, else STOPPED: <reason>, with the
-  steps left. OK means that every step is done; a unit that stops with
-  steps left, after its last complete pushed commit, writes
-  "STOPPED: <reason>", never "OK: partial".
+SESSION ECONOMY: the unit rules of CLAUDE.md hold. After each step, run
+  jig ctx and act on its exit code. cut -c1-200; the full suite once per
+  product commit, timed.
   Wait on CI with a command that exits
   when CI ends (for jig, tools/ci-green --wait), not with a watcher
   that you must start again. A test or probe that needs tmux uses its
@@ -62,13 +53,8 @@ SESSION ECONOMY: grep first; read by section; cut -c1-200; long output
   progress file first, go to the first step not done, and read only
   the files that this step and the steps after it need.
 STEPS: 1 premise; 2 ...; n-1 commit, push; n report, committed alone
-  as "log: <ID>", pushed. A push to -dev that is refused: fetch, rebase
-  the unpushed commits, and push again, up to 3 rounds while git
-  reports no conflict; a conflict in a rebase, or a refused push in
-  the third round, is an escalation. A unit that cannot push its
-  report commit also writes its report to
-  ~/ws/reviews/<project>/<ID>-report.md, and stops with the text of
-  its report as its last message.
+  as "log: <ID>", pushed. A refused push, and a report that cannot be
+  pushed: CLAUDE.md, Unit rules.
 ESCALATION: report first line "NEEDS ERIC: <reason>" or
   "NEEDS SPEC: IQ-n", commit "log: <ID>", push, stop, for: <the
   escalation cases>.

@@ -320,24 +320,42 @@ class JigNewTest(JigNewCase):
     def test_made_claude_md_ties_the_clean_room_rules_to_the_profile(self):
         # The tools read the clean room from the project profile, and the default is off,
         # so a new project's rules must say which ones hold only with the clean room on.
+        # Every task loads CLAUDE.md, so it keeps only the rules that a worker needs, under
+        # their old numbers because records cite them by number; the orchestrator's rules 1
+        # and 3, and the sentences on the split of the roles, are not in it.
         text = self.made_text("CLAUDE.md")
-        for line in ("which, with the clean room on, is never a screen of a session in the "
-                     "specwriter account",
-                     "public docs only when the clean room is off",
-                     'The kickoff record has a section "Project profile"',
-                     "Rules 2 and 3, and the first part of rule 1 (the orchestrator never reads "
-                     "`~/ws/ref`), apply when the project profile turns the clean room on.",
-                     "Rules 4 and 5, and the second part of rule 1 (ssh keys only through jig), "
-                     "apply in every project.",
-                     "a project never moves the spec writer into the implementer account"):
+        for line in ("public docs only when the clean room is off",
+                     "The project profile in the kickoff record has the switch `clean room` "
+                     "(`on` or `off`). Rule 2 applies when it is `on`. Rules 4 and 5 apply in "
+                     "every project. Rules 1 and 3 are for the orchestrator, in "
+                     "`impl/orch/ORCHESTRATOR.md`.",
+                     "2. A finding cites the reference by `file:line` and never quotes it. "
+                     "4. The implementer reads a spec document at its approved tag, which the "
+                     "prompt names, in `~/ws/src/demo-dev-approved/`. 5. Excluded sources "
+                     "named in the kickoff record stay excluded after the reference is "
+                     "archived; `terms.txt` and lint A carry them."):
             self.assertIn(line, text)
-        self.assertNotIn("when the project has no reference", text)
+        for old in ("1. The orchestrator never reads",
+                    "3. A prompt names no path under",
+                    'The kickoff record has a section "Project profile"',
+                    "the second part of rule 1",
+                    "The permission wall is",
+                    "When jig can read no value for `clean room`",
+                    "a project never moves the spec writer into the implementer account",
+                    "The same split applies to every project",
+                    "when the project has no reference"):
+            self.assertNotIn(old, text)
+        # The orchestrator keeps the rule on no value for the clean room once, in its
+        # standing prompt, where it was before.
+        standing = self.made_text("impl/orch/ORCHESTRATOR.md")
+        self.assertEqual(standing.count("can read no value for `clean room`"), 1)
 
-    def test_made_claude_md_holds_the_security_defect_rule_and_every_command_of_rule_1(self):
+    def test_made_claude_md_holds_the_security_defect_rule_and_the_standing_prompt_rule_1(self):
         # A new project gets the rule on a known security defect of the reference as a
         # section of its own, which says that it holds only with a reference, so jig new
-        # need not know the profile yet; and the first clean-room rule names every jig
-        # command that reaches the worker accounts, jig upgrade and jig branch too.
+        # need not know the profile yet. The first clean-room rule is the orchestrator's,
+        # so only its standing prompt holds it, once, and it names every jig command that
+        # reaches the worker accounts, jig upgrade and jig branch too.
         text = self.made_text("CLAUDE.md")
         section = text.split("## A known security defect of the reference", 1)[1]
         section = section.split(" ## ", 1)[0]
@@ -354,10 +372,13 @@ class JigNewTest(JigNewCase):
                      "a brief to Eric.",
                      "A record of such a defect is never deleted."):
             self.assertIn(rule, section)
-        self.assertIn("1. The orchestrator never reads `~/ws/ref`, and uses its ssh keys "
-                      "into the worker accounts only through jig (`jig start`, `jig wait`, "
-                      "`jig send`, `jig close`, `jig cat`, `jig upgrade`, `jig branch`).",
-                      text)
+        self.assertNotIn("uses its ssh keys", text)
+        standing = self.made_text("impl/orch/ORCHESTRATOR.md")
+        rule_1 = ("use your ssh keys into the worker accounts only through jig (`jig start`, "
+                  "`jig wait`, `jig send`, `jig close`, `jig cat`, `jig upgrade`, "
+                  "`jig branch`). With the clean room on: never read `~/ws/ref`;")
+        self.assertEqual(standing.count(rule_1), 1)
+        self.assertEqual(standing.count("never copy reference-derived text into a prompt"), 1)
 
     def test_standing_prompt_gives_the_watcher_of_several_units_and_its_restart(self):
         # The watcher takes several unit IDs, each with optional minutes, and ends with
@@ -408,25 +429,29 @@ class JigNewTest(JigNewCase):
 
     def test_made_claude_md_has_the_context_limits_and_the_run_of_jig_ctx_after_each_step(self):
         # A unit of a new project learns its limits, 200k and 230k, what each exit code of
-        # jig ctx asks of it, and that the report is still written at a limit; the old
-        # limits of 250k and 280k are gone.
+        # jig ctx asks of it, that the report is still written at a limit, and what OK and
+        # STOPPED mean, each rule said once in two bullets; the old limits of 250k and
+        # 280k, and the longer bullets that said the limits twice, are gone.
         text = self.made_text("CLAUDE.md")
-        for rule in ("Start no new step above about 200k tokens of context. At about 230k, "
-                     "stop after the last complete pushed commit, with a clean tree.",
-                     "After each step, run `jig ctx`",
-                     "At exit 3 (200k), start no new step.",
-                     "At exit 4 (230k), stop after the last complete pushed commit, with a "
-                     "clean tree.",
-                     "At exit 2, no size, go on, and run `jig ctx` again after the next step",
-                     "At exit 3 or 4 the unit still writes, commits and pushes its report: "
-                     "the report is no new step, and its status is `OK` when every step "
-                     "before the report is done, else `STOPPED: <reason>`, with the steps "
-                     "left.",
-                     "`OK` in a report means that every step of the prompt is done.",
-                     "after its last complete pushed commit, reports `STOPPED: <reason>`"):
-            self.assertIn(rule, text)
-        self.assertNotIn("250k", text)
-        self.assertNotIn("280k", text)
+        for rule in ("- After each step, run `jig ctx`. At exit 0 or 2, go on. At exit 3 "
+                     "(about 200k tokens of context), start no new step. At exit 4 (about "
+                     "230k), stop after the last complete pushed commit, with a clean tree. "
+                     "At exit 3 or 4, still write, commit and push the report: the report is "
+                     "no new step.",
+                     "- `OK` in a report means that every step of the prompt is done. A unit "
+                     "that stops with steps left reports `STOPPED: <reason>` and names the "
+                     "first step that is not done, never `OK: partial`: `jig batch` starts "
+                     "the units that depend on an `OK` unit, and starts a `STOPPED` unit "
+                     "again."):
+            self.assertEqual(text.count(rule), 1, rule)
+        for old in ("Start no new step above about 200k",
+                    "At exit 3 (200k)",
+                    "At exit 2, no size",
+                    "the limits above still hold",
+                    "the unit still writes, commits and pushes its report",
+                    "takes any `OK` for done",
+                    "250k", "280k"):
+            self.assertNotIn(old, text)
 
     def test_made_orchestrator_md_gives_no_old_context_limit(self):
         text = self.made_text("impl/orch/ORCHESTRATOR.md")
@@ -435,25 +460,80 @@ class JigNewTest(JigNewCase):
 
     def test_made_claude_md_has_the_vector_rules_the_checks_and_every_tool(self):
         # An implementer must learn the vector rule before jig report refuses its report,
-        # and every session must know how a check is run and which tools exist.
+        # and every session must know how a check is run and which tools a unit runs.
+        # The parts that only the orchestrator needs, the columns of checks.tsv, the
+        # command of the recompute row, the phase gate and the commands of the
+        # orchestrator and of Eric, are in its standing prompt and not in CLAUDE.md.
         text = self.made_text("CLAUDE.md")
         for line in ("| the reference, an edit in the product's vector directory |",
                      "in the product, the product's vector directory and no other file, with "
                      "the ledger entry of each such product commit",
                      "`-dev`, the product's vector directory, public sources",
-                     "the command `jig recompute demo <product vector directory>`",
-                     "The phase gate runs every row except `recompute`.",
-                     "A unit runs every check its prompt names through `jig run-check demo "
-                     "<name>`",
-                     "The unit writes the placeholders `checks: none` and `context: none`"):
+                     "## Checks `checks.tsv` names every check. A unit runs every check its "
+                     "prompt names through `jig run-check demo <name>`. The command runs the "
+                     "check within its time cap; a heavy check first waits for a free slot "
+                     "of the host. It writes the exit code to "
+                     "`~/ws/reviews/demo/<ID>-<name>.exit`. The unit writes `checks: none` "
+                     "and `context: none` in its report, and never a measured value: "
+                     "`jig report` fills both. ",
+                     " The next paragraph and the section \"Recompute list\" are for a "
+                     "project with a vector set. A project without one leaves out this "
+                     "sentence and both. A project with a vector set has the row "
+                     "`recompute`, in the specwriter account. Only the spec writer writes "
+                     "the product's vector directory, in a product commit that changes no "
+                     "other product file. A unit whose commits change a vector, a recompute "
+                     "script or an input of a script copies the vectors it changed, then "
+                     "runs the row `recompute` after its last such commit. The row must exit "
+                     "0. ## Recompute list "):
             self.assertIn(line, text)
-        self.assertNotIn("reports their exit codes", text)
-        self.assertIn("- `make check` in `-dev`: the sidecar tests, which run "
-                      "`jig trace check`.", text)
+        for old in ("reports their exit codes",
+                    "the command `jig recompute",
+                    "The phase gate runs every row except",
+                    "HEAVY_SLOTS",
+                    "time cap in seconds",
+                    "`BRANCH`",
+                    "The unit writes the placeholders"):
+            self.assertNotIn(old, text)
         tools = text.split("## Tool list", 1)[1].split("## Project part", 1)[0]
+        self.assertEqual(tools.strip(), " ".join(
+            "- `make check` in the product: dependencies, hook install, tests, lint A. "
+            "- `make check` in `-dev`: the sidecar tests, which run `jig trace check`. "
+            "- jig, run by a unit: `jig ctx` after each step, `jig run-check` for each "
+            "check its prompt names, `jig validate report` on its report, and "
+            "`jig trace gen` and `jig trace form` for the trace entries and the ledger "
+            "entry of its commits. "
+            "- `jig recompute` and `jig trace coverage` are the commands of the rows "
+            "`recompute` and `coverage`, run only through `jig run-check` in the "
+            "specwriter account. The spec unit that writes the first `specs/ids.tsv` "
+            "adds the row `coverage`.".split()))
+        standing = self.made_text("impl/orch/ORCHESTRATOR.md")
+        for line in ("`checks.tsv` has the columns name, command, account and time cap in "
+                     "seconds. An optional fifth column gives the weight, `heavy` or "
+                     "`light` (light when it is missing); when the host config sets "
+                     "`HEAVY_SLOTS`, a heavy row waits for a free heavy slot of the host, "
+                     "and the wait does not count toward its time cap.",
+                     "The row `recompute` has the command `jig recompute demo <product "
+                     "vector directory>`. The product vector directory is the directory of "
+                     "the product where CI reads the vectors, as a path from the root of "
+                     "the product clone. The phase gate runs every row except `recompute`. "
+                     "Before you start the unit that makes the first vector set, add to "
+                     "`CLAUDE.md`, from jig's `CLAUDE.md` template, the sentence before "
+                     "paragraph 2 of \"Checks\", paragraph 2 and the section \"Recompute "
+                     "list\".",
+                     "`BRANCH` in `~/.config/jig/demo.conf` names the line that units start "
+                     "from, and it changes only between batches. A patch goes on the "
+                     "current line; a minor or major on a new line.",
+                     "A reviewer runs at the model one family above the writer. The spec "
+                     "review runs as specwriter; the phase-close code review runs as "
+                     "implementer."):
+            self.assertEqual(standing.count(line), 1, line)
+        commands = standing.split("- The jig commands that you run: ", 1)[1]
+        commands = commands.split(" ## ", 1)[0]
         for tool in ("start", "batch", "status", "wait", "cat", "send", "report", "close",
-                     "hold", "unhold", "orch", "ctx", "run-check", "recompute", "which", "run"):
-            self.assertIn(f"`jig {tool}", tools)
+                     "hold", "unhold", "orch", "ctx", "validate prompt | report", "which"):
+            self.assertIn(f"`jig {tool}`", commands)
+        self.assertIn("Eric runs `jig run`, as the owner, with the line that you print, and "
+                      "`jig tag`, in the tag block.", commands)
 
     def test_standing_prompt_has_the_profile_and_the_batch_rules(self):
         # A new orchestrator learns from its standing prompt alone how a batch runs, what
@@ -894,18 +974,22 @@ class JigNewTest(JigNewCase):
                      "so the tag goes at or after the commit that adds the row."):
             self.assertIn(line, text)
 
-    def test_made_claude_md_names_the_trace_commands_and_jig_tag(self):
-        # A unit of a new project learns from the tool list which trace commands are
-        # its own, which account runs the coverage row, and that Eric runs jig tag.
+    def test_made_claude_md_names_the_trace_commands_and_the_account_of_coverage(self):
+        # A unit of a new project learns from the tool list which trace commands are its
+        # own and which account runs the coverage row. Only Eric runs jig tag and jig run,
+        # so that line is in the orchestrator's standing prompt, not in the tool list.
         text = self.made_text("CLAUDE.md")
         tools = text.split("## Tool list", 1)[1].split("## Project part", 1)[0]
         for line in ("and `jig trace gen` and `jig trace form` for the trace entries and the "
                      "ledger entry of its commits.",
-                     "`jig trace coverage`, the command of the row `coverage` of a project with "
-                     "`specs/ids.tsv`, run by `jig run-check` in the specwriter account.",
-                     "The spec unit that writes the first `specs/ids.tsv` adds the row.",
-                     "`jig tag`, run by Eric in the tag block."):
+                     "`jig recompute` and `jig trace coverage` are the commands of the rows "
+                     "`recompute` and `coverage`, run only through `jig run-check` in the "
+                     "specwriter account.",
+                     "The spec unit that writes the first `specs/ids.tsv` adds the row "
+                     "`coverage`."):
             self.assertIn(line, tools)
+        for old in ("`jig tag`", "`jig run`", "run by the orchestrator"):
+            self.assertNotIn(old, tools)
 
     def headings(self, name):
         path = self.home / "ws/src/demo-dev/impl/orch" / name
@@ -1136,15 +1220,29 @@ class JigNewTest(JigNewCase):
                      "not a row that started while the watcher held report lines."):
             self.assertIn(text, batch)
 
-    def test_claude_md_template_has_the_orchestrator_row_of_the_spec(self):
-        # The orchestrator row of the template is the row of the spec's table, with the
-        # account names as placeholders, without the spec's citations and without the
-        # clause on another project's move. On failure the message names where the row
-        # of the spec was read.
+    def test_standing_prompt_template_has_the_orchestrator_row_of_the_spec(self):
+        # The full orchestrator row is the row of the spec's table, with the account names
+        # as placeholders, without the spec's citations and without the clause on another
+        # project's move; it stands in the standing prompt, under the head of the table.
+        # CLAUDE.md, which every task loads, holds a short row that points there. On
+        # failure the message names where the row of the spec was read.
         row, source = spec_orchestrator_row()
+        head = "| Role | Account | Reads | Writes | Never |\n| --- | --- | --- | --- | --- |\n"
+        standing = (ROOT / "templates/new/dev/impl/orch/ORCHESTRATOR.md").read_text(
+            encoding="utf-8")
+        rows = [line for line in standing.splitlines() if line.startswith("| Orchestrator | ")]
+        self.assertEqual(rows, [as_template_row(row)], source)
+        self.assertIn(head + as_template_row(row) + "\n", standing)
         template = (ROOT / "templates/new/dev/CLAUDE.md").read_text(encoding="utf-8")
         rows = [line for line in template.splitlines() if line.startswith("| Orchestrator | ")]
-        self.assertEqual(rows, [as_template_row(row)], source)
+        self.assertEqual(rows, ["| Orchestrator | @ORCH@ | its list is in "
+                                "`impl/orch/ORCHESTRATOR.md` | prompts, answers in "
+                                "`QUESTIONS.md`, `CLAUDE.md` | product code, spec text, the "
+                                "reference, a tag |"])
+        self.assertIn(head + rows[0] + "\n", template)
+        self.assertIn("\n\nA reviewer is a fresh session in an existing account. It writes a "
+                      "findings\nfile and edits nothing else.\n\n## Clean-room rules\n",
+                      template)
 
     def test_standing_prompt_holds_the_preferences_text_and_the_rollover_rules(self):
         # The preferences file's text, without its title, stands in the standing prompt
@@ -1197,8 +1295,10 @@ class JigNewTest(JigNewCase):
                 "- g. No rule IDs, spec sections or process words. The link from a rule to "
                 "the code lives in the `-dev` repo."):
             self.assertIn(rule, flat)
-        self.assertIn("Every prompt whose first line names the implementer account names this "
-                      "section on its ROLE line", flat)
+        # jig validate prompt refuses a prompt that does not name this section, so the
+        # rule on the ROLE line needs no paragraph here, and rule g is the last line.
+        self.assertTrue(flat.endswith("the code lives in the `-dev` repo."), flat)
+        self.assertNotIn("Every prompt whose first line names the implementer account", text)
         rules = " ".join(text.split())
         self.assertIn("Test names are plain words and carry no control ID.", rules)
         self.assertIn("The commit-msg hook checks messages with the patterns of the first "
@@ -1237,10 +1337,9 @@ class JigNewTest(JigNewCase):
                 "- e. The trailers are the ones of the product repo rules, and nothing hides "
                 "that an AI wrote the code."):
             self.assertIn(rule, flat)
-        self.assertTrue(flat.endswith(
-            "Every prompt whose first line names the implementer account names this section "
-            "on its ROLE line, beside \"Comment standard\", and `jig validate prompt` refuses "
-            "such a prompt that does not."), flat)
+        # The rule that the ROLE line names this section lives in jig validate prompt,
+        # which refuses a prompt without it, so the section ends with rule e.
+        self.assertTrue(flat.endswith("nothing hides that an AI wrote the code."), flat)
 
     def test_make_check_exits_0_in_both_repos_while_empty(self):
         # A new project has no trace and no ID classes yet, and both checks pass. The
@@ -1753,17 +1852,17 @@ class PromptTemplateTest(unittest.TestCase):
                       "done, and read only the files that this step and the steps after it "
                       "need.", economy)
 
-    def test_steps_give_the_refused_push_in_three_rounds_and_the_report_in_reviews(self):
-        # Every unit learns from its prompt how many rounds a refused push gets, and
-        # where its report goes when the report commit cannot be pushed.
+    def test_steps_send_a_refused_push_and_an_unpushed_report_to_the_unit_rules(self):
+        # The unit rules of CLAUDE.md, which every unit loads, give the rounds of a
+        # refused push and where a report goes that cannot be pushed. The STEPS line
+        # names that section instead of saying the two rules a second time.
         steps = prompt_section(self.text, "STEPS", "ESCALATION")
-        self.assertIn("A push to -dev that is refused: fetch, rebase the unpushed commits, "
-                      "and push again, up to 3 rounds while git reports no conflict; a "
-                      "conflict in a rebase, or a refused push in the third round, is an "
-                      "escalation.", steps)
-        self.assertIn("A unit that cannot push its report commit also writes its report to "
-                      "~/ws/reviews/<project>/<ID>-report.md, and stops with the text of its "
-                      "report as its last message.", steps)
+        self.assertEqual(steps, "STEPS: 1 premise; 2 ...; n-1 commit, push; n report, committed "
+                         "alone as \"log: <ID>\", pushed. A refused push, and a report that "
+                         "cannot be pushed: CLAUDE.md, Unit rules.")
+        for old in ("up to 3 rounds", "fetch, rebase", "~/ws/reviews/<project>/<ID>-report.md",
+                    "its last message"):
+            self.assertNotIn(old, self.text)
         self.assertNotIn("once", self.text.split("\nSTEPS:", 1)[1])
 
     def test_role_holds_the_security_defect_rule_for_a_project_with_a_reference(self):
