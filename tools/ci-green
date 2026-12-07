@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 """Exit 0 only when every CI job of a commit finished with conclusion success.
 
-usage: ci-green [--wait <seconds>] <clone> <token-file> [<commit>]
+usage: ci-green [--wait <seconds> | --line] <clone> <token-file> [<commit>]
 
 The repository comes from the clone's origin, and the commit defaults to its
 HEAD. This talks to the API directly with the token file, because the account's
 gh login may belong to another project. Exit 1 means not green, 2 means the
 answer could not be read.
+
+With --line, the question is narrower: has this commit already passed CI on a
+version line, a branch named like 0.10? Only push runs of
+.github/workflows/ci.yml on such a branch count, and one of them is enough
+when it has completed with at least one job and every job has success. The CI
+run of master asks this to end early when publish has just fast-forwarded
+master to a commit that its line already proved, instead of running the whole
+suite a second time. Exit 0 names the newest such run, exit 1 says there is
+none. It reads once and never waits, so --line with --wait is a usage error.
 
 Without --wait the answer is read once, so a job that still runs is not green.
 With --wait, a release that has just pushed its commit can wait for CI: the jobs
@@ -32,6 +41,8 @@ import urllib.request
 API = os.environ.get("JIG_GITHUB_API", "https://api.github.com")
 PAGE_SIZE = 100
 DEFAULT_POLL_SECONDS = 15.0
+# The workflow whose runs on a line count for --line, as the API names its path.
+WORKFLOW = ".github/workflows/ci.yml"
 
 
 class Unreadable(Exception):
@@ -94,6 +105,35 @@ def finished(runs, jobs):
         and all(run.get("status") == "completed" for run in runs)
 
 
+def line_run_green(run, base, token):
+    """Tell whether a run proves its commit on a version line.
+
+    A run of another workflow file, of a pull request, or of master or a tag
+    does not count. The jobs decide, not the run's own conclusion, in the same
+    way as without --line: a skipped job is not green.
+    """
+    if run.get("path") != WORKFLOW or run.get("event") != "push":
+        return False
+    if not re.fullmatch(r"\d+\.\d+", run.get("head_branch") or ""):
+        return False
+    if run.get("status") != "completed":
+        return False
+    jobs = fetch_all(f"{base}/{run['id']}/jobs", "jobs", token)
+    return bool(jobs) and all(job.get("conclusion") == "success" for job in jobs)
+
+
+def line_check(base, sha, token):
+    runs = fetch_all(f"{base}?head_sha={sha}", "workflow_runs", token)
+    green = [run for run in runs if line_run_green(run, base, token)]
+    if not green:
+        print(f"ci-green: no green run of {sha} on a line")
+        return 1
+    # Run IDs only grow, so the largest one is the newest run.
+    newest = max(green, key=lambda run: run["id"])
+    print(f"ci-green: {sha} is green on the line {newest['head_branch']}: run {newest['id']}")
+    return 0
+
+
 def poll_seconds():
     try:
         return max(float(os.environ.get("JIG_CI_POLL") or DEFAULT_POLL_SECONDS), 0.05)
@@ -102,15 +142,21 @@ def poll_seconds():
 
 
 def parse(argv):
-    """Return (wait seconds or None, positional words), or None for a usage error."""
+    """Return (wait seconds or None, line flag, positional words), or None for a usage error.
+
+    Only one option is taken, so --line with --wait in either order is refused.
+    """
     wait = None
+    line = False
     if argv[:1] == ["--wait"]:
         if len(argv) < 2 or not argv[1].isdigit():
             return None
         wait, argv = int(argv[1]), argv[2:]
+    elif argv[:1] == ["--line"]:
+        line, argv = True, argv[1:]
     if len(argv) not in (2, 3) or any(word.startswith("--") for word in argv):
         return None
-    return wait, argv
+    return wait, line, argv
 
 
 def main(argv):
@@ -118,7 +164,7 @@ def main(argv):
     if parsed is None:
         print(__doc__, file=sys.stderr)
         return 2
-    wait, words = parsed
+    wait, line, words = parsed
     clone, token_file = words[:2]
     commit = words[2] if len(words) == 3 else "HEAD"
 
@@ -133,6 +179,8 @@ def main(argv):
             raise Unreadable(f"cannot read owner/repo from origin: {origin}")
         sha = git(clone, "rev-parse", "--verify", f"{commit}^{{commit}}")
         base = f"/repos/{slug.group(1)}/actions/runs"
+        if line:
+            return line_check(base, sha, token)
         runs, jobs = read_runs(base, sha, token)
         if wait is not None:
             deadline = time.monotonic() + wait

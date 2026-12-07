@@ -11,6 +11,9 @@ from tests.support import LIMIT, POLL, ROOT, SHORT_CAP, TempTestCase, run, wait_
 CI_GREEN = ROOT / "tools" / "ci-green"
 TOKEN = "planted-token-value"
 SUCCESS = {"name": "build", "conclusion": "success"}
+# A run that proves its commit on a line, as the API lists it, once its jobs are green.
+LINE_RUN = {"path": ".github/workflows/ci.yml", "event": "push", "head_branch": "0.10",
+            "status": "completed"}
 
 
 def loopback_works():
@@ -258,6 +261,98 @@ class CiGreenTest(TempTestCase):
     def test_wait_without_a_number_of_seconds_is_a_usage_error(self):
         self.assertEqual(run([CI_GREEN, "--wait", "soon", self.clone, self.token],
                              env=self.env()).returncode, 2)
+
+    def head(self):
+        return run(["git", "-C", self.clone, "rev-parse", "HEAD"], env=self.env()).stdout.strip()
+
+    def line_runs(self, *runs):
+        """Give the fixture API these runs; each is (id, fields that differ from a
+        completed push run of ci.yml on the line 0.10, its jobs)."""
+        self.api.runs, self.api.jobs = [], {}
+        for run_id, fields, jobs in runs:
+            self.api.runs.append(dict(LINE_RUN, id=run_id, **fields))
+            self.api.jobs[run_id] = list(jobs)
+
+    def line_tool(self, *extra):
+        return run([CI_GREEN, "--line", self.clone, self.token, *extra],
+                   env=self.env(JIG_GITHUB_API=self.api.url))
+
+    def test_line_names_the_line_of_a_completed_run_of_ci_whose_jobs_all_succeeded(self):
+        # A push run of ci.yml on the line 0.10 has completed with two green jobs:
+        # the commit already passed CI, so the tool exits 0 and names the run.
+        self.line_runs((11, {}, [SUCCESS, dict(SUCCESS, name="other")]))
+        result = self.line_tool()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout,
+                         f"ci-green: {self.head()} is green on the line 0.10: run 11\n")
+
+    def test_line_names_the_newest_of_two_green_runs(self):
+        # The same commit went green on two lines; the later run is the one named.
+        self.line_runs((11, {"head_branch": "0.9"}, [SUCCESS]), (12, {}, [SUCCESS]))
+        result = self.line_tool()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("on the line 0.10: run 12", result.stdout)
+
+    def assert_no_green_line_run(self, *runs):
+        self.line_runs(*runs)
+        result = self.line_tool()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, f"ci-green: no green run of {self.head()} on a line\n")
+
+    def test_line_does_not_count_a_green_run_on_master(self):
+        # The only green run is the one of master, which is what the run of master
+        # itself would be: it proves nothing about a line, so the exit is 1.
+        self.assert_no_green_line_run((11, {"head_branch": "master"}, [SUCCESS]))
+
+    def test_line_does_not_count_a_run_of_the_line_that_is_still_in_progress(self):
+        # Every listed job of the line's run has succeeded, but the run goes on and a
+        # later job may still fail, so it is no proof yet and the exit is 1.
+        self.assert_no_green_line_run((11, {"status": "in_progress"}, [SUCCESS]))
+
+    def test_line_does_not_count_a_run_of_the_line_with_a_failed_job(self):
+        # The line's run completed but one of its jobs failed: exit 1.
+        self.assert_no_green_line_run(
+            (11, {}, [SUCCESS, {"name": "bad", "conclusion": "failure"}]))
+
+    def test_line_does_not_count_a_green_run_of_another_workflow_file(self):
+        # A green run on the line of a workflow other than ci.yml did not run the
+        # suite, so it does not stand for it: exit 1.
+        self.assert_no_green_line_run((11, {"path": ".github/workflows/other.yml"}, [SUCCESS]))
+
+    def test_line_exits_2_when_the_api_does_not_answer(self):
+        # Nothing listens on the port the tool is sent to: the answer cannot be
+        # read, so the exit is 2 with the error on stderr and no verdict on stdout.
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            port = closed.getsockname()[1]
+        result = run([CI_GREEN, "--line", self.clone, self.token],
+                     env=self.env(JIG_GITHUB_API=f"http://127.0.0.1:{port}"))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertTrue(result.stderr.startswith("ci-green: "), result.stderr)
+
+    def test_line_with_wait_is_a_usage_error_in_either_order(self):
+        # The lookup never waits, so asking it to is refused before any request.
+        self.line_runs((11, {}, [SUCCESS]))
+        for options in (["--line", "--wait", "5"], ["--wait", "5", "--line"]):
+            result = run([CI_GREEN, *options, self.clone, self.token],
+                         env=self.env(JIG_GITHUB_API=self.api.url))
+            self.assertEqual(result.returncode, 2, options)
+        self.assertEqual(self.api.answers, 0)
+
+    def test_line_reads_the_repo_and_commit_of_a_checkout_like_the_runners(self):
+        # On the CI runner, the checkout's origin is a plain https address with no
+        # .git and no credentials, and the workflow names the commit as a third
+        # word. The tool still finds the repo and asks about that commit, not HEAD.
+        first = self.head()
+        (self.clone / "file").write_text("changed\n")
+        self.git_commit_all(self.clone)
+        run(["git", "-C", self.clone, "remote", "set-url", "origin",
+             "https://github.com/someowner/somerepo"], env=self.env())
+        self.line_runs((11, {}, [SUCCESS]))
+        result = self.line_tool(first)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.api.seen_shas, {first})
 
 
 if __name__ == "__main__":
