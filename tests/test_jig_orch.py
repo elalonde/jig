@@ -71,8 +71,39 @@ SOCKETS = itertools.count(1)
 # flag file tmux-late is in HOME, the next new-session or respawn-pane is carried out
 # and then gives no reply for LATE_REPLY seconds, as from a busy server; the flag is used
 # up by it.
+#
+# While the flag file tmux-count-captures is in HOME, each capture-pane call adds a line
+# to tmux-captures: the pid of the caller, "bar" when the screen shows the input bar of
+# the Claude Code double and "nobar" when not, and "reported" once the supervisor log
+# holds the report of a dialog and "-" before. The pid tells the loop's calls from the
+# test's, and since the line is written at the call, a late look by the test cannot
+# move a report to a later poll.
+#
+# While the flag file tmux-empty-pid is in HOME, the next display-message gets the reply
+# that tmux gives right after new-session or kill-session: exit 0 and empty fields. The
+# flag is used up by it.
 TMUX_DOUBLE = '''#!/bin/bash
 if [ "$1" = send-keys ]; then printf '%s\\n' "$*" >> "$HOME/tmux-send-keys"; fi
+if [ "$1" = display-message ] && [ -e "$HOME/tmux-empty-pid" ]; then
+    rm -f "$HOME/tmux-empty-pid"
+    printf '\\t\\t\\t\\n'
+    exit 0
+fi
+if [ "$1" = capture-pane ] && [ -e "$HOME/tmux-count-captures" ]; then
+    screen="$HOME/tmux-screen.$$"
+    @TMUX@ -L @SOCKET@ "$@" > "$screen"
+    code=$?
+    cat "$screen"
+    shown=nobar
+    if grep -q "auto mode on" "$screen"; then shown=bar; fi
+    reported=-
+    if grep -qs "dialog: session" "$HOME/ws/reviews/demo/orch/supervisor.log"; then
+        reported=reported
+    fi
+    rm -f "$screen"
+    printf '%s %s %s\\n' "$PPID" "$shown" "$reported" >> "$HOME/tmux-captures"
+    exit "$code"
+fi
 if [ "$1" = new-session ]; then
     cat "$HOME/ws/reviews/demo/orch/events.log" >> "$HOME/events-at-new-session" 2>/dev/null
     echo "--" >> "$HOME/events-at-new-session"
@@ -242,13 +273,39 @@ class OrchTestCase(TempTestCase):
         return "auto mode on" in self.screen(session)
 
     def pane(self):
-        """Return the session's pane as tmux shows it, or None when the session is gone."""
-        result = self.tmux("display-message", "-p", "-t", f"={SESSION}:",
-                           "#{session_id}\t#{pane_dead}\t#{pane_pid}\t#{pane_start_command}")
-        if result.returncode != 0:
+        """Return the session's pane as tmux shows it, or None when the session is gone.
+
+        Right after new-session or kill-session, tmux can exit 0 with an empty pane pid:
+        the pane is not there yet, or not quite gone. Only a failed call says that the
+        session is gone, so on such a reply the helper reads the pane again, up to LIMIT.
+        """
+        def read():
+            result = self.tmux("display-message", "-p", "-t", f"={SESSION}:",
+                               "#{session_id}\t#{pane_dead}\t#{pane_pid}\t"
+                               "#{pane_start_command}")
+            if result.returncode != 0:
+                return "gone"
+            fields = result.stdout.rstrip("\n").split("\t", 3)
+            return fields if len(fields) == 4 and fields[2] else None
+
+        fields = wait_for(read)
+        if fields is None:
+            self.fail(f"tmux showed no pane pid of {SESSION} within {LIMIT} s")
+        if fields == "gone":
             return None
-        tmux_id, dead, pid, command = result.stdout.rstrip("\n").split("\t", 3)
+        tmux_id, dead, pid, command = fields
         return {"id": tmux_id, "dead": dead == "1", "pid": int(pid), "command": command}
+
+    def loop_captures(self):
+        """Return what each read of the pane by the loop showed, oldest first, as the tmux
+        double notes it while tmux-count-captures is in HOME: "reported" once the report
+        of a dialog is in the log, else "bar" or "nobar"."""
+        reads = []
+        for line in self.read(self.home / "tmux-captures").splitlines():
+            pid, shown, reported = line.split()
+            if int(pid) == self.loop_pid():
+                reads.append("reported" if reported == "reported" else shown)
+        return reads
 
     def recorded_ids(self):
         return self.read(self.reviews / "orch" / "session-ids")
@@ -1484,17 +1541,27 @@ class TestResumes(unittest.TestCase):
 class TestDialog(OrchTestCase):
     def test_dialog_is_reported_at_once_and_events_are_still_appended(self):
         # The session shows a dialog. The loop reports it once, to the tee and its log,
-        # within a few polls, and answers nothing. An inbox file that lands meanwhile
-        # still gets its line in the event file, and no key reaches the session.
+        # within the polls that the rule of a dialog counts and one more, and answers
+        # nothing. An inbox file that lands meanwhile still gets its line in the event
+        # file, and no key reaches the session.
+        (self.home / "tmux-count-captures").touch()
         self.start()
         (self.home / "claude-dialog").write_text("", encoding="utf-8")
-        began = time.monotonic()
         report = f"dialog: session {SESSION} shows no input bar"
         self.until(lambda: report in self.tee(), what="the dialog report")
-        # The polls that the rule of a dialog counts and one more, with a delay of a busy
-        # host at the redraw of the double and at the loop.
-        self.assertLess(time.monotonic() - began,
-                        (jig_tmux.DIALOG_POLLS + 1) * float(POLL) + 2 * BUSY_DELAY)
+        self.until(lambda: "reported" in self.loop_captures(),
+                   what="a read of the pane by the loop after the report")
+        # The polls are the loop's reads of the pane from the first with no input bar to
+        # the last before the report, not seconds, so a busy host that delays the loop or
+        # the redraw of the double changes no count.
+        shown = self.loop_captures()
+        polls = 0
+        for read in reversed(shown[:shown.index("reported")]):
+            if read != "nobar":
+                break
+            polls += 1
+        self.assertGreater(polls, 0, shown)
+        self.assertLessEqual(polls, jig_tmux.DIALOG_POLLS + 1, shown)
         self.assertIn(report, self.log())
         path = self.srv / "in" / PROJECT / "note.md"
         path.write_text("hello\n", encoding="utf-8")
@@ -1505,6 +1572,22 @@ class TestDialog(OrchTestCase):
         self.assertEqual(self.submitted(), [])
         self.assertEqual(self.keys_sent(), [])
         self.assertEqual(self.log().count(report), 1, "the dialog was reported twice")
+
+
+class TestPaneHelper(OrchTestCase):
+    def test_pane_reads_again_when_tmux_answers_with_an_empty_pane_pid(self):
+        # tmux answers once with exit 0 and an empty pane pid, as it can right after
+        # new-session, and then with the pane. The helper returns that pane, and does
+        # not take the empty reply for a session that is gone.
+        self.assertEqual(self.tmux("new-session", "-d", "-s", SESSION, "sleep 600").returncode,
+                         0)
+        shown = self.tmux("display-message", "-p", "-t", f"={SESSION}:", "#{pane_pid}")
+        (self.home / "tmux-empty-pid").touch()
+        pane = self.pane()
+        self.assertFalse((self.home / "tmux-empty-pid").exists(), "no empty reply was given")
+        self.assertIsNotNone(pane)
+        self.assertEqual(pane["pid"], int(shown.stdout))
+        self.assertFalse(pane["dead"])
 
 
 class ReportTestCase(OrchTestCase):
