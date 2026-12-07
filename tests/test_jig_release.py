@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import http.server
 import importlib.machinery
@@ -747,6 +748,166 @@ class PrepareScratchTest(ReleaseCase):
         self.assertTrue(folder.exists())
 
 
+# Jobs of the fake CI run: one still running, and one that has failed.
+RUNNING = {"name": "build", "conclusion": None}
+FAILED_JOB = {"name": "build", "conclusion": "failure"}
+
+
+def ci_green_processes(product):
+    """Return the IDs of the running ci-green processes that wait for CI of product."""
+    found = []
+    for entry in pathlib.Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            words = (entry / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if any(word.endswith(b"/ci-green") for word in words) \
+                and str(product).encode() in words and process_runs(int(entry.name)):
+            found.append(int(entry.name))
+    return found
+
+
+class PrepareCiWaitTest(ReleaseCase):
+    """prepare runs the clean-clone proof while it waits for CI on the release commit.
+
+    The fake CI run stays running until the test changes it, and the product's check in
+    the clean clone can mark its start or sleep, so that each test decides which of the
+    two ends first.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.tmp / "scratch-from-tmpdir"
+        self.extra_env = {"TMPDIR": str(self.root)}
+        self.api.jobs = {11: [RUNNING]}
+        # Far beyond the time that a test waits for prepare, so that a wait for CI ends
+        # in a test only by its result or because prepare ended it.
+        self.ci_wait = "600"
+        self.mark = self.tmp / "proof-started"
+        self.sleeper = self.tmp / "sleeper"
+        self.addCleanup(self.end_left_processes)
+
+    def end_left_processes(self):
+        # A broken prepare may leave its commands running; they must not outlive the test.
+        for pid in ci_green_processes(self.product):
+            os.kill(pid, signal.SIGKILL)
+        if self.sleeper.exists():
+            pid = int(self.sleeper.read_text(encoding="utf-8"))
+            if process_runs(pid):
+                os.kill(pid, signal.SIGKILL)
+
+    def clone_check(self, command):
+        """Give the product a check that first runs command, in the clean clone only."""
+        line = f"\tif [ -e .git ]; then {command}; fi\n"
+        self.change_product({"Makefile": MAKEFILE.replace("check:\n", "check:\n" + line, 1)})
+
+    def sleeping_check(self):
+        """Give the product a check that sleeps in the clean clone and names its sleep."""
+        self.clone_check(f"sleep 600 & echo $$! > {self.sleeper}.part; "
+                         f"mv {self.sleeper}.part {self.sleeper}; wait")
+
+    def when(self, ready, action):
+        """Do action once ready() holds, watched from a thread until the test ends."""
+        done = threading.Event()
+
+        def watch():
+            while not done.is_set():
+                if ready():
+                    action()
+                    return
+                done.wait(0.05)
+
+        thread = threading.Thread(target=watch, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(done.set)
+
+    def start_prepare(self):
+        """Start prepare outside tmux, for a run that ends before the rows."""
+        process = subprocess.Popen(
+            [str(RELEASE), PROJECT, "prepare", "--entry", str(self.entry), "--trailer",
+             TRAILER], env=self.tmux_env(), cwd=self.dev, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        return process
+
+    def finish(self, process):
+        out, err = process.communicate(timeout=120)
+        return process.returncode, out, err
+
+    def wait_for(self, path, process):
+        for _ in range(1200):
+            if path.exists() or process.poll() is not None:
+                break
+            time.sleep(0.05)
+        self.assertTrue(path.exists(), f"{path.name} did not appear")
+
+    def assert_only_the_lock_file(self):
+        self.assertEqual(list(self.root.iterdir()), [self.root / f"jig-build-{PROJECT}.lock"])
+
+    def test_the_proof_runs_while_ci_is_awaited_and_the_wait_is_logged_as_one_block(self):
+        # CI turns green only once the product's check in the clean clone has written
+        # its mark, within the 20 s that the wait allows. prepare passes, so the proof
+        # ran before the wait ended. The log holds the output of the wait as one block,
+        # after the last command of the proof.
+        self.clone_check(f"touch {self.mark}")
+        self.when(self.mark.exists, lambda: self.api.jobs.update({11: [SUCCESS]}))
+        code, out, _ = result = self.prepare()
+        self.assertEqual(code, 0, result)
+        self.assertIn("jig release: prepare 2/7: CI green on the release commit\n"
+                      "jig release: prepare 3/7: the clean-clone proof\n", out)
+        log = pathlib.Path(out.split("; output in ", 1)[1].splitlines()[0])
+        lines = log.read_text(encoding="utf-8").splitlines()
+        block = lines.index("the output of ci-green, which exited 0:")
+        commands = [at for at, line in enumerate(lines) if line.startswith("$ ")]
+        wait = min(at for at in commands if "/ci-green --wait " in lines[at])
+        clone = min(at for at in commands if lines[at].startswith("$ git clone "))
+        offline = max(at for at in commands if "unshare -rn make" in lines[at])
+        self.assertLess(wait, clone)
+        self.assertGreater(block, offline)
+
+    def test_a_wait_that_fails_during_a_make_of_the_proof_ends_it_and_fails_at_ci(self):
+        # The product's check in the clean clone sleeps, and CI fails once it sleeps:
+        # prepare fails at the step of CI with the reason of ci-green, the sleep of the
+        # check is gone, and so is the build folder.
+        self.sleeping_check()
+        self.when(self.sleeper.exists, lambda: self.api.jobs.update({11: [FAILED_JOB]}))
+        process = self.start_prepare()
+        result = self.finish(process)
+        self.assert_failed_at(result, "CI green on the release commit", "ci-green exited 1")
+        self.assertFalse(process_runs(int(self.sleeper.read_text(encoding="utf-8"))))
+        self.assert_only_the_lock_file()
+
+    def test_a_proof_that_fails_while_ci_is_awaited_ends_the_wait_and_fails_there(self):
+        # CI keeps running, and the product's check fails in the clean clone: prepare
+        # fails at the clean-clone proof at once, and no ci-green is left running.
+        self.change_product({"break-check": ""})
+        result = self.finish(self.start_prepare())
+        self.assert_failed_at(result, "the clean-clone proof", "make check exited")
+        self.assertEqual(ci_green_processes(self.product), [])
+        self.assert_only_the_lock_file()
+
+    def test_sigterm_while_the_proof_and_the_wait_run_ends_both(self):
+        # CI keeps running and the product's check sleeps in the clean clone. SIGTERM to
+        # prepare then: it fails at the clean-clone proof and exits 1, with neither the
+        # sleep nor ci-green left running and no build folder.
+        self.sleeping_check()
+        process = self.start_prepare()
+        self.wait_for(self.sleeper, process)
+        waits = ci_green_processes(self.product)
+        self.assertEqual(len(waits), 1, waits)
+        process.send_signal(signal.SIGTERM)
+        code, out, err = self.finish(process)
+        self.assertEqual(code, 1, (out, err))
+        self.assertEqual(err.splitlines(), [
+            "jig release: prepare failed at the clean-clone proof: stopped by SIGTERM"])
+        self.assertFalse(process_runs(int(self.sleeper.read_text(encoding="utf-8"))))
+        self.assertFalse(process_runs(waits[0]))
+        self.assert_only_the_lock_file()
+
+
 # A process that holds the lock of a prepare that runs: it takes flock on the file that
 # its argument names, writes its process ID there as prepare does, says "locked", and
 # waits until the test ends it.
@@ -827,6 +988,28 @@ class PrepareLockTest(ReleaseCase):
             f"jig release: cannot lock {root / f'jig-build-{PROJECT}.lock'}: Not a directory"])
         self.assertEqual(self.origin_head(), before)
 
+    def test_no_command_of_a_step_holds_the_lock_and_a_daemon_it_starts_keeps_none(self):
+        # The product's check in the clean clone lists the descriptors that it holds,
+        # and starts a daemon in a session of its own, as a compile can start the
+        # sccache server of the account. The list does not name the lock file, and once
+        # prepare has passed, with the daemon still running, the lock is free to take.
+        listing = self.tmp / "descriptors"
+        daemon = self.tmp / "daemon"
+        line = (f"\tif [ -e .git ]; then ls -l /proc/self/fd/ > {listing}; "
+                f"setsid sleep 600 < /dev/null > /dev/null 2>&1 & echo $$! > {daemon}; fi\n")
+        self.change_product({"Makefile": MAKEFILE.replace("check:\n", "check:\n" + line, 1)})
+        result = self.prepare()
+        self.assertEqual(result[0], 0, result)
+        pid = int(daemon.read_text(encoding="utf-8"))
+        self.addCleanup(lambda: process_runs(pid) and os.kill(pid, signal.SIGKILL))
+        self.assertTrue(process_runs(pid))
+        listed = listing.read_text(encoding="utf-8")
+        self.assertIn("/proc/", listed)
+        self.assertNotIn(str(self.lock), listed)
+        descriptor = os.open(self.lock, os.O_RDWR)
+        self.addCleanup(os.close, descriptor)
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_a_wrong_skip_check_name_is_refused_before_the_lock_is_asked(self):
         # Another run holds the lock, and the option names no row: the refusal of the
         # option comes first, so the caller learns of the typo, not of the other run.
@@ -880,6 +1063,20 @@ class PrepareCompileCacheTest(ReleaseCase):
     def calls(self):
         return [json.loads(line) for line in
                 self.sccache_log.read_text(encoding="utf-8").splitlines()]
+
+    def test_a_check_that_fails_in_the_clone_fails_the_step_with_no_run_without_the_cache(self):
+        # The product's check fails in the clean clone and records each of its runs
+        # there with the wrapper that it sees: the step fails at that first run, with
+        # sccache as its wrapper, and with no line of the fallback and no second run.
+        runs = self.tmp / "clone-checks"
+        line = f"\tif [ -e .git ]; then printf '%s\\n' \"$$RUSTC_WRAPPER\" >> {runs}; fi\n"
+        self.change_product({"Makefile": MAKEFILE.replace("check:\n", "check:\n" + line, 1),
+                             "break-check": ""})
+        code, out, err = result = self.prepare()
+        self.assert_failed_at(result, "the clean-clone proof", "make check exited")
+        self.assertNotIn("compile cache", out + err)
+        self.assertEqual(runs.read_text(encoding="utf-8").splitlines(),
+                         [str(self.bin / "sccache")])
 
     def test_the_offline_build_runs_through_a_server_of_its_own_in_its_namespace(self):
         # The server starts, make runs with the wrapper and the socket cache.sock in the

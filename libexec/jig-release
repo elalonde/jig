@@ -50,8 +50,16 @@ with the release commit of the run before.
     whose entry or unit counts differ makes a second commit "Release <X.Y.Z>" on top
     of the first.
   CI green on that commit: tools/ci-green --wait, with the seconds from
-    JIG_RELEASE_CI_WAIT (1800 unless set) and the token file
-    ~/.config/jig/<project>-token.
+    JIG_RELEASE_CI_WAIT (1800 unless set), counted from its start right after the
+    push, and the token file ~/.config/jig/<project>-token. prepare starts it as a
+    command of its own and does not wait for it: the clean-clone proof runs
+    meanwhile, and when the proof has passed, prepare waits for the end of ci-green
+    and the step passes or fails with its result. A ci-green that fails while the
+    proof runs ends the running command of the proof as SIGTERM does, the build
+    folder goes, and prepare fails at this step; a proof that fails ends ci-green
+    the same way and fails at its own step. SIGINT or SIGTERM ends both, and fails
+    the proof once it has started, else this step. The output of ci-green goes into
+    the log as one block when it ends, apart from the output of the proof.
   the clean-clone proof: in a fresh clone of that commit, make check, make package
     package-check source-archive, and make in the unpacked source archive under
     unshare -rn, which leaves it no network. The commands in the clone run with
@@ -274,6 +282,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -374,6 +383,10 @@ GIB = 1 << 30
 # SIGTERM to end itself and its children before SIGKILL: as long as jig run-check gives
 # its rows, because a row that prepare runs is stopped through jig run-check.
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+# The signal that the reader of the wait for CI sends to the main thread of prepare when
+# that wait fails while the clean-clone proof runs, so that a blocked wait for a command
+# of the proof returns and the proof ends at once, not at the end of its long build.
+WAIT_FAILED = signal.SIGUSR1
 GRACE_SECONDS = 30
 POLL_SECONDS = 0.05
 # The process table that group_runs reads.
@@ -410,6 +423,14 @@ class Interrupted(BaseException):
 
     It is no Exception, so that no handler of a failed command or of a disk error takes
     it for one and goes on with the step.
+    """
+
+
+class WaitFailed(Interrupted):
+    """The wait for CI failed while the clean-clone proof ran; it carries the reason.
+
+    It stops the proof by the same path as SIGTERM, so the command of the proof and its
+    children end before the build folder goes.
     """
 
 
@@ -728,6 +749,32 @@ def sums_text(directory):
     return "".join(lines)
 
 
+class Background:
+    """A command that runs beside the steps of prepare, with its output kept until it ends.
+
+    A thread reads the output, so that a command that prints much never blocks on a full
+    pipe, and calls on_end with the exit code once the command has ended.
+    """
+
+    def __init__(self, command, process, on_end):
+        self.command = command
+        self.process = process
+        self.lines = []
+        self.thread = threading.Thread(target=self.read, args=(on_end,), daemon=True)
+        self.thread.start()
+
+    def read(self, on_end):
+        with self.process.stdout:
+            for line in self.process.stdout:
+                self.lines.append(line)
+        on_end(self.process.wait())
+
+    def join(self):
+        # Short slices, so that SIGINT or SIGTERM reaches the main thread at once.
+        while self.thread.is_alive():
+            self.thread.join(POLL_SECONDS)
+
+
 class Prepare:
     def __init__(self, project, entry_file, trailer, skip_checks=()):
         self.project = project
@@ -756,6 +803,13 @@ class Prepare:
         self.staging = None
         self.log = None
         self.commit = None
+        self.step = STEPS[0]
+        # The wait for CI while it runs; armed while the clean-clone proof runs, which
+        # a failure of that wait must end. ci_code and ci_output hold its result.
+        self.wait = None
+        self.armed = False
+        self.ci_code = None
+        self.ci_output = ""
 
     def logged(self, command, cwd, capture=False, env=None, show=None, sweep=False):
         """Run a command with its output in the log; return the code, and the text if asked.
@@ -854,7 +908,7 @@ class Prepare:
         finally:
             # A signal in the middle of the removal would leave half a folder behind; it
             # waits until the removal is over.
-            masked = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+            masked = signal.pthread_sigmask(signal.SIG_BLOCK, (*STOP_SIGNALS, WAIT_FAILED))
             try:
                 if not remove_tree(folder):
                     print(f"jig release: scratch folder {folder} not removed",
@@ -908,8 +962,6 @@ class Prepare:
                              f"in {cwd}; output in {self.log}")
 
     def run(self):
-        steps = (self.release_commit, self.ci_green, self.clean_clone, self.release_files,
-                 self.terms_and_privacy, self.rows, self.sums)
         # The lock comes before the first step, so a run that finds another one
         # running makes no release commit and changes nothing.
         refused = self.take_lock()
@@ -917,20 +969,27 @@ class Prepare:
             return refused
         for number in STOP_SIGNALS:
             signal.signal(number, on_stop_signal)
-        name = STEPS[0]
+        signal.signal(WAIT_FAILED, self.on_wait_failed)
         try:
-            for number, (name, step) in enumerate(zip(STEPS, steps), 1):
-                print(f"jig release: prepare {number}/{len(STEPS)}: {name}", flush=True)
-                try:
-                    step()
-                except (StepFailed, OSError) as error:
-                    # A disk error is a failed step too: it gets the same one line, and
-                    # the same removal of the partial staging directory, not a traceback.
-                    if isinstance(error, OSError):
-                        error = f"{error.filename or 'a file'}: {error.strerror or error}"
-                    return self.failed(name, error)
+            try:
+                self.steps()
+            finally:
+                # The wait for CI must not outlive prepare, however the run ends. The
+                # run is over here, so a signal now must not cut that stop short.
+                self.armed = False
+                for number in STOP_SIGNALS:
+                    signal.signal(number, signal.SIG_IGN)
+                self.end_wait(stop=True)
+        except WaitFailed:
+            return self.failed(STEPS[1], self.ci_reason())
         except Interrupted as stop:
-            return self.failed(name, f"stopped by {signal.Signals(stop.args[0]).name}")
+            return self.failed(self.step, f"stopped by {signal.Signals(stop.args[0]).name}")
+        except (StepFailed, OSError) as error:
+            # A disk error is a failed step too: it gets the same one line, and the
+            # same removal of the partial staging directory, not a traceback.
+            if isinstance(error, OSError):
+                error = f"{error.filename or 'a file'}: {error.strerror or error}"
+            return self.failed(self.step, error)
         if self.skip_check is not None:
             print(f"jig release: {self.project} {self.version} is prepared: {self.commit}, "
                   f"with the row {self.skip_check} skipped")
@@ -938,6 +997,39 @@ class Prepare:
             print(f"jig release: {self.project} {self.version} is prepared: {self.commit}, "
                   f"files in {self.staging}")
         return 0
+
+    def begin(self, number):
+        self.step = STEPS[number - 1]
+        print(f"jig release: prepare {number}/{len(STEPS)}: {self.step}", flush=True)
+
+    def steps(self):
+        """Run the steps in order; the first that fails raises.
+
+        The wait for CI takes about as long as the clean-clone proof, and the two read
+        nothing of each other, so the proof runs while CI is awaited. Both must pass
+        before the release files. A failure of either ends the other at once: a red
+        CI run stops the long build, and a failed build stops the wait.
+        """
+        self.begin(1)
+        self.release_commit()
+        self.begin(2)
+        self.start_wait()
+        self.begin(3)
+        self.armed = True
+        try:
+            # A wait that failed before the proof began sent no signal, because
+            # nothing was armed yet; it stops the proof before its first command.
+            if self.wait.process.returncode not in (None, 0):
+                self.armed = False
+                raise WaitFailed(WAIT_FAILED)
+            self.clean_clone()
+        finally:
+            self.armed = False
+        self.ci_result()
+        for number, step in ((4, self.release_files), (5, self.terms_and_privacy),
+                             (6, self.rows), (7, self.sums)):
+            self.begin(number)
+            step()
 
     def failed(self, name, reason):
         if self.staging is not None:
@@ -1040,15 +1132,66 @@ class Prepare:
                              f"and a rerun of prepare pushes it")
         print(f"jig release: release commit {self.commit} pushed", flush=True)
 
-    def ci_green(self):
+    def start_wait(self):
+        """Start the wait for CI on the release commit as a command of its own, and return.
+
+        Its time limit counts from here, right after the push, as ci-green counts it.
+        """
         text = os.environ.get("JIG_RELEASE_CI_WAIT") or str(DEFAULT_CI_WAIT)
         if not text.isdigit():
             raise StepFailed(f"JIG_RELEASE_CI_WAIT is not a number of seconds: {text}")
         token = pathlib.Path(os.path.expanduser(f"~/.config/jig/{self.project}-token"))
-        code, output = self.logged([ROOT / "tools" / "ci-green", "--wait", text, self.product,
-                                    token, self.commit], self.product, capture=True)
-        if code != 0:
-            raise StepFailed(f"ci-green exited {code}: {last_line(output)}")
+        command = [ROOT / "tools" / "ci-green", "--wait", text, self.product, token,
+                   self.commit]
+        with open(self.log, "a", encoding="utf-8") as stream:
+            stream.write(f"$ {' '.join(map(str, command))}  (in {self.product}); "
+                         f"its output follows when it ends\n")
+        process = self.start(command, self.product, None, subprocess.PIPE)
+        self.wait = Background(command, process, self.on_wait_end)
+
+    def on_wait_end(self, code):
+        # Runs in the reader thread of the wait. Only the main thread can stop the
+        # command of the proof, so it gets a signal that interrupts its wait.
+        if code != 0 and self.armed:
+            signal.pthread_kill(threading.main_thread().ident, WAIT_FAILED)
+
+    def on_wait_failed(self, _signum, _frame):
+        # A signal that comes after the proof has ended changes nothing: the step of
+        # CI then reads the result of the wait itself.
+        if self.armed:
+            self.armed = False
+            raise WaitFailed(WAIT_FAILED)
+
+    def end_wait(self, stop=False):
+        """Wait for the end of the wait for CI, or end it with stop, and log its output.
+
+        The output goes into the log as one block once the wait has ended, so that it
+        does not mix with the output of the proof that ran meanwhile.
+        """
+        wait = self.wait
+        if wait is None:
+            return
+        if stop and wait.process.poll() is None:
+            stop_group(wait.process)
+        wait.join()
+        self.wait = None
+        self.ci_code = wait.process.wait()
+        self.ci_output = "".join(wait.lines)
+        with open(self.log, "a", encoding="utf-8") as stream:
+            stream.write(f"the output of {wait.command[0].name}, which exited "
+                         f"{self.ci_code}:\n{self.ci_output}")
+            if self.ci_output and not self.ci_output.endswith("\n"):
+                stream.write("\n")
+
+    def ci_reason(self):
+        return f"ci-green exited {self.ci_code}: {last_line(self.ci_output)}"
+
+    def ci_result(self):
+        """End the step of CI with the result of its wait, once the proof has passed."""
+        self.end_wait()
+        if self.ci_code != 0:
+            self.step = STEPS[1]
+            raise StepFailed(self.ci_reason())
 
     def clean_clone(self):
         make_private_dirs(self.scratch_root)
