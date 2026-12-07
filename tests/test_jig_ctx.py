@@ -12,8 +12,8 @@ import pathlib
 import shutil
 import time
 
-from tests.support import CLAUDE_DOUBLE, ROOT, TempTestCase, run
-from tests.test_jig_orch import POLL, OrchTestCase
+from tests.support import CLAUDE_DOUBLE, LIMIT, POLL, QUIET, ROOT, TempTestCase, run, wait_for
+from tests.test_jig_orch import OrchTestCase
 from tests.test_jig_orch import SESSION as ORCH_SESSION
 
 TOOL = ROOT / "libexec" / "jig-ctx"
@@ -263,17 +263,15 @@ class JigCtxTest(TempTestCase):
         # test has written the file, and writes what it printed and its exit code to files.
         out, code = self.tmp / "out", self.tmp / "code"
         path = self.ctx_dir / f"{SESSION}.json"
-        self.start_session(f"until [ -e {path} ]; do sleep 0.1; done; "
+        self.start_session(f"until [ -e {path} ]; do sleep {POLL}; done; "
                            f"{TOOL} > {out} 2>&1; echo $? > {code}; sleep 60")
         # The figure is from 50 ms after the process in the pane started, so it is this
         # session's own. A figure from the first tick of the clock after the start reads
         # as none, because jig ctx rounds the start up to the next tick.
         moment = self.pane_started() + datetime.timedelta(milliseconds=50)
         context_file(self.ctx_dir, SESSION, 1000, moment, modified=moment)
-        deadline = time.monotonic() + 20
-        while not code.exists() or not code.read_text():
-            self.assertLess(time.monotonic(), deadline, "the tool in tmux did not finish")
-            time.sleep(0.1)
+        self.assertTrue(wait_for(lambda: code.exists() and code.read_text()),
+                        "the tool in tmux did not finish")
         self.assertEqual((out.read_text(), code.read_text()), (f"1000/{WINDOW}\n", "0\n"))
 
     def test_a_file_written_before_the_running_session_started_is_none(self):
@@ -313,17 +311,18 @@ class JigCtxTest(TempTestCase):
 # session sees no file until the test writes one, then exits at once; the second sees the
 # same file as written before it started, often in the same second, and goes on as the
 # usual double with an input bar. The supervisor passes only PATH into the session, so
-# the paths are written in.
+# the paths are written in. The first session looks for the file every POLL seconds for
+# at least LIMIT seconds, the most that the test waits for it.
 ROLLOVER_DOUBLE = '''#!/bin/bash
 echo start >> "$HOME/ctx-starts"
 export JIG_CTX_DIR=@CTX_DIR@
-for attempt in $(seq 150); do
+for attempt in $(seq @POLLS@); do
     reading=$(@TOOL@ 2>/dev/null)
     code=$?
     echo "$code $reading" >> "$HOME/ctx-readings"
     [ "$code" = 3 ] && exit 0
     [ "$reading" = "none (no file)" ] || break
-    sleep 0.2
+    sleep @POLL@
 done
 exec claude-double "$@"
 '''
@@ -335,7 +334,8 @@ class RolloverTest(OrchTestCase):
         ctx_dir.mkdir()
         self.script("claude-double", CLAUDE_DOUBLE)
         self.script("claude", ROLLOVER_DOUBLE.replace("@CTX_DIR@", str(ctx_dir))
-                    .replace("@TOOL@", str(TOOL)))
+                    .replace("@TOOL@", str(TOOL)).replace("@POLLS@", str(round(LIMIT / POLL)))
+                    .replace("@POLL@", str(POLL)))
         self.assertEqual(self.orch("start").returncode, 0, self.log())
         self.until(lambda: "none (no file)" in self.read(self.home / "ctx-readings"),
                    what="the first session's reading")
@@ -349,6 +349,6 @@ class RolloverTest(OrchTestCase):
                     if not line.endswith("none (no file)")]
         self.assertEqual(readings, [f"3 210000/{WINDOW}", "2 none (before session start)"])
         # The fresh session stays up: a few polls later there is still no third start.
-        time.sleep(6 * float(POLL))
+        time.sleep(QUIET)
         self.assertTrue(self.alive())
         self.assertEqual(self.read(self.home / "ctx-starts").splitlines(), ["start", "start"])

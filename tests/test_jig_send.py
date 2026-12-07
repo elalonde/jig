@@ -9,9 +9,9 @@ in the worker home.
 
 import os
 import re
-import time
 
-from tests.support import CLAUDE_DOUBLE, ROOT, TempTestCase, run
+from tests import support
+from tests.support import CLAUDE_DOUBLE, QUIET, ROOT, SHORT_CAP, TempTestCase, run
 from tests.test_start import SSH_DOUBLE
 
 JIG = ROOT / "bin" / "jig"
@@ -70,12 +70,14 @@ class SendCase(TempTestCase):
         conf.write_text(text, encoding="utf-8")
 
     def base_env(self, **extra):
-        # An empty install root makes the dispatcher run this tree. The pause and the
-        # check are at test scale; the default check waits five seconds.
+        # An empty install root makes the dispatcher run this tree. The pause before
+        # Enter is a short quiet time. The time allowed for each check of the input box
+        # is SHORT_CAP, so that a busy host that delays the double's screen never makes
+        # a text look as if it did not arrive or was not submitted.
         env = self.env(JIG_ROOT=str(self.tmp / "no-install"),
                        PATH=f"{self.bin_dir}:{os.environ['PATH']}", JIG_SSH=str(self.ssh),
                        WORKER_HOME=str(self.worker_home), TMUX_TMPDIR=str(self.tmux_dir),
-                       JIG_SEND_PAUSE="0.2", JIG_SEND_CHECK="2")
+                       JIG_SEND_PAUSE=str(QUIET), JIG_SEND_CHECK=str(SHORT_CAP))
         env.update(extra)
         return env
 
@@ -93,11 +95,8 @@ class SendCase(TempTestCase):
         created = run(["tmux", "new-session", "-d", "-s", session, "-x", "200", "-y", "50",
                        self.bin_dir / "claude"], env=self.base_env(HOME=str(self.worker_home)))
         self.assertEqual(created.returncode, 0, created.stderr)
-        deadline = time.monotonic() + 10
-        while wait_for not in self.screen(session):
-            if time.monotonic() >= deadline:
-                self.fail(f"the double never showed {wait_for!r}")
-            time.sleep(0.1)
+        if not support.wait_for(lambda: wait_for in self.screen(session)):
+            self.fail(f"the double never showed {wait_for!r}")
 
     def send(self, *words, unit="demo"):
         return run([JIG, "send", "jig", unit, *words], env=self.base_env())

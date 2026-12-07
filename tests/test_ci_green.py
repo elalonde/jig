@@ -6,7 +6,7 @@ import time
 import unittest
 import urllib.parse
 
-from tests.support import ROOT, TempTestCase, run
+from tests.support import LIMIT, POLL, ROOT, SHORT_CAP, TempTestCase, run, wait_for
 
 CI_GREEN = ROOT / "tools" / "ci-green"
 TOKEN = "planted-token-value"
@@ -24,10 +24,16 @@ def loopback_works():
         try:
             server.bind(("127.0.0.1", 0))
             server.listen(1)
-            with socket.create_connection(server.getsockname(), timeout=5):
+            with socket.create_connection(server.getsockname(), timeout=SHORT_CAP):
                 return True
         except OSError:
             return False
+
+
+# The least time after which a fixture CI changes in a test of the wait: long against
+# a wait that ends too early, as one that counts in milliseconds would, and short
+# against the wait's limit of LIMIT seconds.
+CHANGE_AFTER = 1
 
 
 class FakeApi(http.server.ThreadingHTTPServer):
@@ -40,6 +46,9 @@ class FakeApi(http.server.ThreadingHTTPServer):
         self.status = 200
         self.seen_auth = set()
         self.seen_shas = set()
+        # The count of the answers sent, so that a test can change CI only once the
+        # tool has read it, however late a busy host lets the tool start.
+        self.answers = 0
 
     @property
     def url(self):
@@ -74,6 +83,7 @@ class FakeApiHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+        api.answers += 1
 
 
 @unittest.skipUnless(loopback_works(), "no loopback network for the fake API")
@@ -89,7 +99,7 @@ class CiGreenTest(TempTestCase):
         self.token.write_text(f"{TOKEN}\n")
 
         self.api = FakeApi()
-        thread = threading.Thread(target=self.api.serve_forever, args=(0.05,), daemon=True)
+        thread = threading.Thread(target=self.api.serve_forever, args=(POLL,), daemon=True)
         thread.start()
         self.addCleanup(self.api.server_close)
         self.addCleanup(self.api.shutdown)
@@ -97,13 +107,33 @@ class CiGreenTest(TempTestCase):
     def tool(self, *extra, wait=None):
         options = [] if wait is None else ["--wait", str(wait)]
         return run([CI_GREEN, *options, self.clone, self.token, *extra],
-                   env=self.env(JIG_GITHUB_API=self.api.url, JIG_CI_POLL="0.1"))
+                   env=self.env(JIG_GITHUB_API=self.api.url, JIG_CI_POLL=str(POLL)))
 
-    def later(self, seconds, *jobs):
-        """Replace the jobs of the one run after a delay, as CI does when a job ends."""
-        timer = threading.Timer(seconds, lambda: self.api.jobs.update({11: list(jobs)}))
-        timer.start()
-        self.addCleanup(timer.cancel)
+    def after_reads(self, answers, action):
+        """Run action once the fake API has sent that many answers and CHANGE_AFTER
+        seconds have passed, as CI changes when a job ends. The answers make sure that
+        the tool read CI as it was at least once, however late a busy host lets it
+        start; the time makes a wait that ends too early end before the change."""
+        done = threading.Event()
+        start = time.monotonic()
+
+        def changes():
+            return self.api.answers >= answers and time.monotonic() - start >= CHANGE_AFTER
+
+        def watch():
+            wait_for(lambda: done.is_set() or changes())
+            if not done.is_set() and changes():
+                action()
+
+        thread = threading.Thread(target=watch, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(done.set)
+
+    def later(self, *jobs):
+        """Replace the jobs of the one run after the tool's first read of the run and
+        its jobs, and no sooner than CHANGE_AFTER, as CI does when a job ends."""
+        self.after_reads(2, lambda: self.api.jobs.update({11: list(jobs)}))
 
     def one_run(self, *jobs):
         self.api.runs = [{"id": 11, "status": "completed"}]
@@ -172,28 +202,31 @@ class CiGreenTest(TempTestCase):
         self.assertEqual(self.tool("no-such-commit").returncode, 2)
 
     def test_wait_ends_green_when_a_running_job_succeeds_later(self):
-        # The job still runs at the first read and succeeds a second later, well
-        # inside the 30 s allowed: the wait sees the success and exits 0.
+        # The job still runs at the first read and succeeds a second or more later,
+        # well inside the time allowed: the wait sees the success and exits 0.
         self.one_run(SUCCESS, {"name": "running", "conclusion": None})
-        self.later(1, SUCCESS, dict(SUCCESS, name="running"))
-        result = self.tool(wait=30)
+        self.later(SUCCESS, dict(SUCCESS, name="running"))
+        result = self.tool(wait=LIMIT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_wait_ends_at_once_on_a_completed_red_job(self):
         # One job has failed while another still runs: nothing can make the commit
-        # green, so the tool exits 1 long before its 30 s are up.
+        # green, so the tool exits 1 long before its time is up. A run that ends at
+        # once takes well under a second, and a busy host adds BUSY_DELAY at a few of
+        # its steps; a tool that waited for its limit would take LIMIT seconds.
         self.one_run({"name": "bad", "conclusion": "failure"},
                      {"name": "running", "conclusion": None})
         started = time.monotonic()
-        result = self.tool(wait=30)
+        result = self.tool(wait=LIMIT)
         self.assertEqual(result.returncode, 1)
-        self.assertLess(time.monotonic() - started, 10)
+        self.assertLess(time.monotonic() - started, 2 * SHORT_CAP)
         self.assertNotIn("not finished", result.stdout)
 
     def test_wait_goes_on_while_a_run_is_in_progress_with_only_green_jobs_listed(self):
         # The run is still in progress though its one listed job has succeeded, as when
-        # a second job waits for the first and is not listed yet. A second later that
-        # job appears, failed, and the run completes: the wait saw it, and exits 1.
+        # a second job waits for the first and is not listed yet. After the tool has
+        # read that, and a second or more later, the job appears, failed, and the run
+        # completes: the wait saw it, and exits 1.
         self.api.runs = [{"id": 11, "status": "in_progress"}]
         self.api.jobs = {11: [SUCCESS]}
 
@@ -201,10 +234,8 @@ class CiGreenTest(TempTestCase):
             self.api.jobs[11] = [SUCCESS, {"name": "later", "conclusion": "failure"}]
             self.api.runs = [{"id": 11, "status": "completed"}]
 
-        timer = threading.Timer(1, complete)
-        timer.start()
-        self.addCleanup(timer.cancel)
-        result = self.tool(wait=30)
+        self.after_reads(2, complete)
+        result = self.tool(wait=LIMIT)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("ci-green: later: failure", result.stdout)
 
@@ -217,12 +248,11 @@ class CiGreenTest(TempTestCase):
         self.assertIn("CI not finished", result.stdout.splitlines()[-1])
 
     def test_wait_keeps_reading_until_the_first_run_appears(self):
-        # CI has not yet made a run for the commit when the wait starts; the run
-        # appears and succeeds a second later, so the result is green.
-        timer = threading.Timer(1, self.one_run, args=(SUCCESS,))
-        timer.start()
-        self.addCleanup(timer.cancel)
-        result = self.tool(wait=30)
+        # CI has not yet made a run for the commit when the wait starts; after the
+        # tool's first read, and a second or more later, the run appears and succeeds,
+        # so the result is green.
+        self.after_reads(1, lambda: self.one_run(SUCCESS))
+        result = self.tool(wait=LIMIT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_wait_without_a_number_of_seconds_is_a_usage_error(self):
