@@ -160,9 +160,10 @@ Each run of prepare writes a log of its own,
 of the version and one more than the highest of that version for each later run, so
 that a rerun does not write over the output of a failed run; the line "jig release:
 version <X.Y.Z>; output in <path>" names it. The log holds the output of the
-commands, and before each step and each command the line "# <time> load <l1> <l5>
-<l15>", with the time in the form of date -Iseconds and the load averages of
-/proc/loadavg, or "load unknown" when that file cannot be read. Its last line is one
+commands, and before each step and each command the line "# <time> load <loads>",
+with the time in the form of date -Iseconds and, as <loads>, the three load averages
+of /proc/loadavg, over one, five and fifteen minutes, or "unknown" when that file
+cannot be read. Its last line is one
 more such line followed by "passed" or by "failed at <step>". These lines show which
 step took long and how busy the host was then; no step reads them.
 
