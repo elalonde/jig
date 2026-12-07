@@ -299,8 +299,12 @@ class TestStates(BranchTest):
 class TestRefusals(BranchTest):
 
     def batch_process(self):
-        """Return the pid of a process that looks like a running jig batch."""
-        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
+        """Return the pid of a process that looks like a running jig batch.
+
+        It waits for a signal rather than for a fixed time, so it still runs however
+        long a busy host makes the test, and the cleanup kills it.
+        """
+        process = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()",
                                     "jig-batch"])
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)

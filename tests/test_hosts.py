@@ -10,7 +10,7 @@ import sys
 import time
 import unittest.mock
 
-from tests.support import ROOT, TempTestCase
+from tests.support import LIMIT, ROOT, SHORT_CAP, TempTestCase
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -162,13 +162,19 @@ class ReachTest(TempTestCase):
         self.assertEqual(str(caught.exception), "cannot reach host relay at 192.0.2.7")
 
     def test_an_ssh_that_hangs_is_stopped_at_the_limit_and_refused(self):
-        self.ssh_double("exec sleep 30")
+        # The stand-in hangs far past the limit, so the check returns only because it
+        # stopped ssh: not before the limit, and before twice the limit. The limit is
+        # longer than the delays of a busy host at the start of ssh and at the wait,
+        # so a check that waited twice as long as it should still fails on such a host.
+        self.ssh_double(f"exec sleep {LIMIT}")
         started = time.monotonic()
         with self.environment(), self.assertRaises(jig_hosts.HostError) as caught:
-            jig_hosts.reach("relay", self.hosts, limit=1)
-        self.assertLess(time.monotonic() - started, 5)
+            jig_hosts.reach("relay", self.hosts, limit=SHORT_CAP)
+        waited = time.monotonic() - started
+        self.assertGreaterEqual(waited, SHORT_CAP)
+        self.assertLess(waited, 2 * SHORT_CAP)
         self.assertEqual(str(caught.exception), "cannot reach host relay at 192.0.2.7")
-        self.assertIn("ConnectTimeout=1", self.logged_args())
+        self.assertIn(f"ConnectTimeout={SHORT_CAP}", self.logged_args())
 
     def test_a_host_that_is_not_in_the_list_is_refused_before_ssh_runs(self):
         self.ssh_double("exit 0")

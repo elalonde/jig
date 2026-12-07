@@ -8,7 +8,7 @@ import sys
 import unittest
 from unittest import mock
 
-from tests.support import ROOT, TempTestCase
+from tests.support import POLL, ROOT, TempTestCase
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -91,7 +91,7 @@ class SlotCase(TempTestCase):
         self.heavy = self.tmp / "heavy"
         patcher = mock.patch.dict(os.environ, {"JIG_SRV": str(self.srv),
                                                "JIG_HEAVY_DIR": str(self.heavy),
-                                               "JIG_HEAVY_POLL": "0.05"})
+                                               "JIG_HEAVY_POLL": str(POLL)})
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.pop(jig_checks.HELD, None)
@@ -284,7 +284,7 @@ class TakeTest(SlotCase):
         self.assertIn(f"a file of {ACCOUNT}", str(caught.exception))
 
     def test_the_poll_time_may_be_a_decimal_and_must_be_above_0(self):
-        self.assertEqual(jig_checks.poll_seconds(), 0.05)
+        self.assertEqual(jig_checks.poll_seconds(), POLL)
         for text in ("0", "soon", "-1"):
             with self.subTest(text):
                 os.environ["JIG_HEAVY_POLL"] = text
