@@ -5,6 +5,96 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.18
+
+What changed: `jig release prepare` builds its clean-clone proof in one
+fixed folder for each project, and its offline build uses the compile
+cache of the account. Up to 0.10.17 each run cloned into a new folder,
+and sccache has the path of a crate in its key, so each crate of the
+product missed the cache at each release; the offline build ran without
+the cache at all, so it compiled each crate and each dependency.
+
+The proof now builds in `jig-build-<project>/` under the scratch root:
+the clone in `clone/`, the source archive unpacked into `offline/`, with
+its one top folder renamed `source`, and the temporary files in `tmp/`.
+Before the proof, `prepare` removes that folder whole, with anything a
+run that SIGKILL or a crash ended left in it, and makes it again, empty,
+with mode 700; a removal that fails fails the step with the one line
+`jig release: build folder <path> not removed`. The folder still goes at
+the end of the step. The folder of the terms check stays a new folder.
+The line of the free space of the scratch root now comes after the
+removal, so it counts the space that an old build held.
+
+One run at a time: before its first step, and after the check of
+`--skip-check`, `prepare` takes an exclusive `flock` lock on
+`jig-build-<project>.lock` under the scratch root, writes its process ID
+into the file, and holds the lock until it exits. While another run holds
+it, `prepare` exits 1 with `jig release: another prepare of <project>
+runs (pid <pid>) and uses <path>` and changes nothing. A lock file that
+cannot be made or locked exits 1 with `jig release: cannot lock <path>:
+<reason>`. A lock file that stays after its run holds no lock. Only the
+`prepare` process holds the lock, not the commands it runs, because a
+compile in the clone can start the sccache server of the account, which
+would keep an inherited lock for as long as it runs. `publish` and
+`verify` take no lock.
+
+The compile cache: the builds in the clone keep the environment of
+`prepare`, with `RUSTC_WRAPPER` when the account sets it, as before. When
+`RUSTC_WRAPPER` names a program with the file name `sccache`, the offline
+build starts a sccache server of its own inside the namespace of
+`unshare -rn`, with the environment of `prepare`, so with the cache
+directory of the account, on the socket `cache.sock` in the build folder
+(`SCCACHE_SERVER_UDS`), with `SCCACHE_IDLE_TIMEOUT=60` and
+`SCCACHE_NO_DAEMON=1`. Without `SCCACHE_NO_DAEMON` the sccache server
+leaves the process group and session of its caller; with it, the server
+stays a process of the step, and SIGINT or SIGTERM ends it with the other
+processes of the step. `make` runs in the same namespace with
+`RUSTC_WRAPPER` and the same settings, and the server is stopped after
+it. What is left in the process group of that command is then ended, so
+a stop that fails does not fail the step and leaves no server. When the
+socket is not there after 10 s, or the start fails, `prepare` prints `jig
+release: offline build without the compile cache: <reason>` and runs
+`make` without `RUSTC_WRAPPER`. When `make` fails with the cache, it
+prints `jig release: offline build failed with the compile cache; again
+without it`, removes `offline/`, unpacks the archive again and runs
+`make` once more without `RUSTC_WRAPPER`; that run decides. So the cache
+never fails the proof. With another wrapper, or none, the offline build
+runs without one, as before. The offline build still runs under
+`unshare -rn`, after the probe and without `LINT_TERMS`, and CI must
+still be green.
+
+Files and formats: changed files: `libexec/jig-release` and its tests in
+`tests/test_jig_release.py`, with a new fixture `tests/fixtures/sccache`
+that records its calls and serves no compile. New paths under the
+scratch root of the account: the folder `jig-build-<project>/`, there
+only while `prepare` runs, and the file `jig-build-<project>.lock`, which
+stays. New output lines of `prepare`: the refusal of a second run, the
+failed lock, the failed removal of the build folder, and the two lines of
+the build without the cache. No state file, no ledger format and no
+other tool changes.
+
+Migration: the host and its projects move to 0.10.18 with `jig upgrade`,
+as for 0.10.17. A project changes none of its files: `prepare` makes the
+build folder and the lock file under the scratch root itself. There is
+one step for each project:
+
+1. In the account that runs `prepare`, the first cleanup task of the
+   project after the release of 0.10.18 removes each folder that an
+   earlier run of `prepare` left under the scratch root of the project,
+   when there are any, and names each with its size in its report. These
+   are the folders whose name starts with `jig-release.`: scratch
+   folders of 0.10.14 to 0.10.17 that SIGKILL or a crash left. The
+   scratch root is `SCRATCH_DIR` of the conf file of the account, else
+   `TMPDIR`, else `~/.cache/jig/<project>/tmp/`. No build of 0.10.18
+   reads such a folder, because the build folder has another name, so
+   the step only frees disk space. The task runs when no `prepare` of
+   the project runs, so it removes no folder in use, and it keeps the
+   file `jig-build-<project>.lock`. A project that Eric paused gets no
+   step.
+
+Requested by: Eric, 2026-12-06: "I see no risk to correctness to use
+caches during prepare steps".
+
 ## 0.10.17
 
 What changed: the text that every task loads is shorter. Each task loads
