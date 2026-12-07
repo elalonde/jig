@@ -585,7 +585,11 @@ Stop the item and ask Eric for:
 - Each release plan, a patch too, ends with a cleanup task after the release
   task, in each account that builds. The task deletes scratch builds, the
   build output of scratch copies, mutant and probe trees, temporary folders,
-  and caches that can be made again. It names each path that it deletes, with
+  and caches that can be made again. It keeps the cache directory of the
+  compile cache of the account (`SCCACHE_DIR`, or the default of sccache),
+  because the next release reads it, sccache keeps it under its own size
+  limit, and without it each crate misses the cache again at each release,
+  a loss that no check shows. It names each path that it deletes, with
   its size, in its report. It keeps every record, history and input of the
   next task: the clones and their history, `impl/log/`, the files under
   `~/ws/reviews/@PROJECT@/` that jig's rules name, the staged release files,

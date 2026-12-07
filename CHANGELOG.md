@@ -63,9 +63,34 @@ runs without one, as before. The offline build still runs under
 `unshare -rn`, after the probe and without `LINT_TERMS`, and CI must
 still be green.
 
+The row `mutants` of jig: `tools/run-mutants` runs the test module of a
+tool with its patch under `unittest --failfast`, so that run ends at the
+first test that fails or has an error. One red test is all the row needs
+from that run, and in a release the runs with the patch were about half
+of the time of the row. The run without the patch does not change: each
+test of the module runs and must pass. A module that passes with the
+patch, a patch that does not apply and a module that runs past its time
+limit fail the row with their lines, as before.
+
+The time of each test: jig's `make check` runs its suite with
+`--durations=0`, which prints the time of each test, slowest first,
+before the line `Ran <n> tests`, so a run shows which tests to make
+shorter. The target adds no `-v`, so the tests under 0.001 s are left out
+of the table, with one line that says so. The tests, the result and the
+exit code do not change. A Python before 3.12 has no such option: the
+suite runs as before, and `make` prints `make: this Python cannot time
+each test, so the table of test times is missing`.
+
+The template of `jig new`: in the part "Release policy" of
+`ORCHESTRATOR.md`, the cleanup task after a release keeps the cache
+directory of the compile cache of the account (`SCCACHE_DIR`, or the
+default of sccache), because the next release reads it.
+
 Files and formats: changed files: `libexec/jig-release` and its tests in
 `tests/test_jig_release.py`, with a new fixture `tests/fixtures/sccache`
-that records its calls and serves no compile. New paths under the
+that records its calls and serves no compile; `tools/run-mutants` and
+`tests/test_run_mutants.py`; the test target of `Makefile` and
+`tests/test_make_check.py`; `templates/new/dev/impl/orch/ORCHESTRATOR.md`. New paths under the
 scratch root of the account: the folder `jig-build-<project>/`, there
 only while `prepare` runs, and the file `jig-build-<project>.lock`, which
 stays. New output lines of `prepare`: the refusal of a second run, the
@@ -74,9 +99,9 @@ the build without the cache. No state file, no ledger format and no
 other tool changes.
 
 Migration: the host and its projects move to 0.10.18 with `jig upgrade`,
-as for 0.10.17. A project changes none of its files: `prepare` makes the
-build folder and the lock file under the scratch root itself. There is
-one step for each project:
+as for 0.10.17. A project changes none of the files of its product:
+`prepare` makes the build folder and the lock file under the scratch
+root itself. There are two steps for each project:
 
 1. In the account that runs `prepare`, the first cleanup task of the
    project after the release of 0.10.18 removes each folder that an
@@ -87,13 +112,30 @@ one step for each project:
    scratch root is `SCRATCH_DIR` of the conf file of the account, else
    `TMPDIR`, else `~/.cache/jig/<project>/tmp/`. No build of 0.10.18
    reads such a folder, because the build folder has another name, so
-   the step only frees disk space. The task runs when no `prepare` of
-   the project runs, so it removes no folder in use, and it keeps the
-   file `jig-build-<project>.lock`. A project that Eric paused gets no
-   step.
+   the step only frees disk space. The task removes these folders only
+   when no `prepare` runs that uses this scratch root, of this project
+   or of another project of the account, so it removes no folder in
+   use. The name `jig-release.` holds no project, and two projects of an
+   account can have the same scratch root (`TMPDIR`, or the same value
+   of `SCRATCH_DIR`). Also, from 0.10.18 the folder of the terms check is
+   still a new folder with that prefix, and a project that still has
+   0.10.17 makes its folder of the clean-clone proof with that prefix.
+   The task keeps the file `jig-build-<project>.lock`.
+2. At its upgrade to 0.10.18, the orchestrator of each project puts the
+   clause of the compile cache into the part "Release policy" of its own
+   `impl/orch/ORCHESTRATOR.md`: the cleanup task after a release keeps
+   the cache directory of the compile cache of the account
+   (`SCCACHE_DIR`, or the default of sccache), because the next release
+   reads it, sccache keeps it under its own size limit, and without it
+   each crate misses the cache again at each release. The template of
+   `jig new` holds the clause, so a new project has it already.
+
+A project that Eric paused gets neither step.
 
 Requested by: Eric, 2026-12-06: "I see no risk to correctness to use
-caches during prepare steps".
+caches during prepare steps"; and Eric, 2026-12-06: yes to the report
+on the speed of a release, for the row `mutants` and the time of each
+test.
 
 ## 0.10.17
 

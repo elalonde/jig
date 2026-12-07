@@ -26,8 +26,20 @@ hook:
 		echo "make: not a git clone, so no commit-msg hook to install"; \
 	fi
 
+# The suite prints the time of each test, slowest first, before its result, so a
+# run shows which tests to make shorter. unittest has --durations from Python 3.12.
+# The target adds no -v, because -v changes the output of the suite; without it
+# the tests under 0.001 s are left out of the table, with one line that says so.
+# An older Python runs the suite as before, with one line that says why the table
+# is missing.
 test:
-	python3 -m unittest discover -s tests -t .
+	@if python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))'; then \
+		echo "python3 -m unittest discover -s tests -t . --durations=0"; \
+		python3 -m unittest discover -s tests -t . --durations=0; \
+	else \
+		echo "make: this Python cannot time each test, so the table of test times is missing"; \
+		python3 -m unittest discover -s tests -t .; \
+	fi
 
 shellcheck:
 	@files=$$(python3 lib/lint_a.py --shell-files) && test -n "$$files" && shellcheck $$files

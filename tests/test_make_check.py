@@ -44,6 +44,57 @@ class MakeCheckTest(TempTestCase):
         self.assertIn("\ncheck: deps hook test shellcheck lint-a\n", text)
 
 
+# Stands in for python3 in the test target. The version check, python3 -c, exits 1
+# when FIXTURE_PYTHON_OLD is 1, as a Python before 3.12 does. Any other call is the
+# suite: it writes its arguments into FIXTURE_RECORD and exits with
+# FIXTURE_SUITE_EXIT.
+FIXTURE_PYTHON = """#!/bin/sh
+if [ "$1" = "-c" ]; then
+    [ "$FIXTURE_PYTHON_OLD" = 1 ] && exit 1
+    exit 0
+fi
+printf '%s\\n' "$*" > "$FIXTURE_RECORD"
+exit "$FIXTURE_SUITE_EXIT"
+"""
+
+
+class TestTargetTest(TempTestCase):
+    def make_test(self, old=False, suite_exit=0):
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "python3").write_text(FIXTURE_PYTHON)
+        (bin_dir / "python3").chmod(0o755)
+        self.record = self.tmp / "record.txt"
+        return run([MAKE, "-C", ROOT, "test"], env=self.env(
+            PATH=str(bin_dir), FIXTURE_RECORD=str(self.record),
+            FIXTURE_PYTHON_OLD="1" if old else "0", FIXTURE_SUITE_EXIT=str(suite_exit)))
+
+    def test_the_suite_prints_the_time_of_each_test_without_verbose_output(self):
+        # With a Python that has --durations, the suite runs with --durations=0 and
+        # without -v, and the target passes.
+        result = self.make_test()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.record.read_text(),
+                         "-m unittest discover -s tests -t . --durations=0\n")
+        self.assertNotIn("missing", result.stdout)
+
+    def test_a_failing_suite_still_fails_the_target(self):
+        # The suite exits 1 with the table on, and make fails with it.
+        result = self.make_test(suite_exit=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--durations=0", self.record.read_text())
+
+    def test_an_older_python_runs_the_suite_as_before_and_says_the_table_is_missing(self):
+        # A Python before 3.12 gets the plain suite, one line that names the missing
+        # table, and the exit code of the suite.
+        result = self.make_test(old=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.record.read_text(), "-m unittest discover -s tests -t .\n")
+        self.assertIn("the table of test times is missing", result.stdout)
+        failing = self.make_test(old=True, suite_exit=1)
+        self.assertNotEqual(failing.returncode, 0)
+
+
 class CheckWorkflowTest(unittest.TestCase):
     def setUp(self):
         self.text = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
