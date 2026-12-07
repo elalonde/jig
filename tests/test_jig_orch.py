@@ -530,6 +530,10 @@ class TestAnnouncements(OrchTestCase):
         # Had old.md or b1.txt counted as new, its line would have come first.
         self.until(lambda: line in self.events(), what="the line for new.md")
         self.assertEqual(self.events(), [line])
+        # The loop writes a file into the record only after its line is in the event
+        # file, so the test waits for the record of new.md as well.
+        self.until(lambda: len(record.read_text(encoding="utf-8").splitlines()) == 3,
+                   what="the record of new.md")
         lines = record.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 3, lines)
         for entry in lines:
