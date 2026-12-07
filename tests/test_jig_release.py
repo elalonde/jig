@@ -92,7 +92,12 @@ HOSTS = '[[host]]\nname = "ci.example.net"\naddress = "build.test"\nlocal = fals
 
 # Stands in for unshare(1): drops its options and runs the command, so the offline build
 # runs here without the namespace, which a test host may not allow.
-UNSHARE = '#!/bin/sh\nwhile [ "${1#-}" != "$1" ]; do shift; done\nexec "$@"\n'
+# The fixture unshare runs its command with no new namespace, and marks the processes it
+# starts with FIXTURE_NAMESPACE, its own process ID, so that a test can tell which calls
+# ran in one namespace.
+UNSHARE = ('#!/bin/sh\nwhile [ "${1#-}" != "$1" ]; do shift; done\n'
+           'FIXTURE_NAMESPACE=$$; export FIXTURE_NAMESPACE\nexec "$@"\n')
+FIXTURE_SCCACHE = ROOT / "tests" / "fixtures" / "sccache"
 UNSHARE_REFUSED = "#!/bin/sh\necho 'unshare: unshare failed: Operation not permitted' >&2\nexit 1\n"
 
 
@@ -118,6 +123,9 @@ class ReleaseCase(TempTestCase):
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
         self.set_unshare(UNSHARE)
+        # A plain "sccache" on PATH finds the fixture, never the account's real one.
+        (self.bin / "sccache").symlink_to(FIXTURE_SCCACHE)
+        self.sccache_log = self.tmp / "sccache.log"
         self.srv = self.tmp / "srv"
         (self.srv / "checks" / PROJECT).mkdir(parents=True)
         (self.srv / "hosts.toml").write_text(HOSTS, encoding="utf-8")
@@ -218,9 +226,17 @@ class ReleaseCase(TempTestCase):
         env = self.env(TMUX_TMPDIR=str(self.tmux_dir), JIG_SRV=str(self.srv),
                        JIG_GITHUB_API=self.api.url, JIG_CI_POLL="0.1",
                        JIG_RELEASE_CI_WAIT=self.ci_wait,
-                       PATH=f"{self.bin}:{os.environ['PATH']}", **self.extra_env)
+                       PATH=f"{self.bin}:{os.environ['PATH']}",
+                       FIXTURE_SCCACHE_LOG=str(self.sccache_log), **self.extra_env)
         for key in getattr(self, "unset_env", ()):
             env.pop(key, None)
+        # The compile cache of the account that runs the tests must not reach prepare:
+        # its offline build would start a real sccache server. A test that wants a
+        # wrapper names the fixture in extra_env.
+        for key in list(env):
+            if (key == "RUSTC_WRAPPER" or key.startswith("SCCACHE_")) \
+                    and key not in self.extra_env:
+                del env[key]
         return env
 
     def prepare(self, entry=None, options=()):
@@ -316,13 +332,16 @@ class PreparePassTest(ReleaseCase):
         result = self.prepare()
         self.assertEqual(result[0], 0, result)
 
-    def test_the_offline_build_gets_no_compiler_wrapper(self):
-        # The caller's environment sets RUSTC_WRAPPER, as a host with sccache does. The
-        # product's check fails in the unpacked source archive when it is set, so
-        # prepare passes only when the offline build got no RUSTC_WRAPPER.
-        self.extra_env = {"RUSTC_WRAPPER": "sccache"}
-        result = self.prepare()
-        self.assertEqual(result[0], 0, result)
+    def test_the_offline_build_gets_no_compiler_wrapper_that_is_not_sccache(self):
+        # The caller's environment sets RUSTC_WRAPPER to a wrapper with another file
+        # name. The product's check fails in the unpacked source archive when it is set,
+        # so prepare passes only when the offline build got no RUSTC_WRAPPER; it starts
+        # no cache server and prints no line about the cache.
+        self.extra_env = {"RUSTC_WRAPPER": str(self.bin / "sccache-like")}
+        code, out, _ = result = self.prepare()
+        self.assertEqual(code, 0, result)
+        self.assertNotIn("compile cache", out)
+        self.assertFalse(self.sccache_log.exists())
 
 
 class PrepareHeavyTest(ReleaseCase):
@@ -816,6 +835,182 @@ class PrepareLockTest(ReleaseCase):
         self.assertEqual(result.returncode, 1, result)
         self.assertEqual(len(result.stderr.splitlines()), 1, result)
         self.assertIn("has no row no-such-row", result.stderr)
+
+
+class PrepareCompileCacheTest(ReleaseCase):
+    """With sccache as RUSTC_WRAPPER, the offline build runs a cache server of its own.
+
+    RUSTC_WRAPPER names the fixture sccache, which records each call. The product's
+    check records, in each make of the offline build, the variables of the cache that it
+    sees, its namespace and its working folder, six lines for each make.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.tmp / "scratch-from-tmpdir"
+        self.build = self.root / f"jig-build-{PROJECT}"
+        self.extra_env = {"TMPDIR": str(self.root), "RUSTC_WRAPPER": str(self.bin / "sccache")}
+        self.seen_clone = self.tmp / "seen-clone"
+        self.seen = self.tmp / "seen-offline"
+
+    def offline_check(self, *commands):
+        """Give the product a check that records what each make sees, then runs commands.
+
+        In the unpacked archive, the commands decide whether the check passes.
+        """
+        record = (f"printf '%s\\n' \"$$RUSTC_WRAPPER\" \"$$SCCACHE_SERVER_UDS\" "
+                  f"\"$$SCCACHE_IDLE_TIMEOUT\" \"$$SCCACHE_NO_DAEMON\" "
+                  f"\"$$FIXTURE_NAMESPACE\" \"$$PWD\" >> {self.seen}")
+        offline = " && ".join(['test -z "$$LINT_TERMS"', record, *commands])
+        makefile = MAKEFILE.replace(
+            '\telse test -z "$$LINT_TERMS" && test -z "$$RUSTC_WRAPPER"; fi\n',
+            f"\telse {offline}; fi\n", 1).replace(
+            'then test -r "$$LINT_TERMS"; \\\n',
+            f'then test -r "$$LINT_TERMS" && printf \'%s\\n\' "$$RUSTC_WRAPPER" '
+            f'> {self.seen_clone}; \\\n', 1)
+        self.assertNotEqual(makefile, MAKEFILE)
+        self.change_product({"Makefile": makefile})
+
+    def makes(self):
+        """Return what each make of the offline build saw, in order, as dicts."""
+        lines = self.seen.read_text(encoding="utf-8").splitlines()
+        names = ("wrapper", "socket", "idle", "no_daemon", "namespace", "folder")
+        return [dict(zip(names, lines[at:at + 6])) for at in range(0, len(lines), 6)]
+
+    def calls(self):
+        return [json.loads(line) for line in
+                self.sccache_log.read_text(encoding="utf-8").splitlines()]
+
+    def test_the_offline_build_runs_through_a_server_of_its_own_in_its_namespace(self):
+        # The server starts, make runs with the wrapper and the socket cache.sock in the
+        # build folder, and the server is stopped, all in one namespace; the server
+        # stays in the process group of that namespace command, with the idle time of
+        # 60 s, and prepare passes with no line about the cache. The builds in the clone
+        # keep the wrapper of the caller.
+        self.offline_check()
+        code, out, err = result = self.prepare()
+        self.assertEqual(code, 0, result)
+        self.assertNotIn("compile cache", out + err)
+        socket_path = str(self.build / "cache.sock")
+        [make] = self.makes()
+        self.assertEqual(make["wrapper"], str(self.bin / "sccache"))
+        self.assertEqual((make["socket"], make["idle"], make["no_daemon"]),
+                         (socket_path, "60", "1"))
+        self.assertEqual(make["folder"], str(self.build / "offline" / "source"))
+        calls = self.calls()
+        self.assertEqual([call["call"] for call in calls],
+                         ["start-server", "server", "stop-server", "server-ended"])
+        namespace = make["namespace"]
+        self.assertTrue(namespace.isdigit(), make)
+        for call in calls:
+            self.assertEqual(call["FIXTURE_NAMESPACE"], namespace, call)
+            self.assertEqual(call["SCCACHE_SERVER_UDS"], socket_path, call)
+            self.assertEqual(call["SCCACHE_IDLE_TIMEOUT"], "60", call)
+        self.assertEqual(calls[1]["pgid"], int(namespace))
+        self.assertEqual(self.seen_clone.read_text(encoding="utf-8"),
+                         f"{self.bin / 'sccache'}\n")
+        self.assertEqual(list(self.root.iterdir()), [self.root / f"jig-build-{PROJECT}.lock"])
+
+    def test_a_server_that_does_not_start_gives_its_line_and_a_build_without_the_wrapper(self):
+        # The fixture refuses to start a server: prepare prints the line with the reason
+        # that sccache gave, runs make once in the namespace without the wrapper, and
+        # passes.
+        self.extra_env["FIXTURE_SCCACHE_MODE"] = "no-start"
+        self.offline_check()
+        code, out, _ = result = self.prepare()
+        self.assertEqual(code, 0, result)
+        self.assertIn("jig release: offline build without the compile cache: sccache: error: "
+                      "Server startup failed: the fixture refuses to start\n", out)
+        [make] = self.makes()
+        self.assertEqual(make["wrapper"], "")
+        self.assertTrue(make["namespace"].isdigit(), make)
+        self.assertEqual([call["call"] for call in self.calls()], ["start-server"])
+
+    def test_a_server_with_no_socket_after_10_s_counts_as_not_started(self):
+        # The fixture start never makes the socket and never returns: after 10 s
+        # prepare prints the line that names the missing socket, ends the hanging start,
+        # builds without the wrapper, and passes.
+        self.extra_env["FIXTURE_SCCACHE_MODE"] = "hang"
+        self.offline_check()
+        code, out, _ = result = self.prepare()
+        self.assertEqual(code, 0, result)
+        self.assertIn(f"jig release: offline build without the compile cache: no socket "
+                      f"{self.build / 'cache.sock'} after 10 s\n", out)
+        self.assertEqual([make["wrapper"] for make in self.makes()], [""])
+        [start] = self.calls()
+        self.assertFalse(process_runs(start["pid"]))
+
+    def test_a_make_that_fails_only_with_the_wrapper_is_built_again_without_it(self):
+        # The check fails when it sees a wrapper, and leaves a file in the unpacked
+        # archive. prepare stops the server, prints the line of the fallback, unpacks
+        # the archive again, so the second make finds no such file, runs it without
+        # the wrapper, and passes.
+        self.offline_check('test ! -e left-by-the-cached-build',
+                           '{ test -z "$$RUSTC_WRAPPER" || '
+                           '{ touch left-by-the-cached-build; false; }; }')
+        code, out, _ = result = self.prepare()
+        self.assertEqual(code, 0, result)
+        self.assertIn("jig release: offline build failed with the compile cache; "
+                      "again without it\n", out)
+        self.assertNotIn("without the compile cache:", out)
+        makes = self.makes()
+        self.assertEqual([make["wrapper"] for make in makes], [str(self.bin / "sccache"), ""])
+        self.assertEqual({make["folder"] for make in makes},
+                         {str(self.build / "offline" / "source")})
+        self.assertEqual([call["call"] for call in self.calls()],
+                         ["start-server", "server", "stop-server", "server-ended"])
+
+    def test_a_make_that_fails_with_and_without_the_wrapper_fails_the_step(self):
+        # The check fails in the unpacked archive in any case: the build without the
+        # cache decides, and prepare fails at the clean-clone proof.
+        self.offline_check("false")
+        result = self.prepare()
+        self.assert_failed_at(result, "the clean-clone proof", "unshare -rn make exited")
+        self.assertIn("again without it", result[1])
+        self.assertEqual(len(self.makes()), 2)
+
+    def test_a_stop_that_fails_does_not_fail_the_step_and_leaves_no_server(self):
+        # The fixture does not stop its server: prepare still passes, and ends the server
+        # that is left in the process group of the namespace before the step goes on.
+        self.extra_env["FIXTURE_SCCACHE_MODE"] = "stop-fails"
+        self.offline_check()
+        code, out, _ = result = self.prepare()
+        self.assertEqual(code, 0, result)
+        self.assertNotIn("compile cache", out)
+        calls = self.calls()
+        self.assertEqual([call["call"] for call in calls],
+                         ["start-server", "server", "stop-server", "server-ended"])
+        self.assertFalse(process_runs(calls[1]["pid"]))
+
+    def test_sigterm_during_the_cached_build_ends_the_server_and_leaves_no_folder(self):
+        # The check of the offline build starts a long sleep and waits for it while the
+        # server runs. SIGTERM to prepare: the server and the sleep are gone, the build
+        # folder is gone, and prepare names the step and exits 1.
+        sleeper = self.tmp / "sleeper"
+        self.offline_check(f"{{ sleep 60 & echo $$! > {sleeper}.part; "
+                           f"mv {sleeper}.part {sleeper}; wait; }}")
+        process = subprocess.Popen(
+            [str(RELEASE), PROJECT, "prepare", "--entry", str(self.entry), "--trailer",
+             TRAILER], env=self.tmux_env(), cwd=self.dev, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        for _ in range(1200):
+            if sleeper.exists() or process.poll() is not None:
+                break
+            time.sleep(0.05)
+        self.assertTrue(sleeper.exists(), "the offline build did not start")
+        sleep_pid = int(sleeper.read_text(encoding="utf-8"))
+        server = [call for call in self.calls() if call["call"] == "server"][0]["pid"]
+        for pid in (sleep_pid, server):
+            self.addCleanup(lambda pid=pid: process_runs(pid) and os.kill(pid, signal.SIGKILL))
+        process.send_signal(signal.SIGTERM)
+        out, err = process.communicate(timeout=60)
+        self.assertEqual(process.returncode, 1, (out, err))
+        self.assertEqual(err.splitlines(), [
+            "jig release: prepare failed at the clean-clone proof: stopped by SIGTERM"])
+        self.assertFalse(process_runs(server))
+        self.assertFalse(process_runs(sleep_pid))
+        self.assertEqual(list(self.root.iterdir()), [self.root / f"jig-build-{PROJECT}.lock"])
 
 
 def process_runs(pid):

@@ -58,8 +58,25 @@ with the release commit of the run before.
     LINT_TERMS=<REPO>/terms.txt, because the clone has no -dev clone beside it,
     where lint A looks for the private terms by default, and a check without them
     fails. The offline build runs without LINT_TERMS, to prove that the archive
-    builds without the private file, and without RUSTC_WRAPPER, because a
-    compiler wrapper such as sccache cannot reach its server with no network.
+    builds without the private file. The commands in the clone keep the
+    environment of prepare, RUSTC_WRAPPER included, so their compiles use the
+    account's compile cache. The offline build cannot reach the account's cache
+    server with no network, and a server outside the namespace would compile with
+    the network and prove nothing. So when RUSTC_WRAPPER names a program called
+    sccache, prepare starts a sccache server of its own inside the same unshare -rn
+    as make, with the environment of prepare and so the cache directory of the
+    account, listening on cache.sock in the build folder (SCCACHE_SERVER_UDS), with
+    SCCACHE_IDLE_TIMEOUT=60 and SCCACHE_NO_DAEMON=1, so that it stays in the process
+    group of the step and ends with it at SIGINT or SIGTERM. make runs there with
+    RUSTC_WRAPPER and the same settings, and the server is stopped after it; what
+    is still running in that process group afterwards is ended, and a stop that
+    fails does not fail the step. When the socket is not there after 10 seconds,
+    prepare prints "jig release: offline build without the compile cache:
+    <reason>" and runs make without RUSTC_WRAPPER. When make fails with the cache,
+    it prints "jig release: offline build failed with the compile cache; again
+    without it", removes offline/, unpacks the archive again and runs make once
+    more without RUSTC_WRAPPER, whose result counts. So the cache never fails the
+    proof. With another wrapper, or none, the offline build runs without one.
     The files that package and source-archive
     wrote into dist/ are copied into the staging directory
     ~/ws/reviews/<project>/release/<X.Y.Z>/. Each make of this step runs with TMPDIR
@@ -313,6 +330,45 @@ SCRATCH_PREFIX = "jig-release."
 # beside it that keeps two runs of prepare of one project out of it at the same time.
 BUILD_FOLDER = "jig-build-{project}"
 BUILD_LOCK = "jig-build-{project}.lock"
+# The sccache server of the offline build: how long prepare waits for its socket before
+# it builds without the cache, and how long the server waits for a compile before it
+# ends by itself, so that a server that prepare could not stop does not stay.
+CACHE_START_SECONDS = 10
+CACHE_IDLE_SECONDS = 60
+NO_SERVER = "no server: "
+# The cached offline build, run by sh inside unshare -rn with the arguments: the sccache
+# program, the socket, the status file and the seconds to wait for the socket. The
+# environment already holds the socket, the idle time and SCCACHE_NO_DAEMON=1 for the
+# server and for make alike: a server that a compile starts again after an idle end
+# must also stay in the process group of the step, and with the same settings. The
+# status file gets one line, "no server: <reason>" or "make <exit code>", because the
+# exit code of make alone cannot tell a failed start from a failed build.
+CACHED_BUILD = r"""
+sccache=$1 socket=$2 status=$3 limit=$4
+started=$status.start
+( "$sccache" --start-server; echo $? > "$started.code" ) > "$started" 2>&1 &
+waited=0
+while [ ! -S "$socket" ] && [ ! -e "$started.code" ] && [ "$waited" -lt $((limit * 10)) ]
+do
+    sleep 0.1
+    waited=$((waited + 1))
+done
+cat "$started"
+if [ ! -S "$socket" ]; then
+    if [ -e "$started.code" ]; then
+        reason=$(grep . "$started" | tail -n 1)
+        [ -n "$reason" ] || reason="$sccache --start-server exited $(cat "$started.code")"
+    else
+        reason="no socket $socket after $limit s"
+    fi
+    echo "no server: $reason" > "$status"
+    exit 0
+fi
+RUSTC_WRAPPER=$sccache make
+code=$?
+"$sccache" --stop-server || echo "the server did not stop; it ends with the step"
+echo "make $code" > "$status"
+"""
 GIB = 1 << 30
 # The signals that stop prepare, and how long the command it runs then gets after
 # SIGTERM to end itself and its children before SIGKILL: as long as jig run-check gives
@@ -451,6 +507,27 @@ def remove_tree(path):
         except OSError:
             pass
     return not os.path.lexists(path)
+
+
+def unpack(archive, target):
+    """Unpack the source archive into target; return the folder to run make in.
+
+    The top folder of an archive often holds the version in its name, which would move
+    the build to a new path, and past the compile cache, at each release. Anyone may
+    unpack the archive under any name, so the build in source/ proves the same.
+    """
+    try:
+        with tarfile.open(archive) as tar:
+            tar.extractall(target, filter="data")
+    except (OSError, tarfile.TarError) as error:
+        raise StepFailed(f"cannot unpack {archive.name}: {error}") from None
+    entries = list(target.iterdir())
+    if len(entries) != 1 or not entries[0].is_dir() or entries[0].is_symlink():
+        return target
+    build = target / "source"
+    if entries[0] != build:
+        entries[0].rename(build)
+    return build
 
 
 def read_pid(descriptor):
@@ -680,26 +757,27 @@ class Prepare:
         self.log = None
         self.commit = None
 
-    def logged(self, command, cwd, capture=False, env=None, show=None):
+    def logged(self, command, cwd, capture=False, env=None, show=None, sweep=False):
         """Run a command with its output in the log; return the code, and the text if asked.
 
         env replaces the environment of the command when it is given. show, when given,
         is a test of a line of the output: each line that passes it is printed as it
-        comes, and the output is captured.
+        comes, and the output is captured. sweep ends what the command leaves running
+        in its process group once it has ended.
         """
         with open(self.log, "a", encoding="utf-8") as stream:
             stream.write(f"$ {' '.join(map(str, command))}  (in {cwd})\n")
             stream.flush()
             if show is not None:
-                return self.streamed(command, cwd, env, stream, show)
+                return self.streamed(command, cwd, env, stream, show, sweep)
             process = self.start(command, cwd, env,
                                  subprocess.PIPE if capture else stream)
-            output = self.finish(process, lambda: process.communicate()[0])
+            output = self.finish(process, lambda: process.communicate()[0], sweep)
             if capture:
                 stream.write(output)
         return process.returncode, (output if capture else "")
 
-    def streamed(self, command, cwd, env, stream, show):
+    def streamed(self, command, cwd, env, stream, show, sweep=False):
         process = self.start(command, cwd, env, subprocess.PIPE)
 
         def read():
@@ -712,7 +790,7 @@ class Prepare:
                         print(line.rstrip("\n"), flush=True)
             return "".join(lines)
 
-        output = self.finish(process, read)
+        output = self.finish(process, read, sweep)
         return process.returncode, output
 
     def start(self, command, cwd, env, stdout):
@@ -724,16 +802,19 @@ class Prepare:
         except OSError as error:
             raise StepFailed(f"cannot run {command[0]}: {error.strerror}") from None
 
-    def finish(self, process, read):
+    def finish(self, process, read, sweep=False):
         """Return what read returns once the command has ended.
 
         At SIGINT or SIGTERM the command and its children are stopped before the signal
         goes on to fail the step, so that the removal of the scratch folder that comes
-        next finds no process that still writes into it.
+        next finds no process that still writes into it. With sweep, what is left of
+        the process group after the command ends is stopped the same way.
         """
         try:
             output = read()
             process.wait()
+            if sweep and group_runs(process.pid):
+                stop_group(process)
         except Interrupted:
             stop_group(process)
             raise
@@ -1013,28 +1094,64 @@ class Prepare:
         if code != 0:
             raise StepFailed(f"unshare is not allowed here, so no offline build: "
                              f"{last_line(output)}")
-        try:
-            with tarfile.open(archive) as tar:
-                tar.extractall(target, filter="data")
-        except (OSError, tarfile.TarError) as error:
-            raise StepFailed(f"cannot unpack {archive.name}: {error}") from None
-        # The top folder of an archive often holds the version in its name, which would
-        # move the build to a new path, and past the compile cache, at each release.
-        # Anyone may unpack the archive under any name, so the rename proves the same.
-        entries = list(target.iterdir())
-        build = target
-        if len(entries) == 1 and entries[0].is_dir() and not entries[0].is_symlink():
-            build = target / "source"
-            if entries[0] != build:
-                entries[0].rename(build)
+        build = unpack(archive, target)
         # Whoever builds the published archive has no private terms file, so the
         # build must pass without one even when the caller's environment names it.
-        # A compiler wrapper such as sccache is dropped as well: the build has no
-        # network, so the wrapper cannot reach its server and every compile fails.
+        # The compiler wrapper of the caller is dropped as well: with no network it
+        # cannot reach the server of the account, so every compile through it fails.
+        # Only the cached build below gives make a wrapper, with a server it can reach.
         bare = {key: value for key, value in os.environ.items()
                 if key not in ("LINT_TERMS", "RUSTC_WRAPPER")}
         bare["TMPDIR"] = str(temporary)
+        wrapper = os.environ.get("RUSTC_WRAPPER", "")
+        if os.path.basename(wrapper) != "sccache":
+            self.make(build, wrapper=("unshare", "-rn"), env=bare)
+            return
+        failure = self.cached_build(wrapper, build, temporary, bare)
+        if failure is None:
+            return
+        # The cache must never be the reason that the proof fails: an archive that
+        # builds without it passes.
+        if failure.startswith(NO_SERVER):
+            print(f"jig release: offline build without the compile cache: "
+                  f"{failure[len(NO_SERVER):]}", flush=True)
+        else:
+            print("jig release: offline build failed with the compile cache; "
+                  "again without it", flush=True)
+            if not remove_tree(target):
+                raise StepFailed(f"cannot remove {target} for the build without the "
+                                 f"compile cache")
+            build = unpack(archive, target)
         self.make(build, wrapper=("unshare", "-rn"), env=bare)
+
+    def cached_build(self, sccache, build, temporary, bare):
+        """Run make in a new namespace with no network, through a sccache server of its own.
+
+        Return None when make passed with the cache; else the reason, which starts with
+        NO_SERVER when the server did not start and make did not run. The server,
+        make and every compile run in the one namespace, so a compile served from the
+        cache has no network either, and the proof still shows that the archive builds
+        offline. Whatever the command leaves running in its process group, such as a
+        server that would not stop, is ended before the step goes on.
+        """
+        status = temporary / "compile-cache-status"
+        socket_path = self.build_folder / "cache.sock"
+        code, _ = self.logged(
+            ["unshare", "-rn", "sh", "-c", CACHED_BUILD, "sh", sccache, socket_path,
+             status, CACHE_START_SECONDS],
+            build, env=dict(bare, SCCACHE_SERVER_UDS=str(socket_path),
+                            SCCACHE_IDLE_TIMEOUT=str(CACHE_IDLE_SECONDS),
+                            SCCACHE_NO_DAEMON="1"),
+            sweep=True)
+        try:
+            outcome = status.read_text(encoding="utf-8").strip()
+        except OSError:
+            outcome = ""
+        if outcome == "make 0":
+            return None
+        if outcome.startswith(NO_SERVER):
+            return outcome
+        return f"the cached build ended with {outcome or f'exit {code}'}"
 
     def release_files(self):
         listed = {}
