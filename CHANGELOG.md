@@ -9,7 +9,11 @@ moves to the version, and who requested the change. `jig changelog --since
 
 What changed: `jig release prepare` builds its clean-clone proof in one
 fixed folder for each project, and its offline build uses the compile
-cache of the account. Up to 0.10.17 each run cloned into a new folder,
+cache of the account. It runs that proof while it waits for CI, does not
+run the row of the product's `make check` a second time, and keeps one
+log for each run, with the time and the load of the host. The tests of
+jig hold on a loaded host, and the four tests of `jig wait` that 0.10.17
+skipped run again. Up to 0.10.17 each run cloned into a new folder,
 and sccache has the path of a crate in its key, so each crate of the
 product missed the cache at each release; the offline build ran without
 the cache at all, so it compiled each crate and each dependency.
@@ -39,7 +43,9 @@ would keep an inherited lock for as long as it runs. `publish` and
 `verify` take no lock.
 
 The compile cache: the builds in the clone keep the environment of
-`prepare`, with `RUSTC_WRAPPER` when the account sets it, as before. When
+`prepare`, with `RUSTC_WRAPPER` when the account sets it, as before, and
+a `make` in the clone that fails still fails the step, with no second run
+without the cache. When
 `RUSTC_WRAPPER` names a program with the file name `sccache`, the offline
 build starts a sccache server of its own inside the namespace of
 `unshare -rn`, with the environment of `prepare`, so with the cache
@@ -63,6 +69,51 @@ runs without one, as before. The offline build still runs under
 `unshare -rn`, after the probe and without `LINT_TERMS`, and CI must
 still be green.
 
+The clean-clone proof during the wait for CI: after the push of the
+release commit, `prepare` starts the wait for CI (`ci-green --wait`, with
+the limit `JIG_RELEASE_CI_WAIT` or 1800 s from its start, as before) as a
+command of its own, prints the line of the step "CI green on the release
+commit", and runs the clean-clone proof at once, with the line of that
+step. When the proof has passed, it waits for the end of the wait and
+reads its result; the step of the release files starts only when both
+passed. The first failure stops both: a wait that fails while the proof
+runs ends the running command of the proof as at SIGTERM, removes the
+build folder and fails the run at the step of CI; a proof that fails
+while the wait runs ends the wait and fails the run at the clean-clone
+proof. SIGINT or SIGTERM ends both. The output of the wait goes into the
+log as one block when the wait ends, so it does not mix with the output
+of the proof. Both proofs still run on the same commit and must both
+pass; only their order in time changes, and a red CI run now fails the
+run sooner. The wait for CI took about 15 minutes in which the host did
+nothing for the release.
+
+The row of the product's `make check`: in the step of the rows,
+`prepare` no longer runs a row of the implementer account whose command
+is exactly `make -C ../<project> check`. It prints in its place `jig
+release: the row <name>: covered by the clean-clone proof of <commit>`,
+and writes no exit file for that row. The clean-clone proof of the same
+run has already passed `make check` on that commit in a new clone, which
+is the stronger proof; the row ran the same suite a second time, in the
+product clone, for 12 to 13 minutes. A row with another command, other
+arguments or another target runs as before, and so does each other row,
+`mutants` too. `--skip-check` of a covered row gives the line of a
+skipped row, as for any row.
+
+One log for each run: each run of `prepare` writes its own log,
+`<X.Y.Z>-prepare-<n>.txt` in `~/ws/reviews/<project>/release/`, with
+`<n>` 1 for the first run of a version and one more than the highest
+`<n>` of that version for each later run. Up to 0.10.17 the log was
+`<X.Y.Z>-prepare.txt`, and each run wrote over the log of the run before,
+so the output of a failed run was lost. The line `jig release: version
+<X.Y.Z>; output in <path>` names the log of the run. Before each step and
+before each command, the log gets one line `# <time> load <loads>`,
+with the time in the form of `date -Iseconds` and, as `<loads>`, the
+three load averages of `/proc/loadavg`, and at the end of the run one
+more such line followed by `passed` or by `failed at <step>`. When `/proc/loadavg`
+cannot be read, the line says `load unknown` and the run goes on. The
+lines of the steps on the terminal do not change, and no step reads the
+log.
+
 The row `mutants` of jig: `tools/run-mutants` runs the test module of a
 tool with its patch under `unittest --failfast`, so that run ends at the
 first test that fails or has an error. One red test is all the row needs
@@ -81,6 +132,20 @@ exit code do not change. A Python before 3.12 has no such option: the
 suite runs as before, and `make` prints `make: this Python cannot time
 each test, so the table of test times is missing`.
 
+The time scale of the tests: each test of jig that sleeps, polls or waits
+takes its times from one scale in `tests/support.py`, which holds on a
+loaded host: a poll, the delay of a busy host, the limits of a wait and
+of a command, and a helper that waits for an event up to a limit in place
+of a fixed sleep. The four tests of `jig wait` that 0.10.17 skipped,
+`test_a_process_that_ended_inside_the_quiet_time_holds_the_end_back`,
+`test_a_child_that_started_with_the_session_is_no_process_left`,
+`test_a_child_that_started_with_the_session_and_an_unpushed_commit_give_code_8`
+and `test_a_report_only_in_the_review_directory_ends_as_stopped`, now run
+`jig wait` on a fixture clock that no load moves, and their skip is
+gone. The tests check what they checked before; only their times change.
+`make real-start` now waits up to 60 s, not 20 s, for a hung session
+before it ends it.
+
 The template of `jig new`: in the part "Release policy" of
 `ORCHESTRATOR.md`, the cleanup task after a release keeps the cache
 directory of the compile cache of the account (`SCCACHE_DIR`, or the
@@ -90,18 +155,42 @@ Files and formats: changed files: `libexec/jig-release` and its tests in
 `tests/test_jig_release.py`, with a new fixture `tests/fixtures/sccache`
 that records its calls and serves no compile; `tools/run-mutants` and
 `tests/test_run_mutants.py`; the test target of `Makefile` and
-`tests/test_make_check.py`; `templates/new/dev/impl/orch/ORCHESTRATOR.md`. New paths under the
-scratch root of the account: the folder `jig-build-<project>/`, there
-only while `prepare` runs, and the file `jig-build-<project>.lock`, which
-stays. New output lines of `prepare`: the refusal of a second run, the
-failed lock, the failed removal of the build folder, and the two lines of
-the build without the cache. No state file, no ledger format and no
-other tool changes.
+`tests/test_make_check.py`; `templates/new/dev/impl/orch/ORCHESTRATOR.md`;
+`tests/support.py`, which holds the time scale, and the test modules and
+helpers that take their times from it: `tests/test_ci_green.py`,
+`tests/test_hosts.py`, `tests/test_jig_batch.py`,
+`tests/test_jig_branch.py`, `tests/test_jig_checks.py`,
+`tests/test_jig_ctx.py`, `tests/test_jig_orch.py`,
+`tests/test_jig_orch_loop.py`, `tests/test_jig_orch_waits.py`,
+`tests/test_jig_run_check.py`, `tests/test_jig_send.py`,
+`tests/test_jig_statusline.py`, `tests/test_jig_unit_state.py`,
+`tests/test_jig_wait.py`, `tests/test_pre_commit.py`,
+`tests/test_start.py`, `tests/real_start_end.py` and
+`tests/test_real_start_end.py`. New paths under the scratch root of the
+account: the folder `jig-build-<project>/`, there only while `prepare`
+runs, and the file `jig-build-<project>.lock`, which stays. The log of
+`prepare` has a new name, `<X.Y.Z>-prepare-<n>.txt` in place of
+`<X.Y.Z>-prepare.txt`, a new file for each run, with the lines of the
+time and the load. New output lines of `prepare`: the refusal of a
+second run, the failed lock, the failed removal of the build folder, the
+two lines of the build without the cache, and the line of a covered row.
+The covered row of the product's `make check` has no exit file. No state
+file and no ledger format changes, and no tool other than `jig release`
+and `tools/run-mutants` changes.
 
 Migration: the host and its projects move to 0.10.18 with `jig upgrade`,
-as for 0.10.17. A project changes none of the files of its product:
-`prepare` makes the build folder and the lock file under the scratch
-root itself. There are two steps for each project:
+as for 0.10.17: at a batch boundary, as the orchestrator account, `jig
+upgrade 0.10.18` once for the host, then `jig upgrade <project> 0.10.18`,
+and the orchestrator of each other running project runs `jig upgrade
+<project> 0.10.18` at a batch boundary of its own project. No loop of
+`jig orch` restarts: `jig release` runs once at each call, and `jig
+wait` does not change. A project changes none of the files of its
+product: the first `prepare` with 0.10.18 makes the build folder and the
+lock file under the scratch root itself. From 0.10.18 on, a release
+prompt names no row of the product's `make check` among the checks whose
+exit files it reads, because `prepare` writes none for that row and its
+line is the record, and a prompt or task that reads the log of `prepare`
+reads `<X.Y.Z>-prepare-<n>.txt`. There are two steps for each project:
 
 1. In the account that runs `prepare`, the first cleanup task of the
    project after the release of 0.10.18 removes each folder that an
@@ -134,8 +223,12 @@ A project that Eric paused gets neither step.
 
 Requested by: Eric, 2026-12-06: "I see no risk to correctness to use
 caches during prepare steps"; and Eric, 2026-12-06: yes to the report
-on the speed of a release, for the row `mutants` and the time of each
-test.
+on the speed of a release, for the row `mutants`, the time of each
+test, the clean-clone proof during the wait for CI, no second run of the
+product's `make check`, one log for each run of `prepare` with the time
+and the load, and one time scale for the tests of jig.
+
+Units: 0 minor, 7 patch, 10 none
 
 ## 0.10.17
 
