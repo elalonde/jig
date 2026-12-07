@@ -355,5 +355,123 @@ class CiGreenTest(TempTestCase):
         self.assertEqual(self.api.seen_shas, {first})
 
 
+WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+STEP_INDENT = 8
+
+# Stands in for tools/ci-green in a test of the lookup step: it records its words,
+# the mode and text of the token file, and exits with the code the test chose.
+FIXTURE_CI_GREEN = r'''#!/usr/bin/env python3
+import json, os, sys
+with open(sys.argv[3]) as handle:
+    token = handle.read()
+record = {"args": sys.argv[1:], "mode": os.stat(sys.argv[3]).st_mode & 0o777,
+          "token": token.strip()}
+with open(os.environ["FIXTURE_RECORD"], "w") as handle:
+    json.dump(record, handle)
+print("fixture lookup line")
+sys.exit(int(os.environ["FIXTURE_EXIT"]))
+'''
+
+
+def workflow_steps():
+    """Return the steps of the one job of ci.yml, each a dict of its keys.
+
+    A plain value stays a string; a block such as run or env becomes its lines,
+    with the indent of the block taken off. This reads only the shape that ci.yml
+    uses, so the suite needs no YAML library.
+    """
+    text = WORKFLOW.read_text()
+    steps = []
+    key = None
+    for line in text.split("    steps:\n", 1)[1].splitlines():
+        indent = len(line) - len(line.lstrip())
+        if line.lstrip().startswith("#") and indent <= STEP_INDENT:
+            continue
+        if line.startswith(" " * (STEP_INDENT - 2) + "- "):
+            steps.append({})
+            line = " " * STEP_INDENT + line[STEP_INDENT:]
+            indent = STEP_INDENT
+        if indent == STEP_INDENT:
+            key, _, value = line.strip().partition(":")
+            value = value.strip()
+            steps[-1][key] = "" if value in ("", "|") else value
+        elif line.strip():
+            steps[-1][key] += line[STEP_INDENT + 2:] + "\n"
+    return steps
+
+
+def step_named(steps, name):
+    return next(step for step in steps if step.get("name") == name)
+
+
+def lookup_step(steps):
+    return next(step for step in steps if "tools/ci-green --line" in step.get("run", ""))
+
+
+class WorkflowTest(TempTestCase):
+    def test_the_workflow_may_read_both_the_repo_and_the_runs_of_actions(self):
+        # Without actions: read the token of the run cannot list the runs of its
+        # commit, and the lookup would always fall back to the whole suite.
+        text = WORKFLOW.read_text()
+        block = text.split("\npermissions:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(sorted(block.split("\n")), ["  actions: read", "  contents: read"])
+
+    def test_the_lookup_runs_only_on_a_push_to_master_after_the_workspace_is_trusted(self):
+        # The lookup needs the checkout, and git refuses the workspace until it is
+        # trusted, so it comes after both; and it runs on master only, so each push
+        # to a line still runs the suite.
+        steps = workflow_steps()
+        lookup = lookup_step(steps)
+        order = [steps.index(step) for step in (
+            next(step for step in steps if step.get("uses", "").startswith("actions/checkout")),
+            step_named(steps, "Trust the workspace"), lookup, step_named(steps, "make check"))]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(lookup["if"],
+                         "github.event_name == 'push' && github.ref == 'refs/heads/master'")
+        self.assertEqual(lookup["continue-on-error"], "true")
+
+    def test_make_check_runs_unless_the_lookup_exited_0(self):
+        # The condition of make check reads the result that the lookup writes, by
+        # the lookup's own id, and holds for every result but exit 0, also when
+        # the lookup did not run and wrote none.
+        steps = workflow_steps()
+        lookup = lookup_step(steps)
+        self.assertIn('echo "result=exit $status" >> "$GITHUB_OUTPUT"', lookup["run"])
+        self.assertEqual(step_named(steps, "make check")["if"],
+                         f"steps.{lookup['id']}.outputs.result != 'exit 0'")
+
+    def test_the_lookup_keeps_the_exit_of_ci_green_and_ends_with_success_for_each(self):
+        # The script of the lookup runs under bash -e, as the runner runs it, with a
+        # stand-in for ci-green that exits 0, 1 or 2. Each time the step ends with
+        # success, writes that exit as its result, gives ci-green a token file that
+        # only its owner can read, removes it after, and never prints the token.
+        lookup = lookup_step(workflow_steps())
+        work = self.tmp / "work"
+        (work / "tools").mkdir(parents=True)
+        fixture = work / "tools" / "ci-green"
+        fixture.write_text(FIXTURE_CI_GREEN)
+        fixture.chmod(0o755)
+        (self.tmp / "step.sh").write_text(lookup["run"])
+        token_name, token_value = lookup["env"].strip().split(": ", 1)
+        self.assertEqual(token_value, "${{ github.token }}")
+        for code in (0, 1, 2):
+            with self.subTest(exit=code):
+                temp = self.tmp / f"runner-temp-{code}"
+                temp.mkdir()
+                output = self.tmp / f"output-{code}"
+                record = self.tmp / f"record-{code}"
+                result = run(["bash", "-e", self.tmp / "step.sh"], cwd=work, env=self.env(
+                    **{token_name: TOKEN}, RUNNER_TEMP=str(temp), GITHUB_OUTPUT=str(output),
+                    GITHUB_SHA="0" * 40, FIXTURE_RECORD=str(record), FIXTURE_EXIT=str(code)))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(output.read_text(), f"result=exit {code}\n")
+                seen = json.loads(record.read_text())
+                self.assertEqual(seen["args"], ["--line", ".", str(temp / "run-token"), "0" * 40])
+                self.assertEqual(seen["mode"], 0o600)
+                self.assertEqual(seen["token"], TOKEN)
+                self.assertEqual(list(temp.iterdir()), [])
+                self.assertNotIn(TOKEN, result.stdout + result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

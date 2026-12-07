@@ -2,8 +2,10 @@ name: ci
 
 on: push
 
+# actions: read lets the run of master read the earlier runs of its commit.
 permissions:
   contents: read
+  actions: read
 
 jobs:
   check:
@@ -21,5 +23,32 @@ jobs:
       # The container runs as root over a workspace the runner owns.
       - name: Trust the workspace
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      # A release fast-forwards master to a commit that already passed this
+      # workflow on its version line, so the run of master looks for that green
+      # run first and skips make check when it finds one. The job still ends with
+      # success, never skipped, because ci-green does not count a skipped job as
+      # green. The lookup keeps the exit of ci-green in its output result and
+      # always ends with success itself, and continue-on-error covers any other
+      # failure, so a lookup that breaks only costs the time of make check. The
+      # token goes to a file that only this user can read, never to the log.
+      # The result reads "exit 0", not a bare number: the expressions of a
+      # workflow compare a missing output with a number as 0, which would skip
+      # make check on every push that has no lookup.
+      - name: Look for a green run of this commit on a line
+        id: lookup
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        continue-on-error: true
+        env:
+          RUN_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          printf '%s\n' "$RUN_TOKEN" > "$RUNNER_TEMP/run-token"
+          status=0
+          tools/ci-green --line . "$RUNNER_TEMP/run-token" "$GITHUB_SHA" || status=$?
+          rm -f "$RUNNER_TEMP/run-token"
+          echo "result=exit $status" >> "$GITHUB_OUTPUT"
+      # On a line, and on master without a green run of a line, the suite runs
+      # as before and its result is the result of the run.
       - name: make check
+        if: steps.lookup.outputs.result != 'exit 0'
         run: make check
