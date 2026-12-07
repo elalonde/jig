@@ -454,12 +454,9 @@ class WaitFailed(Interrupted):
     """
 
 
-def on_stop_signal(signum, _frame):
-    # A second signal must not cut short the stop of the running command or the removal
-    # of its scratch folder, which the first one has started.
+def ignore_stop_signals():
     for number in STOP_SIGNALS:
         signal.signal(number, signal.SIG_IGN)
-    raise Interrupted(signum)
 
 
 def group_runs(group):
@@ -1019,7 +1016,7 @@ class Prepare:
         if refused is not None:
             return refused
         for number in STOP_SIGNALS:
-            signal.signal(number, on_stop_signal)
+            signal.signal(number, self.on_stop_signal)
         signal.signal(WAIT_FAILED, self.on_wait_failed)
         try:
             try:
@@ -1028,8 +1025,7 @@ class Prepare:
                 # The wait for CI must not outlive prepare, however the run ends. The
                 # run is over here, so a signal now must not cut that stop short.
                 self.armed = False
-                for number in STOP_SIGNALS:
-                    signal.signal(number, signal.SIG_IGN)
+                ignore_stop_signals()
                 self.end_wait(stop=True)
         except WaitFailed:
             return self.failed(STEPS[1], self.ci_reason())
@@ -1092,6 +1088,7 @@ class Prepare:
             # nothing was armed yet; it stops the proof before its first command.
             if self.wait.process.returncode not in (None, 0):
                 self.armed = False
+                ignore_stop_signals()
                 raise WaitFailed(WAIT_FAILED)
             self.clean_clone()
         finally:
@@ -1228,10 +1225,22 @@ class Prepare:
         if code != 0 and self.armed:
             signal.pthread_kill(threading.main_thread().ident, WAIT_FAILED)
 
+    def on_stop_signal(self, signum, _frame):
+        # The first stop wins. Neither a second stop signal nor a failure of the wait for
+        # CI may cut short the stop of the running command, which this one starts:
+        # otherwise the build folder would go while a process of the command that is
+        # slow to end at SIGTERM still writes into its place.
+        ignore_stop_signals()
+        self.armed = False
+        raise Interrupted(signum)
+
     def on_wait_failed(self, _signum, _frame):
-        # A signal that comes after the proof has ended changes nothing: the step of
-        # CI then reads the result of the wait itself.
+        # A signal that comes after the proof has ended, or after a stop signal, changes
+        # nothing: the step of CI then reads the result of the wait itself, or the stop
+        # signal has already started the stop of the proof. Once the wait has failed,
+        # a stop signal is ignored, for the same reason as a second stop signal.
         if self.armed:
+            ignore_stop_signals()
             self.armed = False
             raise WaitFailed(WAIT_FAILED)
 

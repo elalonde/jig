@@ -818,16 +818,18 @@ class PrepareCiWaitTest(ReleaseCase):
         self.ci_wait = str(5 * COMMAND_LIMIT)
         self.mark = self.tmp / "proof-started"
         self.sleeper = self.tmp / "sleeper"
+        self.termed = self.tmp / "make-got-sigterm"
+        self.ended = self.tmp / "make-ended"
         self.addCleanup(self.end_left_processes)
 
     def end_left_processes(self):
         # A broken prepare may leave its commands running; they must not outlive the test.
         for pid in ci_green_processes(self.product):
             os.kill(pid, signal.SIGKILL)
-        if self.sleeper.exists():
-            pid = int(self.sleeper.read_text(encoding="utf-8"))
-            if process_runs(pid):
-                os.kill(pid, signal.SIGKILL)
+        for path in (self.sleeper, self.termed):
+            text = path.read_text(encoding="utf-8").strip() if path.exists() else ""
+            if text.isdigit() and process_runs(int(text)):
+                os.kill(int(text), signal.SIGKILL)
 
     def clone_check(self, command):
         """Give the product a check that first runs command, in the clean clone only."""
@@ -838,6 +840,27 @@ class PrepareCiWaitTest(ReleaseCase):
         """Give the product a check that sleeps in the clean clone and names its sleep."""
         self.clone_check(f"sleep 600 & echo $$! > {self.sleeper}.part; "
                          f"mv {self.sleeper}.part {self.sleeper}; wait")
+
+    def slow_to_end_check(self):
+        """Give the product a check that sleeps in the clean clone and ends 1 s after SIGTERM.
+
+        At SIGTERM it writes its process ID into the mark termed. As its last act it
+        writes into the mark ended whether the build folder still exists then, so a
+        build folder that went while the check still ran shows as "gone".
+        """
+        build = self.root / f"jig-build-{PROJECT}"
+        self.clone_check(
+            f"trap 'trap \"\" TERM; echo $$$$ > {self.termed}; sleep 1; "
+            f"if [ -d {build} ]; then echo present; else echo gone; fi > {self.ended}.part; "
+            f"mv {self.ended}.part {self.ended}; exit 1' TERM; "
+            f"sleep 600 & echo $$! > {self.sleeper}.part; mv {self.sleeper}.part {self.sleeper}; "
+            f"wait")
+
+    def assert_the_make_ended_before_the_build_folder_went(self):
+        self.assertEqual(self.ended.read_text(encoding="utf-8"), "present\n")
+        self.assertFalse(process_runs(int(self.termed.read_text(encoding="utf-8"))))
+        self.assertFalse(process_runs(int(self.sleeper.read_text(encoding="utf-8"))))
+        self.assert_only_the_lock_file()
 
     def when(self, ready, action):
         """Do action once ready() holds, watched from a thread until the test ends."""
@@ -934,6 +957,47 @@ class PrepareCiWaitTest(ReleaseCase):
         self.assertFalse(process_runs(int(self.sleeper.read_text(encoding="utf-8"))))
         self.assertFalse(process_runs(waits[0]))
         self.assert_only_the_lock_file()
+
+    def test_sigterm_after_a_failed_wait_does_not_cut_short_the_end_of_the_make(self):
+        # The product's check sleeps in the clean clone and ends 1 s after SIGTERM. CI
+        # fails while it sleeps, so prepare stops the make; SIGTERM reaches prepare
+        # while the make still ends. prepare ignores it: it waits for the make, and only
+        # then removes the build folder. It fails at the step of CI and exits 1.
+        self.slow_to_end_check()
+        self.when(self.sleeper.exists, lambda: self.api.jobs.update({11: [FAILED_JOB]}))
+        process = self.start_prepare()
+        in_grace = []
+
+        def stop():
+            in_grace.append(not self.ended.exists())
+            process.send_signal(signal.SIGTERM)
+
+        self.when(self.termed.exists, stop)
+        result = self.finish(process)
+        self.assertEqual(in_grace, [True])
+        self.assert_failed_at(result, "CI green on the release commit", "ci-green exited 1")
+        self.assert_the_make_ended_before_the_build_folder_went()
+
+    def test_a_wait_that_fails_after_sigterm_does_not_cut_short_the_end_of_the_make(self):
+        # The product's check sleeps in the clean clone and ends 1 s after SIGTERM.
+        # SIGTERM to prepare, so it stops the make; CI fails and its wait ends while the
+        # make still ends. The failure does not stop the wait for the make: the build
+        # folder goes only after it, and prepare fails at the clean-clone proof, the
+        # step of the SIGTERM that came first, and exits 1.
+        self.slow_to_end_check()
+        process = self.start_prepare()
+        self.wait_for(self.sleeper, process)
+        self.when(self.termed.exists, lambda: self.api.jobs.update({11: [FAILED_JOB]}))
+        in_grace = []
+        self.when(lambda: self.termed.exists() and not ci_green_processes(self.product),
+                  lambda: in_grace.append(not self.ended.exists()))
+        process.send_signal(signal.SIGTERM)
+        code, out, err = self.finish(process)
+        self.assertEqual(code, 1, (out, err))
+        self.assertEqual(err.splitlines(), [
+            "jig release: prepare failed at the clean-clone proof: stopped by SIGTERM"])
+        self.assertEqual(in_grace, [True])
+        self.assert_the_make_ended_before_the_build_folder_went()
 
 
 # A process that holds the lock of a prepare that runs: it takes flock on the file that
