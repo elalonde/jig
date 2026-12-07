@@ -12,7 +12,8 @@ import time
 import unittest
 from unittest import mock
 
-from tests.support import NO_CLEAN_ROOM, ROOT
+from tests.support import (BUSY_DELAY, FIXTURE_POLL, FIXTURE_POLLS, LIMIT, NO_CLEAN_ROOM,
+                           POLL, QUIET, ROOT, wait_for)
 from tests.test_jig_ctx import context_file
 from tests.units_support import DIALOG_SCREEN, NORMAL_SCREEN, TMUX_DOUBLE, UnitsTestCase
 
@@ -30,13 +31,11 @@ MODE_BARS = (
 )
 RULE = "─" * 40
 
-# A poll every 0.05 s.
-FAST = {"JIG_WAIT_POLL": "0.05"}
-
-# The delay that a busy host can add to each poll of jig wait. The tests that run on
-# the fixture clock add it to every poll, to show that a slow poll is not a freeze of
-# the host: with polls of 30 s, only a step of more than 90 s is one.
-BUSY_HOST_DELAY = 2
+# The fast poll of the tests that run jig wait on the real clock. On a loaded host a
+# delay of a poll by more than 3 of these polls is a freeze to jig wait, which then
+# counts its quiet time and its rules of 2 minutes again. So no test on this poll waits
+# for one of those to pass: such a test runs on the fixture clock of WaitStateTest.
+FAST = {"JIG_WAIT_POLL": str(POLL)}
 
 (REPORT, REFUSED, USAGE, DIALOG, TIMEOUT, ENDED, UNREACHABLE, UNPUSHED, STOPPED,
  STATE_FAULT) = 0, 1, 2, 3, 4, 6, 7, 8, 9, 10
@@ -137,13 +136,23 @@ class WaitCase(UnitsTestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
 
+    def screen_reads(self, account="implementer"):
+        """Return how many times jig wait read the screen of the session: once a poll.
+        A test of an end at a given poll counts these reads and not the seconds, which
+        a loaded host stretches."""
+        args = self.account(account) / "tmux-args"
+        if not args.exists():
+            return 0
+        return sum(line.startswith("capture-pane")
+                   for line in args.read_text(encoding="utf-8").splitlines())
+
     def run_wait(self, clock, **settings):
-        """Run jig wait on the unit in this process with the fixture clock, a poll every
-        30 s of that clock; return its exit code, or None when the clock ended it, with
-        its stdout and stderr."""
+        """Run jig wait on the unit in this process with the fixture clock, with the poll
+        of 30 s in use on that clock; return its exit code, or None when the clock ended
+        it, with its stdout and stderr."""
         module = load_wait()
         module.time = clock
-        env = self.base_env(JIG_WAIT_POLL="30", **settings)
+        env = self.base_env(JIG_WAIT_POLL=str(FIXTURE_POLL), **settings)
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, env, clear=True), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -157,16 +166,14 @@ class WaitCase(UnitsTestCase):
 class JigWaitTest(WaitCase):
 
     def wait(self, settings=FAST, unit="demo"):
-        began = time.monotonic()
-        result = self.tool("wait", "jig", unit, **settings)
-        return result, time.monotonic() - began
+        return self.tool("wait", "jig", unit, **settings)
 
     def test_wait_ends_on_the_report_commit(self):
         self.write_lock()
         self.set_screen("implementer", NORMAL_SCREEN)
         self.push_subject("status: demo start")
         self.push_subject("log: demo")
-        result, _ = self.wait(FAST)
+        result = self.wait(FAST)
         self.assertEqual(result.returncode, REPORT, result.stdout + result.stderr)
         self.assertIn("report commit", result.stdout)
 
@@ -177,7 +184,7 @@ class JigWaitTest(WaitCase):
         self.set_screen_script("implementer", CHANGING_SCREEN + (
             f'[ "$1" = 4 ] && git -C {self.seed} commit -q --no-verify --allow-empty '
             f'-m "log: demo" && git -C {self.seed} push -q origin master; true\n'))
-        result, _ = self.wait(FAST)
+        result = self.wait(FAST)
         self.assertEqual(result.returncode, REPORT, result.stdout + result.stderr)
 
     def test_wait_does_not_take_a_report_from_before_the_last_start(self):
@@ -186,14 +193,14 @@ class JigWaitTest(WaitCase):
         self.end_session_after("implementer", 3)
         self.push_subject("log: demo")
         self.push_subject("status: demo start")
-        result, _ = self.wait(FAST)
+        result = self.wait(FAST)
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_wait_ends_on_session_end(self):
         self.write_lock()
         self.set_screen_script("implementer", CHANGING_SCREEN)
         self.end_session_after("implementer", 3)
-        result, _ = self.wait(FAST)
+        result = self.wait(FAST)
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
         self.assertIn("ended", result.stdout)
 
@@ -201,7 +208,7 @@ class JigWaitTest(WaitCase):
         started = datetime.datetime.now().astimezone() - datetime.timedelta(minutes=4)
         self.write_lock(start=started, expected=1)
         self.set_screen_script("implementer", CHANGING_SCREEN)
-        result, _ = self.wait(FAST)
+        result = self.wait(FAST)
         self.assertEqual(result.returncode, TIMEOUT, result.stdout + result.stderr)
         self.assertIn("timeout", result.stdout)
 
@@ -210,7 +217,7 @@ class JigWaitTest(WaitCase):
         self.write_lock(start=started, expected=1)
         self.set_screen_script("implementer", CHANGING_SCREEN)
         self.end_session_after("implementer", 4)
-        result, _ = self.wait(FAST)
+        result = self.wait(FAST)
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def captures(self):
@@ -223,7 +230,7 @@ class JigWaitTest(WaitCase):
         self.write_lock(start=datetime.datetime.now().astimezone().replace(microsecond=0)
                         - datetime.timedelta(seconds=5))
         self.set_screen_script("implementer", SESSION_LATE_THEN_GONE)
-        result, _ = self.wait(FAST)
+        result = self.wait(FAST)
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
         self.assertEqual(self.captures(), 3)
 
@@ -231,7 +238,7 @@ class JigWaitTest(WaitCase):
         self.write_lock(start=datetime.datetime.now().astimezone().replace(microsecond=0)
                         - datetime.timedelta(minutes=3))
         self.set_screen_script("implementer", SESSION_LATE_THEN_GONE)
-        result, _ = self.wait(FAST)
+        result = self.wait(FAST)
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
         self.assertEqual(self.captures(), 1)
 
@@ -241,16 +248,18 @@ class JigWaitTest(WaitCase):
         self.write_lock()
         self.push_subject("status: demo start")
         self.set_screen_script("implementer", NO_SESSION_THEN_REPORT.format(seed=self.seed))
-        result, _ = self.wait(FAST)
+        result = self.wait(FAST)
         self.assertEqual(result.returncode, REPORT, result.stdout + result.stderr)
         self.assertEqual(self.captures(), 4)
 
     def test_wait_reports_a_dialog_at_once(self):
         self.write_lock()
         self.set_screen("implementer", DIALOG_SCREEN)
-        result, elapsed = self.wait(FAST)
+        result = self.wait(FAST)
         self.assertEqual(result.returncode, DIALOG, result.stdout + result.stderr)
-        self.assertLess(elapsed, 30)
+        # At once: at the first poll at which a screen with no input bar is a dialog.
+        self.assertEqual(self.screen_reads(), jig_tmux.DIALOG_POLLS,
+                         result.stdout + result.stderr)
         self.assertIn("Do you want to proceed?", result.stdout)
 
     def test_wait_reads_the_bar_of_every_permission_mode_as_no_dialog(self):
@@ -262,7 +271,7 @@ class JigWaitTest(WaitCase):
                 self.set_screen("implementer", f"● Running the tests\n\n{RULE}\n>\n{RULE}\n{bar}\n")
                 # Four polls in which a missing bar would have been a dialog, then the end.
                 self.end_session_after("implementer", 6)
-                result, _ = self.wait(FAST)
+                result = self.wait(FAST)
                 self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_dialog_test_finds_each_bar_and_no_bar_on_a_dialog(self):
@@ -275,7 +284,7 @@ class JigWaitTest(WaitCase):
         self.write_lock()
         self.set_screen_script("implementer", PASTE_THEN_NORMAL)
         self.end_session_after("implementer", 5)
-        result, _ = self.wait(FAST)
+        result = self.wait(FAST)
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_wait_prints_no_screen_for_the_specwriter_account(self):
@@ -283,7 +292,7 @@ class JigWaitTest(WaitCase):
         self.set_screen("specwriter", "REFERENCE TEXT\n" + NORMAL_SCREEN)
         # A state file that does not parse ends the wait with the screen.
         self.set_state("specwriter", "not a state line\n")
-        result, _ = self.wait()
+        result = self.wait()
         self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
         self.assertNotIn("REFERENCE TEXT", result.stdout + result.stderr)
         self.assertIn("tmux attach -t jig-spec-demo", result.stdout)
@@ -291,7 +300,7 @@ class JigWaitTest(WaitCase):
     def test_wait_prints_no_dialog_screen_for_the_specwriter_account(self):
         self.write_lock(account="specwriter", session="jig-rev-demo")
         self.set_screen("specwriter", "REFERENCE TEXT\n" + DIALOG_SCREEN)
-        result, _ = self.wait(FAST)
+        result = self.wait(FAST)
         self.assertEqual(result.returncode, DIALOG, result.stdout + result.stderr)
         self.assertNotIn("REFERENCE TEXT", result.stdout + result.stderr)
         self.assertNotIn("proceed", result.stdout + result.stderr)
@@ -303,7 +312,7 @@ class JigWaitTest(WaitCase):
         self.set_screen("writer2", "REFERENCE TEXT\n" + NORMAL_SCREEN)
         # A state file that does not parse ends the wait with the screen.
         self.set_state("writer2", "not a state line\n")
-        result, _ = self.wait()
+        result = self.wait()
         self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
         self.assertNotIn("REFERENCE TEXT", result.stdout + result.stderr)
 
@@ -313,7 +322,7 @@ class JigWaitTest(WaitCase):
         self.set_screen("specwriter", "REFERENCE TEXT\n" + NORMAL_SCREEN)
         # A state file that does not parse ends the wait with the screen.
         self.set_state("specwriter", "not a state line\n")
-        result, _ = self.wait()
+        result = self.wait()
         self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
         self.assertNotIn("REFERENCE TEXT", result.stdout + result.stderr)
         self.assertIn("tmux attach -t jig-spec-demo", result.stdout)
@@ -325,7 +334,7 @@ class JigWaitTest(WaitCase):
         self.set_screen("specwriter", "REFERENCE TEXT\n" + NORMAL_SCREEN)
         # A state file that does not parse ends the wait with the screen.
         self.set_state("specwriter", "not a state line\n")
-        result, _ = self.wait()
+        result = self.wait()
         self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
         self.assertIn("REFERENCE TEXT", result.stdout)
         self.assertNotIn("tmux attach", result.stdout)
@@ -341,7 +350,7 @@ class JigWaitTest(WaitCase):
                 self.set_screen("specwriter", "REFERENCE TEXT\n" + NORMAL_SCREEN)
                 # A state file that does not parse ends the wait with the screen.
                 self.set_state("specwriter", "not a state line\n")
-                result, _ = self.wait()
+                result = self.wait()
                 self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
                 self.assertNotIn("REFERENCE TEXT", result.stdout + result.stderr)
                 self.assertIn("tmux attach -t jig-spec-demo", result.stdout)
@@ -352,7 +361,7 @@ class JigWaitTest(WaitCase):
         self.set_screen("implementer", "REFERENCE TEXT\n" + NORMAL_SCREEN)
         # A state file that does not parse ends the wait with the screen.
         self.set_state("implementer", "not a state line\n")
-        result, _ = self.wait()
+        result = self.wait()
         self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
         self.assertIn("REFERENCE TEXT", result.stdout)
         self.assertEqual(result.stderr, "")
@@ -366,18 +375,18 @@ class JigWaitTest(WaitCase):
     def test_wait_ends_when_the_account_cannot_be_reached(self):
         self.write_lock()
         (self.fake / "ssh-fails").write_text("", encoding="utf-8")
-        result, _ = self.wait(FAST)
+        result = self.wait(FAST)
         self.assertEqual(result.returncode, UNREACHABLE, result.stdout + result.stderr)
 
     def test_wait_refuses_without_a_lock_for_the_unit(self):
         self.write_lock(session="jig-impl-other")
-        result, _ = self.wait(FAST)
+        result = self.wait(FAST)
         self.assertEqual(result.returncode, REFUSED, result.stdout + result.stderr)
         self.assertIn("no lock", result.stderr)
 
     def test_wait_without_a_lock_ends_on_a_report_already_on_origin(self):
         self.push_subject("log: demo")
-        result, _ = self.wait(FAST)
+        result = self.wait(FAST)
         self.assertEqual(result.returncode, REPORT, result.stdout + result.stderr)
 
     def test_wait_usage_names_every_exit_code(self):
@@ -401,12 +410,11 @@ class WaitStateTest(WaitCase):
     The worker account holds the two clones of the project beside each other, cloned
     from the fixture origin, for the test of a commit that is not pushed. The pane's
     process is Claude Code, and the ps double lists what each test gives it. The quiet
-    time, 2 minutes in use, is a fraction of a second here, except where a test sets a
-    line's time against the 2 minutes themselves, or runs the wait on the fixture clock
-    with its 2 minutes of polls of 30 s.
+    time, 2 minutes in use, is the short QUIET of the tests on the real clock, except
+    where a test sets a line's time against the 2 minutes themselves. Each test whose end
+    needs that quiet time to pass runs on the fixture clock with its 2 minutes of polls
+    of 30 s, because on the real clock a loaded host can start the quiet time again.
     """
-
-    QUIET = 0.3
 
     def setUp(self):
         super().setUp()
@@ -435,11 +443,9 @@ class WaitStateTest(WaitCase):
 
     def wait(self, quiet=QUIET):
         settings = dict(FAST, JIG_WAIT_QUIET=str(quiet)) if quiet else FAST
-        began = time.monotonic()
-        result = self.tool("wait", "jig", "demo", **settings)
-        return result, time.monotonic() - began
+        return self.tool("wait", "jig", "demo", **settings)
 
-    def wait_on_clock(self, polls=12):
+    def wait_on_clock(self, polls=FIXTURE_POLLS):
         """Run the wait on a fixture clock that starts at the start of the lock, with the
         quiet time of 2 minutes in use, and return its exit code, its output and the
         clock.
@@ -452,7 +458,7 @@ class WaitStateTest(WaitCase):
         wait at the given poll, long after any end that a test expects, so that a wait
         that never ends fails its test instead of running on.
         """
-        clock = SteppedTime(self.start, jumps=dict.fromkeys(range(1, polls), BUSY_HOST_DELAY),
+        clock = SteppedTime(self.start, jumps=dict.fromkeys(range(1, polls), BUSY_DELAY),
                             polls=polls)
         code, out, err = self.run_wait(clock)
         return code, out + err, clock
@@ -462,7 +468,7 @@ class WaitStateTest(WaitCase):
         # the session ends.
         self.state(f"busy Bash {stamp(1200)}")
         self.end_session_after("implementer", 12)
-        result, _ = self.wait()
+        result = self.wait()
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_a_dialog_line_ends_the_wait_at_the_next_poll_with_the_screen(self):
@@ -471,14 +477,14 @@ class WaitStateTest(WaitCase):
         # the next second: only a line from before the wait needs the screen to agree.
         self.set_screen_script("implementer", DIALOG_AT_FIRST_LOOK)
         self.end_session_after("implementer", 200)
-        result, elapsed = self.wait()
+        result = self.wait()
         self.assertEqual(result.returncode, DIALOG, result.stdout + result.stderr)
-        self.assertLess(elapsed, 10)
+        self.assertLessEqual(self.screen_reads(), 2, result.stdout + result.stderr)
         self.assertIn("Running the tests", result.stdout)
 
     def test_a_screen_with_no_input_bar_for_two_polls_is_a_dialog_while_the_file_says_busy(self):
         self.set_screen("implementer", DIALOG_SCREEN)
-        result, _ = self.wait()
+        result = self.wait()
         self.assertEqual(result.returncode, DIALOG, result.stdout + result.stderr)
         self.assertIn("Do you want to proceed?", result.stdout)
 
@@ -486,31 +492,32 @@ class WaitStateTest(WaitCase):
         # A person answered the dialog and the tool call still runs: the line stays.
         self.state(f"dialog {stamp(600)}")
         self.end_session_after("implementer", 8)
-        result, _ = self.wait()
+        result = self.wait()
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_a_dialog_line_from_before_the_wait_counts_when_the_bar_is_missing(self):
         # The bar is missing at the first poll only, which alone is no dialog.
         self.state(f"dialog {stamp(600)}")
         self.set_screen_script("implementer", PASTE_THEN_NORMAL)
-        result, _ = self.wait()
+        result = self.wait()
         self.assertEqual(result.returncode, DIALOG, result.stdout + result.stderr)
 
     def test_idle_with_no_process_left_for_the_quiet_time_ends_as_stopped(self):
-        # The line is old, so only the wait's own quiet time holds the end back.
+        # The line is old, so only the wait's own quiet time of 2 minutes holds the end
+        # back: the wait ends at the first poll a full quiet time after its start.
         self.state(f"idle {stamp(180)}")
-        result, elapsed = self.wait(quiet=1.0)
-        self.assertEqual(result.returncode, STOPPED, result.stdout + result.stderr)
-        self.assertGreaterEqual(elapsed, 1.0)
-        self.assertIn("the unit stopped with no report", result.stdout)
-        self.assertIn("Running the tests", result.stdout)
+        code, out, clock = self.wait_on_clock()
+        self.assertEqual(code, STOPPED, out)
+        self.assertGreaterEqual(clock.wall - self.start, 120, out)
+        self.assertIn("the unit stopped with no report", out)
+        self.assertIn("Running the tests", out)
 
     def test_idle_under_a_wrapper_of_claude_code_ends_as_stopped(self):
         # The pane's process started Claude Code and waits for it: no process is left.
         self.state(f"idle {stamp(180)}")
         self.processes('echo "100 1 5000 sg"; echo "101 100 5000 claude"\n')
-        result, _ = self.wait()
-        self.assertEqual(result.returncode, STOPPED, result.stdout + result.stderr)
+        code, out, _ = self.wait_on_clock()
+        self.assertEqual(code, STOPPED, out)
 
     def test_idle_with_an_unpushed_commit_ends_with_its_own_code(self):
         # A commit that is not pushed in either clone gives code 8, its line, the screen.
@@ -519,11 +526,11 @@ class WaitStateTest(WaitCase):
             with self.subTest(name):
                 self.ok(["git", "-C", self.clones[name], "commit", "-q", "--no-verify",
                          "--allow-empty", "-m", "a report that is not pushed"])
-                result, _ = self.wait()
-                self.assertEqual(result.returncode, UNPUSHED, result.stdout + result.stderr)
+                code, out, _ = self.wait_on_clock()
+                self.assertEqual(code, UNPUSHED, out)
                 self.assertIn("waits at its input prompt with a commit that is not pushed "
-                              f"in ~/ws/src/{name} ", result.stdout)
-                self.assertIn("Running the tests", result.stdout)
+                              f"in ~/ws/src/{name} ", out)
+                self.assertIn("Running the tests", out)
                 self.ok(["git", "-C", self.clones[name], "reset", "-q", "--hard",
                          "origin/master"])
 
@@ -532,7 +539,7 @@ class WaitStateTest(WaitCase):
         self.state(f"idle {stamp(180)}")
         self.processes(WITH_CHILD)
         self.end_session_after("implementer", 30)
-        result, _ = self.wait()
+        result = self.wait()
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_a_process_that_ended_inside_the_quiet_time_holds_the_end_back(self):
@@ -582,7 +589,7 @@ class WaitStateTest(WaitCase):
         self.state(f"idle {stamp(180)}")
         self.processes(SESSION_CHILD + 'echo "300 100 10 bash"\n')
         self.end_session_after("implementer", 30)
-        result, _ = self.wait()
+        result = self.wait()
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_a_child_that_started_within_a_second_of_the_first_tool_call_counts(self):
@@ -604,7 +611,7 @@ class WaitStateTest(WaitCase):
         self.processes('echo "100 1 5000 claude"; '
                        f'echo "200 100 $(( $(cat "$HOME/clock") - {first - 1} )) bash"\n')
         self.end_session_after("implementer", 30)
-        result, _ = self.wait()
+        result = self.wait()
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_with_no_first_tool_file_every_child_of_claude_code_is_left_out(self):
@@ -613,9 +620,8 @@ class WaitStateTest(WaitCase):
         self.state(f"idle {stamp(180)}")
         self.first_tool_file().unlink()
         self.processes(WITH_CHILD)
-        self.end_session_after("implementer", 200)
-        result, _ = self.wait()
-        self.assertEqual(result.returncode, STOPPED, result.stdout + result.stderr)
+        code, out, _ = self.wait_on_clock()
+        self.assertEqual(code, STOPPED, out)
 
     def test_with_no_first_tool_file_a_process_beside_claude_code_still_counts(self):
         # The pane's process is a wrapper that started Claude Code and also a command of
@@ -625,7 +631,7 @@ class WaitStateTest(WaitCase):
         self.processes('echo "100 1 5000 sg"; echo "101 100 5000 claude"; '
                        'echo "102 100 5000 sleep"\n')
         self.end_session_after("implementer", 30)
-        result, _ = self.wait()
+        result = self.wait()
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_a_first_tool_file_that_does_not_parse_counts_as_a_process_left(self):
@@ -638,12 +644,12 @@ class WaitStateTest(WaitCase):
             with self.subTest(text):
                 (self.account("implementer") / "tmux-calls").unlink(missing_ok=True)
                 self.first_tool(text)
-                result, _ = self.wait()
+                result = self.wait()
                 self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_a_starting_line_two_minutes_old_is_a_fault_of_the_hooks(self):
         self.state(f"starting {stamp(130)}")
-        result, _ = self.wait(quiet=None)
+        result = self.wait(quiet=None)
         self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
         self.assertIn("hooks did not write", result.stdout)
         self.assertIn("Running the tests", result.stdout)
@@ -651,12 +657,12 @@ class WaitStateTest(WaitCase):
     def test_a_starting_line_younger_than_two_minutes_gives_no_end(self):
         self.state(f"starting {stamp(60)}")
         self.end_session_after("implementer", 6)
-        result, _ = self.wait(quiet=None)
+        result = self.wait(quiet=None)
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_a_missing_state_file_is_a_fault(self):
         self.state_file().unlink()
-        result, _ = self.wait()
+        result = self.wait()
         self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
         self.assertIn("no state file: ~/ws/reviews/jig/demo-state", result.stdout)
 
@@ -666,7 +672,7 @@ class WaitStateTest(WaitCase):
                      f"idle {stamp()[:19]}", f"idle  {stamp()}"):
             with self.subTest(text):
                 self.state(text)
-                result, _ = self.wait()
+                result = self.wait()
                 self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
                 self.assertIn("the state file does not parse", result.stdout)
 
@@ -674,7 +680,7 @@ class WaitStateTest(WaitCase):
         # A directory in the place of the file: cat fails there for every user, root too.
         self.state_file().unlink()
         self.state_file().mkdir()
-        result, _ = self.wait()
+        result = self.wait()
         self.assertEqual(result.returncode, UNREACHABLE, result.stdout + result.stderr)
 
     def test_the_report_on_origin_ends_the_wait_in_each_state(self):
@@ -688,7 +694,7 @@ class WaitStateTest(WaitCase):
                     self.state_file().unlink()
                 else:
                     self.state(text)
-                result, _ = self.wait()
+                result = self.wait()
                 self.assertEqual(result.returncode, REPORT, result.stdout + result.stderr)
 
 
@@ -705,20 +711,26 @@ class WaitExpectedTest(WaitCase):
             env=self.base_env(**FAST), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True)
         self.addCleanup(self.stop, process)
-        for _ in range(200):
-            if self.ssh_targets():
-                return process
-            time.sleep(0.05)
-        self.fail("the running jig wait never polled the screen")
+        if not wait_for(self.ssh_targets):
+            self.fail("the running jig wait never polled the screen")
+        return process
+
+    def polled_again(self, process):
+        """Return once the running wait has made a whole poll after this call, or has
+        ended. Each poll reads the screen first and rereads the file beside the lock
+        later, so at the second read of the screen from now on, the poll of the first
+        one has reread the file after this call."""
+        reads = self.screen_reads() + 2
+        wait_for(lambda: self.screen_reads() >= reads or process.poll() is not None)
 
     def stop(self, process):
         if process.poll() is None:
             process.kill()
         process.communicate()
 
-    def ended(self, process, seconds=10):
+    def ended(self, process):
         try:
-            out, err = process.communicate(timeout=seconds)
+            out, err = process.communicate(timeout=LIMIT)
         except subprocess.TimeoutExpired:
             self.fail("the running jig wait did not end")
         return process.returncode, out + err
@@ -761,7 +773,7 @@ class WaitExpectedTest(WaitCase):
         running = self.start_wait()
         for text in ("", "soon\n"):
             self.expected_file().write_text(text, encoding="utf-8")
-            time.sleep(0.4)
+            self.polled_again(running)
             self.assertIsNone(running.poll(), f"the wait ended on {text!r}")
         self.expected_file().write_text("1\n", encoding="utf-8")
         code, output = self.ended(running)
@@ -877,27 +889,27 @@ class WaitContextTest(WaitCase):
         """
         callers = self.fake / "callers"
         callers.write_text("", encoding="utf-8")
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
+
+        def done():
             seen = self.lines(callers)
             if all(seen.count(str(process.pid)) >= calls for process in processes):
-                return
+                return True
             for process in processes:
                 self.assertIsNone(process.poll(), "a jig wait ended while it should poll")
-            time.sleep(0.02)
-        self.fail("a jig wait did not poll within 30 s")
+            return False
+
+        if not wait_for(done):
+            self.fail(f"a jig wait did not poll within {LIMIT} s")
 
     def arrived(self, condition):
-        """Return once the condition holds, or after 30 s, so that the assertions after
-        it can show what is there; only a wait that never acts reaches the cap."""
-        deadline = time.monotonic() + 30
-        while not condition() and time.monotonic() < deadline:
-            time.sleep(0.02)
+        """Return once the condition holds, or at the time limit, so that the assertions
+        after it can show what is there; only a wait that never acts reaches the cap."""
+        wait_for(condition)
 
     def ends_on_the_report(self, process):
         self.push_subject("log: demo")
         try:
-            out, err = process.communicate(timeout=30)
+            out, err = process.communicate(timeout=LIMIT)
         except subprocess.TimeoutExpired:
             self.fail("jig wait did not end on the report commit")
         self.assertEqual(process.returncode, REPORT, out + err)

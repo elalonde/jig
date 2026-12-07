@@ -5,9 +5,52 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+# The time scale of the tests. Every test that sleeps, polls, waits for an event or sets
+# a time limit takes its times from here, or steps a fixture clock, so that one change
+# here sets the scale of the whole suite.
+#
+# A loaded host, such as a release that builds while the suite runs, can delay any poll,
+# sleep or wait of a test, or of the tool that it runs, by up to BUSY_DELAY seconds. No
+# result may change under such a delay. So a test that waits for something waits for
+# that event, up to a limit, and never for a fixed time that the event usually takes; a
+# long limit then costs time only in a test that fails. A tool that takes a step of more
+# than 3 polls for a freeze of the host, as jig wait does, sees such a delay as a freeze
+# whenever it polls on the real clock with POLL: a test whose end needs an unbroken quiet
+# time of that tool runs it on a fixture clock instead, which no load moves.
+#
+# POLL is how often a test looks again for the event it waits for, and the poll that it
+# gives a tool that polls on the real clock, so that the test stays quick.
+POLL = 0.05
+BUSY_DELAY = 2
+# The most that a test waits for an event before it fails, and the most that a command
+# of a test may run before it is killed.
+LIMIT = 60
+COMMAND_LIMIT = 120
+# A quiet time short enough to keep a test quick, for a tool whose quiet time a test
+# sets on the real clock.
+QUIET = 0.3
+# The poll that a tool uses in use, every 30 s, for a tool that a test runs on a fixture
+# clock, and the count of those polls after which the fixture clock stops the tool. That
+# count is long after any end that such a test expects, so a tool that never ends fails
+# its test instead of running on.
+FIXTURE_POLL = 30
+FIXTURE_POLLS = 12
+
+
+def wait_for(condition, limit=LIMIT):
+    """Call condition every POLL seconds until it returns a true value, and return that
+    value; when the limit passes first, return the last value, which is false."""
+    deadline = time.monotonic() + limit
+    while True:
+        value = condition()
+        if value or time.monotonic() >= deadline:
+            return value
+        time.sleep(POLL)
 
 # The two public e-mail addresses that jig's tools let through: the address of
 # the Co-Authored-By trailer that jig's own commits carry, and the owner's
@@ -151,7 +194,7 @@ def clean_env(**extra):
 def run(command, env=None, cwd=None, stdin=None):
     return subprocess.run([str(part) for part in command], capture_output=True, text=True,
                           env=clean_env() if env is None else env, cwd=cwd, input=stdin,
-                          timeout=120, check=False)
+                          timeout=COMMAND_LIMIT, check=False)
 
 
 # The line jig wait, jig cat and jig validate prompt print when a project profile gives

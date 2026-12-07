@@ -27,20 +27,22 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 
 import jig_trust  # noqa: E402
+from tests.support import LIMIT, wait_for  # noqa: E402
 
 PREFIX = "jig-test."
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 # How long the processes of an ended session get to exit on their own; Claude Code
-# saves its state as it exits. What is left after that is killed.
-SESSION_EXIT_SECONDS = 20
-KILLED_EXIT_SECONDS = 2
+# saves its state as it exits. What is left after that is killed. Each wait ends as soon
+# as the processes are gone, so the long limit of the test scale costs time only when a
+# process hangs, and a busy host that slows the exit does not cut a save short.
+SESSION_EXIT_SECONDS = LIMIT
+KILLED_EXIT_SECONDS = LIMIT
 # How long a worker process that the end stops gets to exit before it is killed.
-CHILD_EXIT_SECONDS = 5
+CHILD_EXIT_SECONDS = LIMIT
 # The process table that session_members reads; tests point it at a fixture folder.
 PROC = pathlib.Path("/proc")
 
@@ -80,12 +82,7 @@ def session_members(leader):
 
 
 def wait_until_gone(leaders, seconds):
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        if not any(session_members(leader) for leader in leaders):
-            return True
-        time.sleep(0.05)
-    return not any(session_members(leader) for leader in leaders)
+    return wait_for(lambda: not any(session_members(leader) for leader in leaders), seconds)
 
 
 def remove_tree(path):

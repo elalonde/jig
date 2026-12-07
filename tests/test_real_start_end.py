@@ -18,12 +18,12 @@ import signal
 import stat
 import subprocess
 import textwrap
-import time
 import unittest
 from unittest import mock
 
 from tests import real_start_end
-from tests.support import ROOT, TempTestCase, clean_env, run
+from tests.support import (BUSY_DELAY, COMMAND_LIMIT, LIMIT, ROOT, TempTestCase, clean_env,
+                           run, wait_for)
 
 SESSION = "endfx-session"
 # The private tmux server of these tests, in their own TMUX_TMPDIR; the server of the
@@ -39,7 +39,7 @@ RUN_MODULE = textwrap.dedent('''
     import json, os, pathlib, subprocess, sys, time, unittest
     sys.path.insert(0, os.environ["RUN_ROOT"])
     sys.path.insert(0, os.path.join(os.environ["RUN_ROOT"], "lib"))
-    from tests import real_start_end
+    from tests import real_start_end, support
     import jig_trust
 
     HOME = pathlib.Path.home()
@@ -58,8 +58,8 @@ RUN_MODULE = textwrap.dedent('''
             subprocess.run([*TMUX, "new-session", "-d", "-s", "@SESSION@", "-c",
                             str(folder), sys.executable + " " + os.environ["RUN_SESSION"]],
                            check=True)
-            while not (HOME / "session-read").exists():
-                time.sleep(0.02)
+            self.assertTrue(support.wait_for((HOME / "session-read").exists),
+                            "the session never read its state")
             subprocess.run(["chmod", "-R", "u+w", approved], check=True)
             subprocess.run(["git", "-C", approved, "checkout", "-q", "--detach",
                             os.environ["RUN_OTHER"]], check=True)
@@ -71,7 +71,7 @@ RUN_MODULE = textwrap.dedent('''
             if mode == "fail":
                 self.fail("a forced failure")
             if mode == "signal":
-                time.sleep(60)
+                time.sleep(support.LIMIT)
             if mode == "worker":
                 END.run(sys.executable, os.environ["RUN_CHILD"], approved)
 ''').replace("@SESSION@", SESSION)
@@ -80,6 +80,8 @@ RUN_MODULE = textwrap.dedent('''
 # the hangup of tmux kill-session, writes that old copy back after RUN_SAVE_SECONDS, as
 # Claude Code saves its state while it exits. The pause is longer than the rest of the
 # end takes, so an end that does not wait for the session removes the entries too soon.
+# The file session-hangup marks the start of the pause, so that a test can act while
+# the end waits for the save.
 SESSION_SCRIPT = textwrap.dedent('''
     import os, pathlib, signal, sys, time
     state = pathlib.Path.home() / ".claude.json"
@@ -87,6 +89,7 @@ SESSION_SCRIPT = textwrap.dedent('''
     (pathlib.Path.home() / "session-read").write_text("", encoding="utf-8")
 
     def save_and_exit(signum, frame):
+        (pathlib.Path.home() / "session-hangup").write_text("", encoding="utf-8")
         time.sleep(float(os.environ["RUN_SAVE_SECONDS"]))
         state.write_text(old, encoding="utf-8")
         (pathlib.Path.home() / "session-saved").write_text("", encoding="utf-8")
@@ -95,7 +98,7 @@ SESSION_SCRIPT = textwrap.dedent('''
     signal.signal(signal.SIGHUP, save_and_exit)
     signal.signal(signal.SIGTERM, save_and_exit)
     while True:
-        time.sleep(1)
+        signal.pause()
 ''')
 
 
@@ -104,8 +107,11 @@ SESSION_SCRIPT = textwrap.dedent('''
 # start, as a worker checks out the tag of the test. Ended with SIGTERM, it still moves
 # the worktree, after CHILD_STOP_SECONDS, as a worker that is in the middle of its
 # checkout finishes it; so an end that does not wait for it puts the worktree back too
-# soon. Both leave the tree open.
-CHILD_SECONDS = 2
+# soon. Both leave the tree open. CHILD_SECONDS is the long limit of the test scale, so
+# that the signal of the test always comes first, also when a busy host delays it; a
+# worker that the end leaves running still moves the worktree within the time that the
+# test waits for it to go.
+CHILD_SECONDS = LIMIT
 CHILD_STOP_SECONDS = 1
 CHILD_SCRIPT = textwrap.dedent('''
     import os, pathlib, signal, subprocess, sys, time
@@ -219,14 +225,11 @@ class RealStartEndTest(TempTestCase):
 
     def run_to_end(self, mode, save_seconds=0.2):
         process = self.start_run(mode, save_seconds)
-        out, err = process.communicate(timeout=60)
+        out, err = process.communicate(timeout=COMMAND_LIMIT)
         return process.returncode, err
 
-    def wait_for(self, name):
-        deadline = time.monotonic() + 30
-        while not (self.home / name).exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        self.assertTrue((self.home / name).exists(), f"{name} never came")
+    def wait_for_file(self, name):
+        self.assertTrue(wait_for((self.home / name).exists), f"{name} never came")
 
     def assert_nothing_left(self):
         """No session, no temporary folder, no file of the run, the worktree back and
@@ -244,10 +247,8 @@ class RealStartEndTest(TempTestCase):
     def assert_entries_removed(self):
         # An end that did not wait for the session would be over before the session
         # saves; the check then waits for that save, so the old copy is seen.
-        deadline = time.monotonic() + 5
-        while not (self.home / "session-saved").exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        self.assertTrue((self.home / "session-saved").exists(), "the session never saved")
+        self.assertTrue(wait_for((self.home / "session-saved").exists),
+                        "the session never saved")
         state = json.loads(self.state.read_text(encoding="utf-8"))
         self.assertEqual(state, {"theme": "dark", "projects": {
             self.kept: {"hasTrustDialogAccepted": True}}})
@@ -266,14 +267,15 @@ class RealStartEndTest(TempTestCase):
         self.assert_entries_removed()
 
     def test_a_run_stopped_by_sigterm_ends_also_through_a_second_sigterm(self):
-        # The second SIGTERM comes while the end waits for the session to save and exit.
-        process = self.start_run("signal")
-        self.wait_for("run-ready")
+        # The second SIGTERM comes while the end waits for the session to save and exit:
+        # once the session got its hangup, it saves only after the delay of a busy host.
+        process = self.start_run("signal", save_seconds=BUSY_DELAY)
+        self.wait_for_file("run-ready")
         self.assertTrue(self.made.exists())
         process.send_signal(signal.SIGTERM)
-        time.sleep(0.1)
+        self.wait_for_file("session-hangup")
         process.send_signal(signal.SIGTERM)
-        out, err = process.communicate(timeout=60)
+        out, err = process.communicate(timeout=COMMAND_LIMIT)
         self.assertEqual(process.returncode, 128 + signal.SIGTERM, err)
         self.assertIn("real-start: stopped by SIGTERM; the end ran", err)
         self.assert_nothing_left()
@@ -284,16 +286,15 @@ class RealStartEndTest(TempTestCase):
         # the worker and waits for it before it puts the worktree back, so the worker
         # moves the worktree neither after the end nor during it.
         process = self.start_run("worker")
-        self.wait_for("child-started")
+        self.wait_for_file("child-started")
         worker = int((self.home / "child-started").read_text(encoding="utf-8"))
         process.send_signal(signal.SIGTERM)
-        out, err = process.communicate(timeout=60)
+        out, err = process.communicate(timeout=COMMAND_LIMIT)
         self.assertEqual(process.returncode, 128 + signal.SIGTERM, err)
-        # A worker that the end left would move the worktree once its time is up.
-        deadline = time.monotonic() + CHILD_SECONDS + 3
-        while pathlib.Path(f"/proc/{worker}").exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        self.assertFalse(pathlib.Path(f"/proc/{worker}").exists(), "the worker still runs")
+        # A worker that the end left would move the worktree once its time is up, and
+        # that comes before this wait gives up, so the check of the worktree sees it.
+        self.assertTrue(wait_for(lambda: not pathlib.Path(f"/proc/{worker}").exists(),
+                                 CHILD_SECONDS + LIMIT), "the worker still runs")
         self.assert_nothing_left()
         self.assert_entries_removed()
 
