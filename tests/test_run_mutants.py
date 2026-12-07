@@ -18,6 +18,22 @@ class ThingTest(unittest.TestCase):
         self.assertEqual(pathlib.Path("thing.txt").read_text(), "good\\n")
 """
 
+# Two tests that unittest runs in this order: the first fails once the patch breaks
+# thing.txt, and the second adds one line to a file outside the scratch copy each
+# time it runs, so the file counts its runs after the copy is gone.
+FIRST_FAILS_SECOND_COUNTS = """import pathlib
+import unittest
+
+
+class ThingTest(unittest.TestCase):
+    def test_a_thing_is_good(self):
+        self.assertEqual(pathlib.Path("thing.txt").read_text(), "good\\n")
+
+    def test_b_count_the_run(self):
+        with open(@RECORD@, "a") as record:
+            record.write("ran\\n")
+"""
+
 BREAKS_THE_THING = """--- a/thing.txt
 +++ b/thing.txt
 @@ -1 +1 @@
@@ -125,6 +141,18 @@ class RunMutantsTest(TempTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("still passes", result.stderr)
         self.assertIn("other-tool: no patch", result.stderr)
+
+    def test_the_run_with_the_patch_stops_at_the_first_failing_test(self):
+        # The first test fails with the patch and the second records each run. The
+        # run without the patch goes through both tests and the run with the patch
+        # stops after the first, so the row passes and the record holds one line.
+        record = self.tmp / "record.txt"
+        (self.product / "tests" / "test_some_thing.py").write_text(
+            FIRST_FAILS_SECOND_COUNTS.replace("@RECORD@", repr(str(record))))
+        self.patch(BREAKS_THE_THING)
+        result = self.runner()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(record.read_text(), "ran\n")
 
     def test_run_mutants_leaves_the_tree_as_it_was(self):
         self.patch(BREAKS_THE_THING)
