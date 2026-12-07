@@ -5,6 +5,149 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.19
+
+What changed: in jig's own product, the CI run of a push to master now
+ends early, with success, when the same commit already has a green CI
+run on its version line. `jig release prepare` no longer lets a second
+stop cut short the end of the first. The tests of `jig release` keep
+their scratch folders and sockets on paths that hold under a long
+`TMPDIR`, so the five tests of the compile cache that 0.10.18 skipped
+run again, and the tests of `jig start`, `jig run-check` and `jig orch`
+hold on a loaded host. Up to 0.10.18, after `publish` moved master to
+the release commit, master ran the whole suite again on that commit,
+for about 14 minutes, although the run of the line had already passed
+on the same commit.
+
+The CI run of master: `.github/workflows/ci.yml` gets the permission
+`actions: read` beside `contents: read`. On a push to master, after the
+step that trusts the workspace, a new step runs `tools/ci-green --line`
+on the commit of the run, with the token of the run. The token goes to a
+file of mode 600 in the temporary folder of the runner, which the step
+removes after the call, and never into the log. With `--line`,
+`ci-green` reads the runs of the commit and looks for a green run of
+`ci.yml` that a push started on a branch whose name is the name of a
+line, digits, a dot and digits: completed, with at least one job, and
+with the conclusion `success` for each job. It does not wait. Exit 0
+prints `ci-green: <commit> is green on the line <line>: run <run ID>`,
+with the newest such run; exit 1 prints `ci-green: no green run of
+<commit> on a line`; exit 2 prints the line of the error, as before.
+`--line` with `--wait` is a usage error, with exit 2. After exit 0 the
+step of `make check` does not run, and the job `check` ends with
+success. The early end skips a step, never the job: `ci-green` counts a
+skipped job as not green, so a skipped job would make the release commit
+red for each later read of its CI. After exit 1 or exit 2, or when the
+step of the lookup fails in any other way, the run of master runs `make
+check` as before, and that decides the run, so a lookup that breaks
+costs time and never a proof. A run of the line that is still in
+progress, or that failed, is no green run. On a push to a line, the
+lookup does not run, and each run of a line runs `make check` as before.
+
+Why `verify` still proves the state of master: the green run of the
+line ran the same workflow file on the same commit, so on the same tree,
+with the whole `make check`, and `prepare` already requires CI green on
+the release commit before it stages any file. The run of master ends
+with success only after that proof or after its own `make check`, so its
+conclusion `success` still means that this commit passed CI. `jig
+release verify` does not change: it still reads the run of `ci.yml` on
+master at the release commit, and on a public repo the badge of master,
+and it does not accept the run of the line in place of the run of
+master. What goes is only a second run of the same suite on the same
+commit on another runner. The CI skeleton that `jig new` writes does not
+change, so the run of master of every other project runs as before.
+
+Two stops at one time in `prepare`: while the clean-clone proof runs
+beside the wait for CI, a second event no longer cuts short the end of
+the first. When the wait for CI fails, `prepare` ignores SIGINT and
+SIGTERM from that time on, as it already did after a first stop signal.
+When SIGINT or SIGTERM comes first, a failure of the wait for CI after
+it no longer stops the end of the commands. In both orders, `prepare`
+waits up to 30 s for the process group of the running command, sends
+SIGKILL to what is left, and only then removes the build folder; it
+fails at the step that the first event gives and exits 1. Up to 0.10.18
+the second event ended that wait at once, so the build folder could go
+while a process of the step, slow to end at SIGTERM, still wrote into
+its place.
+
+The log of `prepare`: two facts of 0.10.18 now have tests, and do not
+change. The last line of the log of a run is one line, `# <time> load
+<loads> passed`, or `# <time> load <loads> failed at <step>` with the
+name of the step as its line on the terminal gives it, on that same
+line; the entry of 0.10.18 said that the word follows the line, which
+read as a line of its own. A run that refuses before its first step,
+because another run holds the lock or because of a wrong
+`--skip-check`, writes no log and so takes no number of a log.
+
+After a `prepare` that SIGKILL, SIGHUP or a crash ended: a command of a
+step runs in a process group of its own, so it can run on after its
+`prepare` with no lock, and the removal of the build folder by the next
+run passes while it still runs, because Linux lets a process keep a file
+or a work folder that was removed. So, before it runs `prepare` again,
+the release task looks for the processes of that run, each process whose
+command line or work folder is under the build folder
+`jig-build-<project>/`, ends them, and names each in its report. A run
+that failed at a step, with the line of that step, ended its commands
+itself and needs no such search. `prepare` itself does not change for
+this.
+
+The tests: the tests of `jig release` give `prepare` a `TMPDIR` in the
+test's own folder when the test sets none, so a test no longer leaves
+the build folder or the lock file of `prepare` in the `TMPDIR` of the
+suite, and the private tmux server of these tests has its socket in a
+short folder under `/tmp`. The fixture sccache works in the folder of its
+socket and binds only the name of the socket, so it listens when the
+whole path is longer than the 107 bytes of a Unix socket path, as under
+the long `TMPDIR` of the clean clone of a release. The five tests of the
+compile cache that 0.10.18 skipped for that reason run again:
+`test_the_offline_build_runs_through_a_server_of_its_own_in_its_namespace`,
+`test_a_make_that_fails_only_with_the_wrapper_is_built_again_without_it`,
+`test_a_make_that_fails_with_and_without_the_wrapper_fails_the_step`,
+`test_a_stop_that_fails_does_not_fail_the_step_and_leaves_no_server` and
+`test_sigterm_during_the_cached_build_ends_the_server_and_leaves_no_folder`.
+The time scale of `tests/support.py` now also holds the tests of `jig
+start`, `jig run-check` and `jig orch` on a loaded host: a test of `jig
+start` that expects a refusal watches the new session up to the limit of
+the scale, so that a slow fixture still draws its dialog or ends inside
+the watch, and a test that expects the start to pass keeps a short
+watch; the test of the wall time of `jig run-check` checks only that it
+is at least 1 s; the test of the report of a dialog in `jig orch` counts
+the reads of the pane by the loop, not a time; and the helper of the
+tests of `jig orch` that reads the process ID of a pane reads it again,
+up to the limit of the scale, when tmux answers with an empty one. The
+test that the workflow holds no secret still refuses any stored secret,
+and allows the token of the run once, for the lookup. The tests check
+what they checked before; only their paths and times change.
+
+Files and formats: changed files: `.github/workflows/ci.yml`,
+`tools/ci-green` and `tests/test_ci_green.py`,
+`tests/test_make_check.py`; `libexec/jig-release`,
+`tests/test_jig_release.py` and `tests/fixtures/sccache`;
+`tests/support.py`, `tests/test_start.py`, `tests/test_jig_run_check.py`
+and `tests/test_jig_orch.py`. New: the option `--line` of
+`tools/ci-green`, with its output lines. No output line of `prepare`,
+`publish` or `verify` changes, and no path, state file or ledger format
+changes. The CI skeleton of `jig new` and the templates do not change.
+
+Migration: the host and its projects move to 0.10.19 with `jig upgrade`,
+as for 0.10.18: at a batch boundary, as the orchestrator account, `jig
+upgrade 0.10.19` once for the host, then `jig upgrade <project> 0.10.19`,
+and the orchestrator of each other running project runs `jig upgrade
+<project> 0.10.19` at a batch boundary of its own project. No loop of
+`jig orch` restarts: `jig release` runs once at each call, and `jig
+wait` does not change. There is no migration step, and no project
+changes a file: the new workflow is in jig's own product only, and the
+CI skeleton of `jig new` does not change. The release commit of 0.10.19
+holds the new workflow, so the run of master of that commit is the first
+that can end early. A project that Eric paused gets no step.
+
+Requested by: Eric, 2026-12-06: yes to the report on the speed of a
+release, for the early end of the CI run of master on a commit that is
+already green on its line. The other changes fix faults that the review
+and the release of 0.10.18 found, each of which could fail a later
+release.
+
+Units: 0 minor, 3 patch, 5 none
+
 ## 0.10.18
 
 What changed: `jig release prepare` builds its clean-clone proof in one
