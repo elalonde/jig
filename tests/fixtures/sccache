@@ -8,7 +8,8 @@ it may leave as a daemon, and FIXTURE_NAMESPACE, which the fixture unshare sets 
 a test can tell which namespace a call ran in.
 
 --start-server starts a server that listens on SCCACHE_SERVER_UDS and returns once the
-socket is there, as the real one does. With SCCACHE_NO_DAEMON=1 the server stays in the
+socket is there, as the real one does; the server binds the socket by its name from
+the folder that holds it, so a long folder path does not stop it. With SCCACHE_NO_DAEMON=1 the server stays in the
 process group of the caller; without it, it starts a session of its own, as the real
 daemon does. --stop-server ends that server. FIXTURE_SCCACHE_MODE makes a call fail:
 "no-start" refuses the start with a message, "hang" starts nothing and never returns,
@@ -44,8 +45,14 @@ def record(call, **more):
 
 
 def serve(path):
+    # A Unix socket path holds at most 107 bytes, and the build folder of a test under a
+    # deep TMPDIR, as in the clean clone of a release, is longer than that. So the server
+    # works in the folder of the socket and binds only its name, which is always short.
+    # The socket is still at the whole path that the caller gave.
+    folder, name = os.path.split(path)
+    os.chdir(folder)
     listener = socket.socket(socket.AF_UNIX)
-    listener.bind(path)
+    listener.bind(name)
     listener.listen()
 
     def end(_signum, _frame):

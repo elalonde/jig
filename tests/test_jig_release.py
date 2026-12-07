@@ -14,10 +14,12 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
 import urllib.parse
+from unittest import mock
 
 from tests.support import (COMMAND_LIMIT, LIMIT, POLL, ROOT, SHORT_CAP, TempTestCase, git_ok,
                            run, wait_for)
@@ -132,8 +134,12 @@ class ReleaseCase(TempTestCase):
         self.srv = self.tmp / "srv"
         (self.srv / "checks" / PROJECT).mkdir(parents=True)
         (self.srv / "hosts.toml").write_text(HOSTS, encoding="utf-8")
-        self.tmux_dir = self.tmp / "tmux"
-        self.tmux_dir.mkdir()
+        # The socket of the private tmux server is a Unix socket path, which holds at
+        # most 107 bytes. Under a deep TMPDIR, as in the clean clone of a release, the
+        # test's own folder is already too deep for it, so the server gets a short
+        # folder of its own under /tmp.
+        self.tmux_dir = pathlib.Path(tempfile.mkdtemp(prefix="jig-test.", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, self.tmux_dir, ignore_errors=True)
         self.addCleanup(lambda: run(["tmux", "kill-server"], env=self.tmux_env()))
         self.runs = 0
         self.make_dev()
@@ -157,6 +163,13 @@ class ReleaseCase(TempTestCase):
         # so that a fixture CI that is green at once is never cut off by load.
         self.ci_wait = str(LIMIT)
         self.extra_env = {}
+        # The TMPDIR of prepare when a test sets none: the scratch root of prepare then
+        # lies in the test's own folder. With the TMPDIR of the suite, the build folder
+        # and its lock file have one fixed name for every run, so two runs of the suite
+        # at one time would share them, and one prepare would refuse for no fault of
+        # the product.
+        self.own_tmpdir = self.tmp / "tmpdir"
+        self.own_tmpdir.mkdir()
         self.staging = self.home / "ws" / "reviews" / PROJECT / "release" / f"{LINE}.0"
 
     def git(self, *args):
@@ -240,7 +253,8 @@ class ReleaseCase(TempTestCase):
                        JIG_GITHUB_API=self.api.url, JIG_CI_POLL=str(POLL),
                        JIG_RELEASE_CI_WAIT=self.ci_wait,
                        PATH=f"{self.bin}:{os.environ['PATH']}",
-                       FIXTURE_SCCACHE_LOG=str(self.sccache_log), **self.extra_env)
+                       FIXTURE_SCCACHE_LOG=str(self.sccache_log),
+                       **{"TMPDIR": str(self.own_tmpdir), **self.extra_env})
         for key in getattr(self, "unset_env", ()):
             env.pop(key, None)
         # The compile cache of the account that runs the tests must not reach prepare:
@@ -707,6 +721,20 @@ class PrepareScratchTest(ReleaseCase):
         self.assertEqual(pathlib.Path(self.seen_lines()[0]).parent.parent, root)
         self.assertEqual(root.stat().st_mode & 0o777, 0o700)
 
+    def test_a_run_with_no_scratch_root_of_its_own_leaves_nothing_in_the_suite_tmpdir(self):
+        # The suite runs with TMPDIR set to an empty fixture folder, and the test sets
+        # neither TMPDIR nor SCRATCH_DIR of its own: prepare passes with its scratch root
+        # in the test's own folder, and the fixture folder stays empty, with no build
+        # folder and no lock file that another run of the suite could meet.
+        suite_tmpdir = self.tmp / "suite-tmpdir"
+        suite_tmpdir.mkdir()
+        self.record_check()
+        with mock.patch.dict(os.environ, {"TMPDIR": str(suite_tmpdir)}):
+            code, _, _ = result = self.prepare()
+        self.assertEqual(code, 0, result)
+        self.assertEqual(list(suite_tmpdir.iterdir()), [])
+        self.assertEqual(pathlib.Path(self.seen_lines()[0]).parent.parent, self.own_tmpdir)
+
     def test_sigterm_during_a_make_stops_its_children_and_leaves_no_scratch_folder(self):
         # The product's check starts a long sleep in the background and waits for it.
         # SIGTERM to prepare while it waits: the sleep, a child of the make, is gone,
@@ -1020,14 +1048,41 @@ class PrepareLockTest(ReleaseCase):
         self.assertIn("has no row no-such-row", result.stderr)
 
 
-# Five tests of the compile cache start the fixture sccache on the socket cache.sock in
-# a build folder under the test's own temporary folder. A Unix socket path holds at
-# most 107 bytes. When the suite runs under a long TMPDIR, as in the clean clone of a
-# release, that path is longer, so the fixture server cannot listen; jig release then
-# builds without the cache, as it should, and the tests that expect the server fail.
-# They stay skipped until the fixture puts its socket on a path that is always short.
-SOCKET_PATH_SKIP = ("the fixture sccache cannot listen when TMPDIR is long, because its "
-                    "socket path is then longer than a Unix socket path may be")
+class FixtureSccacheTest(TempTestCase):
+    """The fixture sccache that the tests of the compile cache use as RUSTC_WRAPPER."""
+
+    def test_the_server_listens_on_a_socket_path_longer_than_a_unix_socket_path_may_be(self):
+        # SCCACHE_SERVER_UDS names cache.sock in a folder so deep that the whole path is
+        # past the 107 bytes that a Unix socket path holds, as a build folder under the
+        # TMPDIR of a release's clean clone is. The server starts, a client reaches it
+        # at that socket, and the stop ends it.
+        folder = self.tmp / ("d" * 120)
+        folder.mkdir()
+        path = folder / "cache.sock"
+        self.assertGreaterEqual(len(str(path).encode()), 120)
+        log = self.tmp / "sccache.log"
+        env = self.env(FIXTURE_SCCACHE_LOG=str(log), SCCACHE_SERVER_UDS=str(path))
+        self.addCleanup(self.end_server, log)
+        started = run([str(FIXTURE_SCCACHE), "--start-server"], env=env)
+        self.assertEqual(started.returncode, 0, started)
+        # The client too must reach the socket by a short path: the folder, opened, is
+        # /proc/self/fd/<n>.
+        descriptor = os.open(folder, os.O_PATH)
+        self.addCleanup(os.close, descriptor)
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(f"/proc/self/fd/{descriptor}/cache.sock")
+        stopped = run([str(FIXTURE_SCCACHE), "--stop-server"], env=env)
+        self.assertEqual(stopped.returncode, 0, stopped)
+        calls = [json.loads(line)["call"] for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertIn("server-ended", calls)
+
+    def end_server(self, log):
+        # A server that the test could not stop must not outlive it.
+        pid_file = log.with_name(log.name + ".server")
+        if pid_file.exists():
+            pid = int(pid_file.read_text(encoding="utf-8"))
+            if process_runs(pid):
+                os.kill(pid, signal.SIGKILL)
 
 
 class PrepareCompileCacheTest(ReleaseCase):
@@ -1088,7 +1143,6 @@ class PrepareCompileCacheTest(ReleaseCase):
         self.assertEqual(runs.read_text(encoding="utf-8").splitlines(),
                          [str(self.bin / "sccache")])
 
-    @unittest.skip(SOCKET_PATH_SKIP)
     def test_the_offline_build_runs_through_a_server_of_its_own_in_its_namespace(self):
         # The server starts, make runs with the wrapper and the socket cache.sock in the
         # build folder, and the server is stopped, all in one namespace; the server
@@ -1148,7 +1202,6 @@ class PrepareCompileCacheTest(ReleaseCase):
         [start] = self.calls()
         self.assertFalse(process_runs(start["pid"]))
 
-    @unittest.skip(SOCKET_PATH_SKIP)
     def test_a_make_that_fails_only_with_the_wrapper_is_built_again_without_it(self):
         # The check fails when it sees a wrapper, and leaves a file in the unpacked
         # archive. prepare stops the server, prints the line of the fallback, unpacks
@@ -1169,7 +1222,6 @@ class PrepareCompileCacheTest(ReleaseCase):
         self.assertEqual([call["call"] for call in self.calls()],
                          ["start-server", "server", "stop-server", "server-ended"])
 
-    @unittest.skip(SOCKET_PATH_SKIP)
     def test_a_make_that_fails_with_and_without_the_wrapper_fails_the_step(self):
         # The check fails in the unpacked archive in any case: the build without the
         # cache decides, and prepare fails at the clean-clone proof.
@@ -1179,7 +1231,6 @@ class PrepareCompileCacheTest(ReleaseCase):
         self.assertIn("again without it", result[1])
         self.assertEqual(len(self.makes()), 2)
 
-    @unittest.skip(SOCKET_PATH_SKIP)
     def test_a_stop_that_fails_does_not_fail_the_step_and_leaves_no_server(self):
         # The fixture does not stop its server: prepare still passes, and ends the server
         # that is left in the process group of the namespace before the step goes on.
@@ -1193,7 +1244,6 @@ class PrepareCompileCacheTest(ReleaseCase):
                          ["start-server", "server", "stop-server", "server-ended"])
         self.assertFalse(process_runs(calls[1]["pid"]))
 
-    @unittest.skip(SOCKET_PATH_SKIP)
     def test_sigterm_during_the_cached_build_ends_the_server_and_leaves_no_folder(self):
         # The check of the offline build starts a long sleep and waits for it while the
         # server runs. SIGTERM to prepare: the server and the sleep are gone, the build
