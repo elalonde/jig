@@ -6,7 +6,8 @@ import time
 import unittest
 import urllib.parse
 
-from tests.support import LIMIT, POLL, ROOT, SHORT_CAP, TempTestCase, run, wait_for
+from tests.support import (COMMAND_LIMIT, LIMIT, POLL, ROOT, SHORT_CAP, TempTestCase, run,
+                           wait_for)
 
 CI_GREEN = ROOT / "tools" / "ci-green"
 TOKEN = "planted-token-value"
@@ -37,6 +38,9 @@ def loopback_works():
 # a wait that ends too early, as one that counts in milliseconds would, and short
 # against the wait's limit of LIMIT seconds.
 CHANGE_AFTER = 1
+# A wait longer than a command of a test may run: a test that gives it passes only
+# when the wait ends early, because the command is killed with an error first.
+NEVER = 2 * COMMAND_LIMIT
 
 
 class FakeApi(http.server.ThreadingHTTPServer):
@@ -253,10 +257,110 @@ class CiGreenTest(TempTestCase):
     def test_wait_keeps_reading_until_the_first_run_appears(self):
         # CI has not yet made a run for the commit when the wait starts; after the
         # tool's first read, and a second or more later, the run appears and succeeds,
-        # so the result is green.
+        # so the result is green. A commit with no run has nothing left to run either,
+        # so a wait that ended there would fail every release whose run GitHub makes
+        # after the first read.
         self.after_reads(1, lambda: self.one_run(SUCCESS))
         result = self.tool(wait=LIMIT)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def stuck_line(self, run_id, conclusion, jobs=0):
+        return f"ci-green: run {run_id} cannot turn green: conclusion {conclusion}, {jobs} job(s)"
+
+    def test_wait_ends_at_once_on_a_run_that_could_not_start(self):
+        # The only run has completed with startup_failure and no job, and never
+        # changes. The wait is longer than a command of a test may run, so only a
+        # wait that ends early passes: the one line names the run, and there is no
+        # second line about the missing jobs.
+        self.api.runs = [{"id": 11, "status": "completed", "conclusion": "startup_failure"}]
+        self.api.jobs = {11: []}
+        result = self.tool(wait=NEVER)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-1], self.stuck_line(11, "startup_failure"))
+        self.assertNotIn("ci-green: no jobs", result.stdout)
+
+    def test_wait_ends_at_once_on_a_cancelled_run_with_no_job(self):
+        # A run cancelled before any job started has completed with no job: it can
+        # never turn green, so the wait ends at once with the line of that run.
+        self.api.runs = [{"id": 11, "status": "completed", "conclusion": "cancelled"}]
+        self.api.jobs = {11: []}
+        result = self.tool(wait=NEVER)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-1], self.stuck_line(11, "cancelled"))
+
+    def test_wait_ends_red_on_a_run_that_could_not_start_beside_a_green_run(self):
+        # One run is green, the other completed with startup_failure and no job. The
+        # commit is not green: the job's line comes first, then the line of the
+        # run that could not start, and the exit is 1.
+        self.api.runs = [{"id": 11, "status": "completed", "conclusion": "success"},
+                         {"id": 12, "status": "completed", "conclusion": "startup_failure"}]
+        self.api.jobs = {11: [SUCCESS], 12: []}
+        result = self.tool(wait=NEVER)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.splitlines(),
+                         ["ci-green: build: success", self.stuck_line(12, "startup_failure")])
+
+    def test_wait_goes_on_while_a_queued_run_lists_no_job(self):
+        # The run is queued and GitHub lists no job of it yet. After the tool has
+        # read that, and a second or more later, the run completes with a green job:
+        # the wait held over the queued run, and the result is green.
+        self.api.runs = [{"id": 11, "status": "queued"}]
+        self.api.jobs = {11: []}
+
+        def complete():
+            self.api.jobs[11] = [SUCCESS]
+            self.api.runs = [{"id": 11, "status": "completed", "conclusion": "success"}]
+
+        self.after_reads(2, complete)
+        result = self.tool(wait=NEVER)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_wait_for_a_run_that_could_not_start_holds_while_another_run_goes_on(self):
+        # Run 11 completed with startup_failure and no job; run 12 is in progress
+        # with no job listed. The wait goes on until run 12 completes with a green
+        # job after the tool's first read, so its job's line is there, and only
+        # then ends red with the line of run 11 last.
+        self.api.runs = [{"id": 11, "status": "completed", "conclusion": "startup_failure"},
+                         {"id": 12, "status": "in_progress"}]
+        self.api.jobs = {11: [], 12: []}
+
+        def complete():
+            self.api.jobs[12] = [SUCCESS]
+            self.api.runs = [self.api.runs[0],
+                             {"id": 12, "status": "completed", "conclusion": "success"}]
+
+        self.after_reads(3, complete)
+        result = self.tool(wait=NEVER)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.splitlines(),
+                         ["ci-green: build: success", self.stuck_line(11, "startup_failure")])
+
+    def test_one_read_is_red_on_a_run_that_could_not_start_also_beside_a_green_run(self):
+        # Without --wait the same rule holds: a run that completed with
+        # startup_failure and no job gives its line last and exit 1, alone and
+        # beside a green run. A completed run that the API gives no conclusion
+        # is named with "none".
+        green = {"id": 11, "status": "completed", "conclusion": "success"}
+        failed = {"id": 12, "status": "completed", "conclusion": "startup_failure"}
+        cases = {"alone": ([failed], "startup_failure"),
+                 "beside a green run": ([green, failed], "startup_failure"),
+                 "no conclusion": ([green, {"id": 12, "status": "completed"}], "none")}
+        for name, (runs, conclusion) in cases.items():
+            with self.subTest(name):
+                self.api.runs = runs
+                self.api.jobs = {11: [SUCCESS], 12: []}
+                result = self.tool()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.splitlines()[-1], self.stuck_line(12, conclusion))
+
+    def test_one_read_of_a_queued_run_with_no_job_says_no_jobs(self):
+        # A run that has not completed can still turn green, so it gets no line of
+        # its own: with no job listed yet, the last line says there are no jobs.
+        self.api.runs = [{"id": 11, "status": "queued"}]
+        self.api.jobs = {11: []}
+        result = self.tool()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, f"ci-green: no jobs for {self.head()}\n")
 
     def test_wait_without_a_number_of_seconds_is_a_usage_error(self):
         self.assertEqual(run([CI_GREEN, "--wait", "soon", self.clone, self.token],
@@ -318,6 +422,21 @@ class CiGreenTest(TempTestCase):
         # A green run on the line of a workflow other than ci.yml did not run the
         # suite, so it does not stand for it: exit 1.
         self.assert_no_green_line_run((11, {"path": ".github/workflows/other.yml"}, [SUCCESS]))
+
+    def test_line_does_not_count_a_completed_run_of_the_line_with_no_job(self):
+        # The line's run completed without running a single job, so it never ran
+        # the suite and proves nothing: exit 1.
+        self.assert_no_green_line_run((11, {}, []))
+
+    def test_line_does_not_count_a_green_run_of_a_tag(self):
+        # A green run whose head branch is the tag v0.10.19 is not a run of a line,
+        # though the name holds the digits of one: exit 1.
+        self.assert_no_green_line_run((11, {"head_branch": "v0.10.19"}, [SUCCESS]))
+
+    def test_line_does_not_count_a_green_run_of_the_line_that_was_not_a_push(self):
+        # A green run on the line 0.10 that a pull request started ran on a merge
+        # of other code, not on the pushed commit alone: exit 1.
+        self.assert_no_green_line_run((11, {"event": "pull_request"}, [SUCCESS]))
 
     def test_line_exits_2_when_the_api_does_not_answer(self):
         # Nothing listens on the port the tool is sent to: the answer cannot be
@@ -429,6 +548,18 @@ class WorkflowTest(TempTestCase):
         self.assertEqual(lookup["if"],
                          "github.event_name == 'push' && github.ref == 'refs/heads/master'")
         self.assertEqual(lookup["continue-on-error"], "true")
+
+    def test_the_job_check_runs_on_every_push(self):
+        # The early end on master skips steps of the job, never the job: a skipped
+        # job is not green for ci-green, and would make the release commit red for
+        # every later read. So the keys of the job check have no condition.
+        text = WORKFLOW.read_text()
+        job = text.split("\njobs:\n  check:\n", 1)[1].split("\n    steps:\n", 1)[0]
+        keys = [line.strip().partition(":")[0] for line in job.splitlines()
+                if line.startswith("    ") and not line.startswith("     ")
+                and not line.lstrip().startswith("#")]
+        self.assertIn("runs-on", keys)
+        self.assertNotIn("if", keys)
 
     def test_make_check_runs_unless_the_lookup_exited_0(self):
         # The condition of make check reads the result that the lookup writes, by

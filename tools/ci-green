@@ -18,15 +18,24 @@ suite a second time. Exit 0 names the newest such run, exit 1 says there is
 none. It reads once and never waits, so --line with --wait is a usage error.
 
 Without --wait the answer is read once, so a job that still runs is not green.
-With --wait, a release that has just pushed its commit can wait for CI: the jobs
-are read again every JIG_CI_POLL seconds (15 unless set) until every job of the
-commit has completed and every workflow run of the commit has the status
-completed, and then judged as without it. The runs count too, because a job that
-waits for another one may not be listed until it is queued, so a run whose listed
-jobs are all green can still be going. A job that completed with
-any conclusion but success ends the wait at once, since nothing can make the
-commit green any more. When the seconds run out first, the last line says "CI
-not finished" and the exit is 1.
+Green needs at least one job, success for every job, and no run that cannot turn
+green: a run that has completed with no job, or with the conclusion
+startup_failure. GitHub gives such a run when it could not start the workflow at
+all, and it never changes after, so a commit with one stays red even when another
+run of it is green. Each such run gets its own line after the lines of the jobs,
+so the last line names a run and its conclusion.
+
+With --wait, a release that has just pushed its commit can wait for CI: the runs
+and jobs are read again every JIG_CI_POLL seconds (15 unless set) until the
+commit has at least one run, every run has the status completed and every job
+has a conclusion, and then judged as without it. The runs count too, because a
+job that waits for another one may not be listed until it is queued, so a run
+whose listed jobs are all green can still be going, and a queued run lists no
+job at all until it starts. A commit with no run yet keeps the wait going,
+because GitHub makes the runs some seconds after a push. A job that completed
+with any conclusion but success ends the wait at once, since nothing can make
+the commit green any more. When the seconds run out first, the last line says
+"CI not finished" and the exit is 1.
 """
 
 import json
@@ -86,23 +95,37 @@ def git(clone, *args):
 
 
 def read_runs(base, sha, token):
-    """Return the workflow runs of the commit and the jobs of all of them."""
+    """Return the workflow runs of the commit, each with its own list of jobs."""
     runs = fetch_all(f"{base}?head_sha={sha}", "workflow_runs", token)
-    jobs = []
-    for run in runs:
-        jobs.extend(fetch_all(f"{base}/{run['id']}/jobs", "jobs", token))
-    return runs, jobs
+    return [(run, fetch_all(f"{base}/{run['id']}/jobs", "jobs", token)) for run in runs]
 
 
-def finished(runs, jobs):
-    """Tell whether the wait can end: one job is red, or every job and run has completed.
+def all_jobs(runs):
+    return [job for _, jobs in runs for job in jobs]
 
-    The API gives a job its conclusion only when the job has completed.
+
+def cannot_turn_green(run, jobs):
+    """Tell whether a run is over without a result that could ever be green.
+
+    A completed run with no job never ran the suite, and startup_failure means
+    the workflow itself could not start; GitHub does not change either one
+    unless someone runs it again, which makes it queued first.
     """
+    return run.get("status") == "completed" and (
+        not jobs or run.get("conclusion") == "startup_failure")
+
+
+def finished(runs):
+    """Tell whether the wait can end: one job is red, or every run and job has completed.
+
+    The API gives a job its conclusion only when the job has completed. With no
+    run at all, nothing has completed yet: CI has not started on the commit.
+    """
+    jobs = all_jobs(runs)
     if any(job.get("conclusion") not in (None, "success") for job in jobs):
         return True
-    return bool(jobs) and all(job.get("conclusion") is not None for job in jobs) \
-        and all(run.get("status") == "completed" for run in runs)
+    return bool(runs) and all(run.get("status") == "completed" for run, _ in runs) \
+        and all(job.get("conclusion") is not None for job in jobs)
 
 
 def line_run_green(run, base, token):
@@ -181,24 +204,34 @@ def main(argv):
         base = f"/repos/{slug.group(1)}/actions/runs"
         if line:
             return line_check(base, sha, token)
-        runs, jobs = read_runs(base, sha, token)
+        runs = read_runs(base, sha, token)
         if wait is not None:
             deadline = time.monotonic() + wait
-            while not finished(runs, jobs):
+            while not finished(runs):
                 left = deadline - time.monotonic()
                 if left <= 0:
-                    for job in jobs:
+                    for job in all_jobs(runs):
                         print(f"ci-green: {job.get('name')}: {job.get('conclusion')}")
                     print(f"ci-green: CI not finished for {sha} after {wait} s")
                     return 1
                 time.sleep(min(poll_seconds(), left))
-                runs, jobs = read_runs(base, sha, token)
+                runs = read_runs(base, sha, token)
     except (Unreadable, OSError, KeyError) as error:
         print(f"ci-green: {error}", file=sys.stderr)
         return 2
 
+    jobs = all_jobs(runs)
     for job in jobs:
         print(f"ci-green: {job.get('name')}: {job.get('conclusion')}")
+    # These lines come last, so that a caller that keeps only the last line, as
+    # jig release does, still names the run that keeps the commit red. The line
+    # of a run already says that it has no job, so "no jobs" is left out then.
+    stuck = [(run, run_jobs) for run, run_jobs in runs if cannot_turn_green(run, run_jobs)]
+    for run, run_jobs in stuck:
+        print(f"ci-green: run {run.get('id')} cannot turn green: "
+              f"conclusion {run.get('conclusion') or 'none'}, {len(run_jobs)} job(s)")
+    if stuck:
+        return 1
     if not jobs:
         print(f"ci-green: no jobs for {sha}")
         return 1
