@@ -1053,6 +1053,15 @@ class PrepareLockTest(ReleaseCase):
         self.assertEqual(self.origin_head(), before)
         self.assertFalse(self.build.exists())
 
+    def test_a_run_that_the_lock_refuses_writes_no_log(self):
+        # A process holds the lock: prepare refuses before its first step, and the
+        # release folder of the project holds no log of a run.
+        self.hold_lock()
+        result = self.direct()
+        self.assertEqual(result.returncode, 1, result)
+        releases = self.home / "ws" / "reviews" / PROJECT / "release"
+        self.assertEqual(sorted(releases.glob("*-prepare*")), [])
+
     def test_a_lock_file_that_no_process_holds_does_not_stop_a_run(self):
         # The lock file of a run that ended names its old process: prepare takes the
         # lock, passes, and leaves its own process ID in the file in place of the old one.
@@ -1503,6 +1512,17 @@ class PrepareLogTest(ReleaseCase):
         self.assertEqual(log1.read_text(encoding="utf-8"), text1)
         self.assert_stamped(log1, 6, "failed at the rows of checks.tsv")
         self.assert_stamped(log2, 7, "passed")
+
+    def test_the_last_line_of_the_log_of_a_failed_run_names_the_step_on_that_line(self):
+        # The product's check fails in the clean clone: the run fails at that step, and
+        # the last line of its log is the line of the time and the load that ends with
+        # "failed at" and the name of the step, as the terminal gives it.
+        self.change_product({"break-check": "x\n"})
+        code, out, _ = result = self.prepare()
+        self.assertEqual(code, 1, result)
+        log = pathlib.Path(out.split("; output in ", 1)[1].splitlines()[0])
+        last = log.read_text(encoding="utf-8").splitlines()[-1]
+        self.assertRegex(last, f"^{STAMP} failed at the clean-clone proof$")
 
 
 class TimeAndLoadTest(TempTestCase):
