@@ -24,7 +24,8 @@ import unittest
 import uuid
 from unittest import mock
 
-from tests.support import TempTestCase, run
+from tests import support
+from tests.support import BUSY_DELAY, TempTestCase, run, wait_for
 from tests.test_jig_orch import ORCH, PROJECT, SESSION, OrchTestCase, load_orch
 from tests.units_support import DIALOG_SCREEN
 
@@ -637,7 +638,11 @@ class TestWaitOn(WaitsTestCase):
         [[other, since, what]] = self.waits()
         self.assertEqual((other, what), (OTHER, "the step 10 block"))
         self.assertIsNotNone(orch.parse_stamp(since))
-        time.sleep(1.1)
+        # The stamps count whole seconds: wait for the next one, so that a since that
+        # the second call wrongly renewed would differ from the first.
+        self.assertTrue(wait_for(
+            lambda: orch.stamp(datetime.datetime.now().astimezone()) != since),
+            "the clock did not reach the next second")
         self.assertEqual(self.wait_on(OTHER, "the step 10 block").returncode, 0)
         self.assertEqual(self.waits(), [[OTHER, since, "the step 10 block"]])
         self.assertEqual(self.wait_on(OTHER, "a release").returncode, 0)
@@ -755,10 +760,19 @@ class TestStatusLines(OrchTestCase):
 
 
 class LoopWaitsCase(OrchTestCase):
-    """A running loop with activity polls of a fraction of a second."""
+    """A running loop with short activity polls and a short stall time.
 
-    activity = "0.3"
-    stall = "1.5"
+    The loop calls a project down when its activity file is older than 3 polls, and
+    takes a gap of more than 3 polls between its own polls for a freeze of the host.
+    A busy host can hold back a write of the other loop, or a poll of this one, by
+    BUSY_DELAY; and the file's stamp counts whole seconds, so it can look up to a
+    second older than it is. A poll of BUSY_DELAY leaves room for both, so that load
+    never makes a busy project look down or makes a freeze. The stall time is 3 polls,
+    so a loop that stalled too early, at half of it, would still show it.
+    """
+
+    activity = str(BUSY_DELAY)
+    stall = str(3 * BUSY_DELAY)
 
     def setUp(self):
         super().setUp()
@@ -824,7 +838,7 @@ class TestLoopStall(LoopWaitsCase):
                 now = orch.stamp(datetime.datetime.now().astimezone())
                 orch.write_whole(self.home / "ws" / "reviews" / OTHER / "orch" / "activity",
                                  f"busy\t{since}\t{now}\n")
-                time.sleep(0.1)
+                time.sleep(support.POLL)
 
         writer = threading.Thread(target=other_loop)
         writer.start()

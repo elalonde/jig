@@ -26,7 +26,7 @@ import sys
 import time
 import unittest.mock
 
-from tests.support import ROOT, TempTestCase, run
+from tests.support import BUSY_DELAY, LIMIT, QUIET, ROOT, TempTestCase, run
 
 TOOL = ROOT / "libexec" / "jig-statusline"
 CTX_TOOL = ROOT / "libexec" / "jig-ctx"
@@ -776,11 +776,11 @@ class UsageFileTest(StatuslineTestCase):
                                 stdout=subprocess.PIPE, text=True)
         proc.stdin.write(json.dumps(sample(now=self.now)))
         proc.stdin.close()
-        time.sleep(0.3)
+        time.sleep(QUIET)
         self.assertIsNone(proc.poll())
         self.assertFalse(self.usage.exists())
         fcntl.flock(lock, fcntl.LOCK_UN)
-        self.assertEqual(proc.wait(timeout=10), 0)
+        self.assertEqual(proc.wait(timeout=LIMIT), 0)
         proc.stdout.close()
         self.assertTrue(self.usage.exists())
 
@@ -798,10 +798,11 @@ class UsageFileTest(StatuslineTestCase):
 
 CTX_SESSION = "ctx-demo"
 FIGURES = {"total_input_tokens": 84213, "context_window_size": 200000, "used_percentage": 42.1}
-# A tmux limit short enough that a test with a stuck fake tmux takes a fraction of a
-# second, and far enough below the real limit that a call still on the real limit
-# shows in the time.
-SHORT_LIMIT = 0.25
+# The tmux limit that a test sets in the loaded tool in place of the real one of 2 s. It
+# differs from the real limit, so that a call still on the real limit shows; and a busy
+# host can delay a fake tmux that answers at once by BUSY_DELAY, which must stay inside
+# it, so that only the calls that the test makes hang are cut.
+CALL_LIMIT = BUSY_DELAY + 1
 
 
 class TmuxTest(StatuslineTestCase):
@@ -960,17 +961,17 @@ class SessionNameTest(StatuslineTestCase):
         self.assertFalse(log.exists())
 
     def test_a_stuck_tmux_holds_the_status_line_no_longer_than_its_limit_per_call(self):
-        # Two tmux fakes that stop answering, run with the limit lowered in the loaded
-        # tool: one never answers, so the window name and the session name each wait
-        # out the limit; the other gives the window name and then hangs on the rename
-        # and the session name. Each run makes two calls that are cut at the lowered
+        # Two tmux fakes that stop answering, run with the limit CALL_LIMIT set in the
+        # loaded tool: one never answers, so the window name and the session name each
+        # wait out the limit; the other gives the window name and then hangs on the
+        # rename and the session name. Each run makes two calls that are cut at that
         # limit, line 1 falls back to the role, and the tool returns normally, so its
         # script exits 0. Every tmux call is watched: each must carry the limit in
         # force, so a call still on the real limit of 2 s, or on none, fails at once,
-        # whatever the load of the host. A fake tmux hangs for 60 s; the cap of 30 s is
-        # reached only when a call is not cut at all.
+        # whatever the load of the host. A fake tmux hangs for LIMIT seconds; the cap
+        # of half of that is reached only when a call is not cut at all.
         self.write_policy("Opus", role="reviewer")
-        stuck = "exec sleep 60"
+        stuck = f"exec sleep {LIMIT}"
         stuck_after_the_window_name = (
             f'case "$*" in *window_name*) echo zsh ;; *) {stuck} ;; esac')
         real_run = subprocess.run
@@ -993,7 +994,7 @@ class SessionNameTest(StatuslineTestCase):
                 return result
 
             with unittest.mock.patch.dict(os.environ, env, clear=True), \
-                    unittest.mock.patch.object(statusline, "TMUX_LIMIT_S", SHORT_LIMIT), \
+                    unittest.mock.patch.object(statusline, "TMUX_LIMIT_S", CALL_LIMIT), \
                     unittest.mock.patch.object(subprocess, "run", watched), \
                     unittest.mock.patch.object(sys, "stdin", stdin), \
                     contextlib.redirect_stdout(out):
@@ -1003,9 +1004,9 @@ class SessionNameTest(StatuslineTestCase):
             self.assertEqual(out.getvalue().split("\n")[0],
                              f"reviewer · {USER} · no git · Opus", action)
             self.assertTrue(calls, action)
-            self.assertEqual({limit for limit, _ in calls}, {SHORT_LIMIT}, action)
+            self.assertEqual({limit for limit, _ in calls}, {CALL_LIMIT}, action)
             self.assertEqual([how for _, how in calls].count("cut"), 2, (action, calls))
-            self.assertLess(took, 30, f"{action}: {took:.2f} s")
+            self.assertLess(took, LIMIT / 2, f"{action}: {took:.2f} s")
 
 
 class UsageTextTest(unittest.TestCase):

@@ -25,12 +25,20 @@ import uuid
 from unittest import mock
 
 from tests import test_jig_orch as base
-from tests.support import run
+from tests.support import BUSY_DELAY, COMMAND_LIMIT, LIMIT, QUIET, run
 
 ORCH, PROJECT, SESSION = base.ORCH, base.PROJECT, base.SESSION
-# The loop's time limit for each tmux call, and its activity poll, both short.
-TMUX_LIMIT = "0.5"
+# The loop's time limit for each tmux call: long enough that a busy host never turns a
+# call that replies at once into a call with no reply, which would start a row of polls
+# with no reading that the test did not set up.
+TMUX_LIMIT = str(base.TMUX_LIMIT)
+# The loop's activity poll, short so that the tests that wait for a state stay quick.
 ACTIVITY = "1"
+# The activity poll of the test of a row of polls with no reading. The row of that test
+# that must stay under 3 activity polls lasts 1.6 of them plus the delays of a busy host
+# at the test's look for the row, at its sleep, and at the loop's next reading; the
+# poll leaves room for a delay of BUSY_DELAY at each of the three.
+ROW_ACTIVITY = str(2 * BUSY_DELAY + 1)
 
 READ_DOUBLE = '''#!/bin/bash
 if [ "$1" = list-panes ]; then
@@ -48,9 +56,11 @@ class LoopCase(base.ReportTestCase):
         self.script("tmux", text.replace("@TMUX@", base.shutil.which("tmux"))
                     .replace("@SOCKET@", self.socket))
 
+    activity_poll = ACTIVITY
+
     def base_env(self):
         env = super().base_env()
-        env.update(JIG_ORCH_TMUX_SECONDS=TMUX_LIMIT, JIG_ORCH_ACTIVITY=ACTIVITY)
+        env.update(JIG_ORCH_TMUX_SECONDS=TMUX_LIMIT, JIG_ORCH_ACTIVITY=self.activity_poll)
         return env
 
     def flag(self, name):
@@ -71,7 +81,8 @@ class LoopCase(base.ReportTestCase):
     def watcher_prints(self, line):
         """Say whether the session's watcher, started now, prints the line."""
         watched = subprocess.run([str(ORCH), PROJECT, "events", "--next"], env=self.base_env(),
-                                 capture_output=True, text=True, timeout=30, check=False)
+                                 capture_output=True, text=True, timeout=COMMAND_LIMIT,
+                                 check=False)
         return line in watched.stdout.splitlines()
 
     def loop_without_start(self):
@@ -82,7 +93,7 @@ class LoopCase(base.ReportTestCase):
         child = subprocess.Popen([sys.executable, str(ORCH), PROJECT, "loop", str(lock)],
                                  env=self.base_env(), pass_fds=(lock,),
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.assertEqual(child.wait(30), 1)
+        self.assertEqual(child.wait(LIMIT), 1)
         fcntl.flock(lock, fcntl.LOCK_UN)
 
     def assert_one_stop_line(self, reason):
@@ -119,7 +130,7 @@ class TestNoReading(LoopCase):
                 note.write_text("hello\n", encoding="utf-8")
                 self.push_log(f"u{number}", "OK: done")
                 self.until(lambda: self.inbox_line(note) in self.events()
-                           and f"report: u{number} OK" in self.events(), seconds=30,
+                           and f"report: u{number} OK" in self.events(),
                            what="the inbox and report lines with no reading")
                 self.assertEqual(self.activity(), "idle")
                 self.flag(name).unlink()
@@ -128,9 +139,9 @@ class TestNoReading(LoopCase):
         ids = self.reviews / "orch" / "session-ids"
         recorded = ids.read_text(encoding="utf-8")
         ids.write_text(recorded.split()[0] + "\n", encoding="utf-8")
-        time.sleep(6 * float(base.POLL))
+        time.sleep(QUIET)
         ids.write_text(recorded, encoding="utf-8")
-        time.sleep(4 * float(base.POLL))
+        time.sleep(QUIET)
         self.assertTrue(self.loop_runs())
         self.assertEqual(self.pane()["pid"], pid)
         self.assertFalse(self.pane()["dead"])
@@ -142,16 +153,17 @@ class TestNoReading(LoopCase):
     def test_row_of_three_activity_polls_with_no_reading_gives_one_line(self):
         # A row of failed reads that lasts about 2 activity polls gives no line in the
         # event file; a row that lasts 3 gives exactly one, and the loop runs on.
+        self.activity_poll = ROW_ACTIVITY
         self.start()
         self.flag("fails").write_text("", encoding="utf-8")
         self.until(lambda: "no reading: list-panes" in self.log(), what="the first row")
-        time.sleep(1.6 * float(ACTIVITY))
+        time.sleep(1.6 * float(ROW_ACTIVITY))
         self.flag("fails").unlink()
         self.until(lambda: "reading again after" in self.log(), what="the end of the row")
         self.assertEqual(self.blind_lines(), [])
         self.flag("fails").write_text("", encoding="utf-8")
         self.until(lambda: self.blind_lines(), what="the line of a long row")
-        time.sleep(3 * float(ACTIVITY))
+        time.sleep(3 * float(ROW_ACTIVITY))
         self.assertEqual(self.blind_lines(), ["loop: no reading: list-panes: exit 1: lost server"])
         self.assertTrue(self.loop_runs())
         self.assertEqual(len(self.calls()), 1)
@@ -186,7 +198,7 @@ class TestNoReading(LoopCase):
         ids.write_text(recorded.split()[0] + "\n", encoding="utf-8")
         self.end_claude()
         self.until(lambda: "no reading: the owner test" in self.log(), what="no reading")
-        time.sleep(6 * float(base.POLL))
+        time.sleep(QUIET)
         self.assertEqual(len(self.calls()), 1)
         self.assertTrue(self.loop_runs())
         ids.write_text(recorded, encoding="utf-8")
@@ -214,7 +226,7 @@ class TestStopLine(LoopCase):
         self.stopped_file().write_text("2026-01-01T00:00:00+00:00\n", encoding="utf-8")
         (self.home / "claude-exit-now").write_text("", encoding="utf-8")
         self.orch("start")
-        self.until(lambda: not self.loop_runs(), seconds=30, what="the end of the loop")
+        self.until(lambda: not self.loop_runs(), what="the end of the loop")
         self.assert_one_stop_line(f"session {SESSION} exited 3 times in 10 minutes, so the "
                                   f"loop does not start it again; see the tee, then jig "
                                   f"orch {PROJECT} start")
@@ -223,7 +235,7 @@ class TestStopLine(LoopCase):
     def test_session_that_is_not_its_own_gives_one_stop_line(self):
         self.start()
         self.respawn_as_a_person(f"sleep 0.5; true --session-id {uuid.uuid4()}")
-        self.until(lambda: not self.loop_runs(), seconds=10, what="the end of the loop")
+        self.until(lambda: not self.loop_runs(), what="the end of the loop")
         self.assert_one_stop_line(
             f"tmux session {SESSION} is not the loop's own: its tmux or Claude Code session "
             f"ID differs from {self.reviews / 'orch' / 'session-ids'}; the loop starts "

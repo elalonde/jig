@@ -19,7 +19,8 @@ import time
 import unittest
 import urllib.parse
 
-from tests.support import ROOT, TempTestCase, git_ok, run
+from tests.support import (COMMAND_LIMIT, LIMIT, POLL, ROOT, SHORT_CAP, TempTestCase, git_ok,
+                           run, wait_for)
 from tests.test_ci_green import SUCCESS, FakeApi, loopback_works
 
 RELEASE = ROOT / "libexec" / "jig-release"
@@ -149,10 +150,12 @@ class ReleaseCase(TempTestCase):
         self.api = FakeApi()
         self.api.runs = [{"id": 11, "status": "completed"}]
         self.api.jobs = {11: [SUCCESS]}
-        threading.Thread(target=self.api.serve_forever, args=(0.05,), daemon=True).start()
+        threading.Thread(target=self.api.serve_forever, args=(POLL,), daemon=True).start()
         self.addCleanup(self.api.server_close)
         self.addCleanup(self.api.shutdown)
-        self.ci_wait = "20"
+        # The limit of prepare's wait for CI: the most that a test waits for an event,
+        # so that a fixture CI that is green at once is never cut off by load.
+        self.ci_wait = str(LIMIT)
         self.extra_env = {}
         self.staging = self.home / "ws" / "reviews" / PROJECT / "release" / f"{LINE}.0"
 
@@ -234,7 +237,7 @@ class ReleaseCase(TempTestCase):
 
     def tmux_env(self):
         env = self.env(TMUX_TMPDIR=str(self.tmux_dir), JIG_SRV=str(self.srv),
-                       JIG_GITHUB_API=self.api.url, JIG_CI_POLL="0.1",
+                       JIG_GITHUB_API=self.api.url, JIG_CI_POLL=str(POLL),
                        JIG_RELEASE_CI_WAIT=self.ci_wait,
                        PATH=f"{self.bin}:{os.environ['PATH']}",
                        FIXTURE_SCCACHE_LOG=str(self.sccache_log), **self.extra_env)
@@ -267,11 +270,7 @@ class ReleaseCase(TempTestCase):
                        str(script)], env=self.tmux_env())
         self.assertEqual(started.returncode, 0, started.stderr)
         code = pathlib.Path(f"{out}.code")
-        for _ in range(1200):
-            if code.exists():
-                break
-            time.sleep(0.05)
-        else:
+        if not wait_for(code.exists, COMMAND_LIMIT):
             self.fail("jig release prepare did not finish in its session")
         return (int(code.read_text(encoding="utf-8")),
                 pathlib.Path(f"{out}.out").read_text(encoding="utf-8"),
@@ -365,7 +364,7 @@ class PrepareHeavyTest(ReleaseCase):
         heavy = self.tmp / "heavy"
         heavy.mkdir()
         (self.srv / "host.conf").write_text("HEAVY_SLOTS=1\n", encoding="utf-8")
-        self.extra_env = {"JIG_HEAVY_DIR": str(heavy), "JIG_HEAVY_POLL": "0.1"}
+        self.extra_env = {"JIG_HEAVY_DIR": str(heavy), "JIG_HEAVY_POLL": str(POLL)}
         with open(self.dev / "checks.tsv", "a", encoding="utf-8") as stream:
             stream.write(f"build\techo built\t{ACCOUNT}\t60\theavy\n")
         slot = release.jig_checks.Slot(1, release.jig_checks.try_slot(heavy / "1"))
@@ -375,14 +374,11 @@ class PrepareHeavyTest(ReleaseCase):
         stop = threading.Event()
 
         def release_when_waiting():
-            # A minute at most, so that a prepare that never prints the line still ends
-            # and the assertion below names what is missing.
-            deadline = time.monotonic() + 60
-            while not stop.is_set() and time.monotonic() < deadline:
-                if output.exists() and "every heavy slot is held, waiting" in \
-                        output.read_text(encoding="utf-8"):
-                    break
-                time.sleep(0.05)
+            # LIMIT at most, so that a prepare that never prints the line still ends and
+            # the assertion below names what is missing.
+            wait_for(lambda: stop.is_set() or (
+                output.exists() and "every heavy slot is held, waiting" in
+                output.read_text(encoding="utf-8")))
             slot.release()
 
         watcher = threading.Thread(target=release_when_waiting)
@@ -724,15 +720,12 @@ class PrepareScratchTest(ReleaseCase):
              TRAILER], env=self.tmux_env(), cwd=self.dev, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: process.poll() is None and process.kill())
-        for _ in range(1200):
-            if self.sleeper.exists() or process.poll() is not None:
-                break
-            time.sleep(0.05)
+        wait_for(lambda: self.sleeper.exists() or process.poll() is not None)
         self.assertTrue(self.sleeper.exists(), "the product's check did not start")
         sleeper = int(self.sleeper.read_text(encoding="utf-8"))
         self.addCleanup(lambda: process_runs(sleeper) and os.kill(sleeper, signal.SIGKILL))
         process.send_signal(signal.SIGTERM)
-        out, err = process.communicate(timeout=60)
+        out, err = process.communicate(timeout=LIMIT)
         self.assertEqual(process.returncode, 1, (out, err))
         self.assertEqual(err.splitlines(), [
             "jig release: prepare failed at the clean-clone proof: stopped by SIGTERM"])
@@ -794,7 +787,7 @@ class PrepareCiWaitTest(ReleaseCase):
         self.api.jobs = {11: [RUNNING]}
         # Far beyond the time that a test waits for prepare, so that a wait for CI ends
         # in a test only by its result or because prepare ended it.
-        self.ci_wait = "600"
+        self.ci_wait = str(5 * COMMAND_LIMIT)
         self.mark = self.tmp / "proof-started"
         self.sleeper = self.tmp / "sleeper"
         self.addCleanup(self.end_left_processes)
@@ -827,7 +820,7 @@ class PrepareCiWaitTest(ReleaseCase):
                 if ready():
                     action()
                     return
-                done.wait(0.05)
+                done.wait(POLL)
 
         thread = threading.Thread(target=watch, daemon=True)
         thread.start()
@@ -844,14 +837,11 @@ class PrepareCiWaitTest(ReleaseCase):
         return process
 
     def finish(self, process):
-        out, err = process.communicate(timeout=120)
+        out, err = process.communicate(timeout=COMMAND_LIMIT)
         return process.returncode, out, err
 
     def wait_for(self, path, process):
-        for _ in range(1200):
-            if path.exists() or process.poll() is not None:
-                break
-            time.sleep(0.05)
+        wait_for(lambda: path.exists() or process.poll() is not None)
         self.assertTrue(path.exists(), f"{path.name} did not appear")
 
     def assert_only_the_lock_file(self):
@@ -859,7 +849,7 @@ class PrepareCiWaitTest(ReleaseCase):
 
     def test_the_proof_runs_while_ci_is_awaited_and_the_wait_is_logged_as_one_block(self):
         # CI turns green only once the product's check in the clean clone has written
-        # its mark, within the 20 s that the wait allows. prepare passes, so the proof
+        # its mark, within the limit of the wait. prepare passes, so the proof
         # ran before the wait ended. The log holds the output of the wait as one block,
         # after the last command of the proof.
         self.clone_check(f"touch {self.mark}")
@@ -1201,17 +1191,14 @@ class PrepareCompileCacheTest(ReleaseCase):
              TRAILER], env=self.tmux_env(), cwd=self.dev, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: process.poll() is None and process.kill())
-        for _ in range(1200):
-            if sleeper.exists() or process.poll() is not None:
-                break
-            time.sleep(0.05)
+        wait_for(lambda: sleeper.exists() or process.poll() is not None)
         self.assertTrue(sleeper.exists(), "the offline build did not start")
         sleep_pid = int(sleeper.read_text(encoding="utf-8"))
         server = [call for call in self.calls() if call["call"] == "server"][0]["pid"]
         for pid in (sleep_pid, server):
             self.addCleanup(lambda pid=pid: process_runs(pid) and os.kill(pid, signal.SIGKILL))
         process.send_signal(signal.SIGTERM)
-        out, err = process.communicate(timeout=60)
+        out, err = process.communicate(timeout=LIMIT)
         self.assertEqual(process.returncode, 1, (out, err))
         self.assertEqual(err.splitlines(), [
             "jig release: prepare failed at the clean-clone proof: stopped by SIGTERM"])
@@ -1807,7 +1794,7 @@ class FakeGitHubHandler(http.server.BaseHTTPRequestHandler):
         hub = self.server
         while not hub.release_held.is_set():
             if how == "stall":
-                hub.release_held.wait(0.05)
+                hub.release_held.wait(POLL)
                 continue
             try:
                 taken = self.rfile.read1(16384)
@@ -1866,7 +1853,7 @@ class PublishCase(ReleaseCase):
 
     def start_hub(self, window=None):
         self.hub = FakeGitHub(window)
-        threading.Thread(target=self.hub.serve_forever, args=(0.05,), daemon=True).start()
+        threading.Thread(target=self.hub.serve_forever, args=(POLL,), daemon=True).start()
         self.addCleanup(self.hub.server_close)
         self.addCleanup(self.hub.shutdown)
         self.addCleanup(self.hub.release_held.set)
@@ -2345,7 +2332,10 @@ class UploadLimitTest(PublishCase):
                 self.hub.held_upload = (PACKAGE, how)
                 started = time.monotonic()
                 result = self.release("publish", launcher=launcher)
-                self.assertLess(time.monotonic() - started, 10)
+                # A run that the limit of 1 s ends takes a second or two, and a busy
+                # host adds BUSY_DELAY at a few of its steps; a limit that held only
+                # for each read would let the slow send run on for 20 s.
+                self.assertLess(time.monotonic() - started, 2 * SHORT_CAP)
                 self.assert_publish_failed_at(
                     result, "the GitHub release",
                     f"the upload of {PACKAGE} ({size} bytes, limit 1 s) failed: the send "
@@ -2568,7 +2558,7 @@ class ReleaseRunWaitTest(unittest.TestCase):
 
     def setUp(self):
         self.hub = FakeGitHub()
-        threading.Thread(target=self.hub.serve_forever, args=(0.05,), daemon=True).start()
+        threading.Thread(target=self.hub.serve_forever, args=(POLL,), daemon=True).start()
         self.addCleanup(self.hub.server_close)
         self.addCleanup(self.hub.shutdown)
         self.now = 0.0
@@ -2648,7 +2638,7 @@ class PrivateReadTest(unittest.TestCase):
 
     def setUp(self):
         self.hub = FakeGitHub()
-        threading.Thread(target=self.hub.serve_forever, args=(0.05,), daemon=True).start()
+        threading.Thread(target=self.hub.serve_forever, args=(POLL,), daemon=True).start()
         self.addCleanup(self.hub.server_close)
         self.addCleanup(self.hub.shutdown)
         self.hub.private = True
