@@ -122,8 +122,12 @@ class CheckWorkflowTest(unittest.TestCase):
         self.assertIn("run: make check\n", self.text)
 
     def test_make_check_workflow_holds_no_secret(self):
+        # No stored secret of the repo goes into the workflow. The one token in it
+        # is the run's own, which GitHub makes for each run with only the
+        # permissions the workflow names, and only the lookup on master gets it.
         self.assertNotIn("secrets.", self.text)
-        self.assertNotIn("github.token", self.text)
+        self.assertEqual(self.text.count("github.token"), 1)
+        self.assertIn("\n          RUN_TOKEN: ${{ github.token }}\n", self.text)
 
 
 if __name__ == "__main__":
