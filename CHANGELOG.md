@@ -5,6 +5,103 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.20
+
+What changed: the wait for CI of each project's `jig release prepare`,
+`tools/ci-green --wait`, now ends at once, as not green, when each run
+of the commit is completed and a run cannot turn green: a completed run
+with no job, or a completed run with the conclusion `startup_failure`.
+Its last line names that run and its conclusion, and the wait no longer
+goes on for its whole limit. A commit with such a run beside a green run
+is no longer green, also for a single read and so for the row
+`ci-green`. Up to 0.10.19, the wait ended only on a run with jobs. In a
+release of another project, GitHub completed the CI run of the release
+commit with `startup_failure` and no job, so the wait ran for its whole
+limit of 1800 s, and the release task lost 30 minutes before it failed.
+
+The rule of `ci-green`: a run with the status `completed` and no job,
+and a run with the status `completed` and the conclusion
+`startup_failure`, also with jobs, cannot turn green, because such a run
+does not change. The wait ends, as before, when a job has completed with
+a conclusion other than `success`. It now also ends when the commit has
+at least one run, each run is completed and each job has a conclusion;
+up to 0.10.19 this end also needed at least one job. The wait goes on
+while the commit has no run yet, while a run is `queued` or
+`in_progress` with no job listed yet, and while another run of the
+commit is not completed. The limit and its line do not change. Exit 0
+needs at least one job, `success` for each job, and no run that cannot
+turn green. `ci-green` prints the line of each job as before, then one
+line for each run that cannot turn green, `ci-green: run <run ID> cannot
+turn green: conclusion <conclusion>, <n> job(s)`, with `none` when the
+API gives no conclusion, and exits 1. These lines come last, so the
+failure line of `prepare`, `jig release: prepare failed at CI green on
+the release commit: ci-green exited 1: <last line>`, names the run and
+its conclusion. `ci-green: no jobs for <commit>` is the last line only
+when the commit has no job and no such run. `prepare` itself does not
+change: at this failure of the wait it ends the clean-clone proof when
+it still runs, removes the build folder and exits 1, as at any failure
+of the wait.
+
+Why the early end never makes a run green: it only ends a wait, and
+only when each run is completed, so no job and no conclusion can still
+change. The result is then read by the rule of a single read, and that
+rule adds two cases of not green and removes none. So a commit that is
+green for 0.10.20 is also green for 0.10.19: the proof only gets
+stricter. The rule of `ci-green --line`, which the CI run of master in
+jig's own product uses, does not change; it already requires at least
+one job.
+
+The tests: new tests of `ci-green` with a fixture API and a limit of the
+wait longer than the time limit of the test, so that a wait that does
+not end early fails the test, cover a run that could not start, a
+cancelled run with no job, such a run beside a green run, a queued run
+that lists no job yet, and such a run while another run goes on; two
+more cover a single read. A new test of `prepare` runs it against a run
+that completed with `startup_failure` and no job: it fails at the step
+of CI at once, with the line of that run, and leaves no build folder.
+The two tests of two stops at one time in `prepare` now end on an event:
+their fixture `make` waits after SIGTERM until the test writes a file,
+after the second event reached `prepare`, instead of ending 1 s after
+SIGTERM, so a slow host can no longer make the test prove nothing or
+fail with no fault of `prepare`. Four new tests prove the conditions of
+`ci-green --line` that had none: a completed run of the line with no
+job, a green run of a tag, a green run of the line that was not a push,
+and the job check of `ci.yml` that runs on every push. The test of the
+wall time of `jig run-check` now also requires that the time is at most
+the limit of the test scale, so a time in milliseconds or a clock time
+fails it, and the test of the report of a dialog in `jig orch` now also
+requires a lower bound of the count of reads of the pane, so a loop that
+reports at the first read fails it.
+
+Files and formats: changed files: `tools/ci-green`,
+`tests/test_ci_green.py`, `tests/test_jig_release.py`,
+`tests/test_jig_run_check.py` and `tests/test_jig_orch.py`. New: the
+output line `ci-green: run <run ID> cannot turn green: conclusion
+<conclusion>, <n> job(s)`. No output line of `prepare`, `publish` or
+`verify` changes, and no path, state file or ledger format changes.
+`libexec/jig-release`, the workflow, the CI skeleton of `jig new` and
+the templates do not change.
+
+Migration: the host and its projects move to 0.10.20 with `jig upgrade`,
+as for 0.10.19: at a batch boundary, as the orchestrator account, `jig
+upgrade 0.10.20` once for the host, then `jig upgrade <project>
+0.10.20`, and the orchestrator of each other running project runs `jig
+upgrade <project> 0.10.20` at a batch boundary of its own project. No
+loop of `jig orch` restarts: `jig release` runs once at each call. There
+is no migration step, and no project changes a file. Each project gets
+the early end with its upgrade, because `prepare` runs the `ci-green` of
+the installed jig. The release of 0.10.20 itself runs with jig 0.10.19,
+so its own wait for CI still ends only on a run with jobs. A project
+that Eric paused gets no step.
+
+Requested by: the release of another project, 2026-12-07, through the
+inbox of jig: the wait for CI ends at once, as not green, on a run that
+cannot turn green. The other changes fix faults in tests that the
+review of 0.10.19 found, each of which could let a test pass on a broken
+tool or fail on a slow host.
+
+Units: 0 minor, 1 patch, 5 none
+
 ## 0.10.19
 
 What changed: in jig's own product, the CI run of a push to master now
