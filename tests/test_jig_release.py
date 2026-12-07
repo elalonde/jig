@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import pwd
+import re
 import shlex
 import shutil
 import signal
@@ -218,6 +219,14 @@ class ReleaseCase(TempTestCase):
     def dev_head(self):
         return self.git("-C", self.dev, "rev-parse", "HEAD").strip()
 
+    def add_rows(self, *rows):
+        """Add rows to checks.tsv in -dev and push them, with a copy of recompute that stands."""
+        text = (self.dev / "checks.tsv").read_text(encoding="utf-8")
+        self.write(self.dev, {"checks.tsv": text + "".join(f"{row}\n" for row in rows)})
+        self.commit(self.dev, "Add rows")
+        self.git("-C", self.dev, "push", "-q", "origin", LINE)
+        self.write_copy("recompute", "0", self.dev_head())
+
     def write_copy(self, name, *lines):
         path = self.srv / "checks" / PROJECT / f"{name}.exit"
         path.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
@@ -401,7 +410,8 @@ class ReadRowsTest(TempTestCase):
     def test_rows_of_four_and_five_fields_are_read(self):
         self.assertEqual(self.rows("a\ttrue\tsomeone\t60", "b\ttrue\tother\t60\theavy",
                                    "c\ttrue\tother\t60\tlight", "d\ttrue\tother\t60\t"),
-                         [("a", "someone"), ("b", "other"), ("c", "other"), ("d", "other")])
+                         [("a", "someone", "true"), ("b", "other", "true"),
+                          ("c", "other", "true"), ("d", "other", "true")])
 
     def test_a_bad_weight_a_sixth_field_and_a_bad_cap_stop_prepare(self):
         # The cap is checked for a row of every account: a row that jig run-check would
@@ -1296,6 +1306,103 @@ class PrepareSkipCheckTest(ReleaseCase):
         self.change_product({"break-check": "x\n"})
         result = self.prepare(options=("--skip-check", "flaky"))
         self.assert_failed_at(result, "the clean-clone proof", "make check exited")
+
+
+class PrepareCoveredRowTest(ReleaseCase):
+    """The row of the product's make check is covered by the clean-clone proof.
+
+    The row covered has exactly that command; the row fast has another target, which
+    marks that it ran. Run in the product clone, the covered command would fail, because
+    the check there needs a private terms file that prepare gives only the clean clone.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.fast = self.tmp / "check-fast-ran"
+        self.change_product({"Makefile": MAKEFILE + f"check-fast:\n\ttouch {self.fast}\n"})
+        self.add_rows(f"covered\tmake -C ../{PROJECT} check\t{ACCOUNT}\t60",
+                      f"fast\tmake -C ../{PROJECT} check-fast\t{ACCOUNT}\t60")
+        self.reviews = self.home / "ws" / "reviews" / PROJECT
+
+    def test_the_make_check_row_gets_its_line_and_no_exit_file_and_check_fast_runs(self):
+        # prepare passes, prints the line of the covered row with the release commit,
+        # writes no exit file for that row, and runs the row fast through jig run-check.
+        code, out, _ = result = self.prepare()
+        self.assertEqual(code, 0, result)
+        self.assertIn(f"jig release: the row covered: covered by the clean-clone proof of "
+                      f"{self.origin_head()}\n", out)
+        self.assertFalse((self.reviews / f"r{self.runs}-covered.exit").exists())
+        self.assertEqual((self.reviews / f"r{self.runs}-fast.exit").read_text(encoding="utf-8"),
+                         "0\n")
+        self.assertTrue(self.fast.exists())
+
+    def test_skip_check_of_the_covered_row_gives_the_line_of_a_skipped_row(self):
+        # --skip-check names the covered row: it gets the line of a skipped row and
+        # not the line of a covered row, and prepare passes.
+        code, out, _ = result = self.prepare(options=("--skip-check", "covered"))
+        self.assertEqual(code, 0, result)
+        self.assertIn("jig release: skipped the row covered (--skip-check)\n", out)
+        self.assertNotIn("covered by the clean-clone proof", out)
+
+
+# The line of the time and the load in the log of prepare, as date -Iseconds writes the
+# time.
+STAMP = (r"# [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2} "
+         r"load ([0-9]+\.[0-9]+ [0-9]+\.[0-9]+ [0-9]+\.[0-9]+|unknown)")
+
+
+class PrepareLogTest(ReleaseCase):
+    """Each run of prepare keeps its own log, with the time and the load of the host."""
+
+    def assert_stamped(self, log, steps, end):
+        """log has a line of the time and the load before each step and command, and at its end."""
+        lines = log.read_text(encoding="utf-8").splitlines()
+        self.assertRegex(lines[-1], f"^{STAMP} {re.escape(end)}$")
+        marked = [at for at, line in enumerate(lines)
+                  if line.startswith("$ ") or line.startswith("jig release: prepare ")]
+        self.assertEqual(sum(lines[at].startswith("jig release: prepare ") for at in marked),
+                         steps)
+        for at in marked:
+            self.assertRegex(lines[at - 1], f"^{STAMP}$", lines[at])
+
+    def test_two_runs_of_one_version_keep_two_logs_with_the_time_and_the_load(self):
+        # The first run fails at a row that fails while a file exists; the file goes and
+        # the second run passes. The logs -1 and -2 exist, the second run names its own,
+        # the first log is as the first run left it, and each has its lines of the time
+        # and the load, the last with the outcome of its run.
+        failing = self.tmp / "fail-the-row"
+        failing.touch()
+        self.add_rows(f"flaky\ttest ! -e {failing}\t{ACCOUNT}\t60")
+        releases = self.home / "ws" / "reviews" / PROJECT / "release"
+        first = self.prepare()
+        self.assertEqual(first[0], 1, first)
+        log1 = releases / f"{LINE}.0-prepare-1.txt"
+        text1 = log1.read_text(encoding="utf-8")
+        self.assertIn(f"; output in {log1}\n", first[1])
+        failing.unlink()
+        code, out, _ = second = self.prepare()
+        self.assertEqual(code, 0, second)
+        log2 = releases / f"{LINE}.0-prepare-2.txt"
+        self.assertIn(f"; output in {log2}\n", out)
+        self.assertEqual(log1.read_text(encoding="utf-8"), text1)
+        self.assert_stamped(log1, 6, "failed at the rows of checks.tsv")
+        self.assert_stamped(log2, 7, "passed")
+
+
+class TimeAndLoadTest(TempTestCase):
+    def test_the_line_holds_the_three_load_averages(self):
+        # A load file in the form of /proc/loadavg gives its first three fields.
+        path = self.tmp / "loadavg"
+        path.write_text("0.52 0.58 0.59 1/1013 4321\n", encoding="ascii")
+        line = release.time_and_load(path)
+        self.assertRegex(line, f"^{STAMP}$")
+        self.assertTrue(line.endswith(" load 0.52 0.58 0.59"), line)
+
+    def test_a_load_that_cannot_be_read_gives_load_unknown(self):
+        # With no load file, the line says load unknown and nothing is raised.
+        line = release.time_and_load(self.tmp / "no-loadavg")
+        self.assertRegex(line, f"^{STAMP}$")
+        self.assertTrue(line.endswith(" load unknown"), line)
 
 
 class CopyTest(ReleaseCase):

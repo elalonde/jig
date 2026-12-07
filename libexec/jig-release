@@ -101,7 +101,12 @@ with the release commit of the run before.
     its cap and weight included, also a row of another account. A row of the
     implementer account runs through jig run-check and must exit 0; a heavy row may
     first wait there for a heavy slot of the host, and jig run-check's lines about
-    the wait are printed as they come. For a row of another account, the copy of its exit
+    the wait are printed as they come. A row of the implementer account whose
+    command is exactly "make -C ../<project> check" does not run and gets no exit
+    file: the clean-clone proof ran that make check on the release commit in a new
+    clone, and passed, so prepare prints "jig release: the row <name>: covered by
+    the clean-clone proof of <commit>" in its place. A row with another target or
+    other arguments runs. For a row of another account, the copy of its exit
     file, <JIG_SRV>/checks/<project>/<name>.exit with JIG_SRV /srv/jig unless set,
     must hold 0 on its first line, and on its second a -dev commit that is
     origin/<line> after a fetch, or an ancestor of it, with no change outside impl/
@@ -148,7 +153,18 @@ take no lock.
 The unit reports since the last release are the files impl/log/<ID>-report.md added in
 the -dev commits after the tag v<X.Y.Z> of the previous release; when the line has no
 release yet, those added in the commits of origin/<line> that origin/master does not
-hold. The output of the commands goes to ~/ws/reviews/<project>/release/<X.Y.Z>-prepare.txt.
+hold.
+
+Each run of prepare writes a log of its own,
+~/ws/reviews/<project>/release/<X.Y.Z>-prepare-<n>.txt, with <n> 1 for the first run
+of the version and one more than the highest of that version for each later run, so
+that a rerun does not write over the output of a failed run; the line "jig release:
+version <X.Y.Z>; output in <path>" names it. The log holds the output of the
+commands, and before each step and each command the line "# <time> load <l1> <l5>
+<l15>", with the time in the form of date -Iseconds and the load averages of
+/proc/loadavg, or "load unknown" when that file cannot be read. Its last line is one
+more such line followed by "passed" or by "failed at <step>". These lines show which
+step took long and how busy the host was then; no step reads them.
 
 publish puts the staged release on GitHub. It runs five checks, and then the actions;
 each prints its name, and the first that fails prints one line on stderr with the step
@@ -270,6 +286,7 @@ Every command exits 0 when every step passes, 1 when one fails, 2 on a usage err
 
 import collections
 import contextlib
+import datetime
 import fcntl
 import hashlib
 import json
@@ -389,8 +406,10 @@ STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
 WAIT_FAILED = signal.SIGUSR1
 GRACE_SECONDS = 30
 POLL_SECONDS = 0.05
-# The process table that group_runs reads.
+# The process table that group_runs reads, and the load averages of the host that go
+# into the log of prepare.
 PROC = pathlib.Path("/proc")
+LOADAVG = PROC / "loadavg"
 STEPS = (
     "the change log entry and the release commit",
     "CI green on the release commit",
@@ -558,6 +577,34 @@ def read_pid(descriptor):
     except OSError:
         text = ""
     return text if text.isdigit() else "unknown"
+
+
+def time_and_load(loadavg=None):
+    """Return the line of the log with the time and the load of the host, with no newline.
+
+    The time has the form of date -Iseconds and the load is the three averages of the
+    host. A host whose load cannot be read gives "load unknown": the line only helps a
+    reader find a slow step, so it never stops a release.
+    """
+    now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    try:
+        fields = (loadavg or LOADAVG).read_text(encoding="ascii").split()[:3]
+    except (OSError, UnicodeDecodeError):
+        fields = []
+    load = " ".join(fields) if len(fields) == 3 else "unknown"
+    return f"# {now} load {load}"
+
+
+def next_log(releases, version):
+    """Return the log of a new run of prepare for version: one number above the highest.
+
+    Each run keeps its own log, so that the output of a failed run is still there after
+    the rerun.
+    """
+    form = re.compile(re.escape(version) + r"-prepare-([0-9]+)\.txt")
+    numbers = [int(found.group(1)) for found in map(form.fullmatch, os.listdir(releases))
+               if found]
+    return releases / f"{version}-prepare-{max(numbers, default=0) + 1}.txt"
 
 
 def free_gib(path):
@@ -729,10 +776,10 @@ def read_rows(dev):
         # that prepare does not run, so that a malformed row stops the release here.
         name = text.split("\t")[0]
         try:
-            _, _, account, _, _ = jig_checks.parse_row(text)
+            _, command, account, _, _ = jig_checks.parse_row(text)
         except jig_checks.BadRow as problem:
             raise StepFailed(f"the row {name} of {path} {problem}") from None
-        rows.append((name, account))
+        rows.append((name, account, command))
     return rows
 
 
@@ -802,6 +849,9 @@ class Prepare:
         self.version = None
         self.staging = None
         self.log = None
+        # The lines for the log that come before it exists: it is named after the
+        # version, which the first step finds.
+        self.early_lines = []
         self.commit = None
         self.step = STEPS[0]
         # The wait for CI while it runs; armed while the clean-clone proof runs, which
@@ -820,7 +870,7 @@ class Prepare:
         in its process group once it has ended.
         """
         with open(self.log, "a", encoding="utf-8") as stream:
-            stream.write(f"$ {' '.join(map(str, command))}  (in {cwd})\n")
+            stream.write(f"{time_and_load()}\n$ {' '.join(map(str, command))}  (in {cwd})\n")
             stream.flush()
             if show is not None:
                 return self.streamed(command, cwd, env, stream, show, sweep)
@@ -996,11 +1046,31 @@ class Prepare:
         else:
             print(f"jig release: {self.project} {self.version} is prepared: {self.commit}, "
                   f"files in {self.staging}")
+        self.note_end("passed")
         return 0
 
     def begin(self, number):
         self.step = STEPS[number - 1]
-        print(f"jig release: prepare {number}/{len(STEPS)}: {self.step}", flush=True)
+        line = f"jig release: prepare {number}/{len(STEPS)}: {self.step}"
+        print(line, flush=True)
+        self.note(f"{time_and_load()}\n{line}\n")
+
+    def note(self, text):
+        """Add text to the log of the run, or keep it for the log until the log exists."""
+        if self.log is None:
+            self.early_lines.append(text)
+            return
+        with open(self.log, "a", encoding="utf-8") as stream:
+            stream.write(text)
+
+    def note_end(self, outcome):
+        # A run that fails before it knows its version has no log to end. A log that
+        # cannot be written must not hide the outcome, which is already printed.
+        if self.log is not None:
+            try:
+                self.note(f"{time_and_load()} {outcome}\n")
+            except OSError:
+                pass
 
     def steps(self):
         """Run the steps in order; the first that fails raises.
@@ -1038,6 +1108,7 @@ class Prepare:
             print(reason, file=sys.stderr)
         else:
             print(f"jig release: prepare failed at {name}: {reason}", file=sys.stderr)
+        self.note_end(f"failed at {name}")
         return 1
 
     def release_commit(self):
@@ -1086,9 +1157,11 @@ class Prepare:
         self.releases.mkdir(parents=True, exist_ok=True)
         self.staging = self.releases / self.version
         shutil.rmtree(self.staging, ignore_errors=True)
-        self.log = self.releases / f"{self.version}-prepare.txt"
-        self.log.write_text(f"jig release {self.project} prepare {self.version}\n",
-                            encoding="utf-8")
+        log = next_log(self.releases, self.version)
+        log.write_text(f"jig release {self.project} prepare {self.version}\n"
+                       + "".join(self.early_lines), encoding="utf-8")
+        self.log = log
+        self.early_lines = []
         print(f"jig release: version {self.version}; output in {self.log}", flush=True)
 
         changelog = self.product / "CHANGELOG.md"
@@ -1143,9 +1216,8 @@ class Prepare:
         token = pathlib.Path(os.path.expanduser(f"~/.config/jig/{self.project}-token"))
         command = [ROOT / "tools" / "ci-green", "--wait", text, self.product, token,
                    self.commit]
-        with open(self.log, "a", encoding="utf-8") as stream:
-            stream.write(f"$ {' '.join(map(str, command))}  (in {self.product}); "
-                         f"its output follows when it ends\n")
+        self.note(f"{time_and_load()}\n$ {' '.join(map(str, command))}  (in {self.product}); "
+                  f"its output follows when it ends\n")
         process = self.start(command, self.product, None, subprocess.PIPE)
         self.wait = Background(command, process, self.on_wait_end)
 
@@ -1333,7 +1405,7 @@ class Prepare:
         srv = pathlib.Path(os.environ.get("JIG_SRV") or SRV_ROOT)
         # The copies cost nothing to read, so a stale one stops the release before the
         # long rows run.
-        for name, account in rows:
+        for name, account, _ in rows:
             if name == self.skip_check and account != self.impl_account:
                 self.say_skipped()
             elif account != self.impl_account:
@@ -1341,9 +1413,17 @@ class Prepare:
                                        self.dev, self.line)
                 if problem:
                     raise StepFailed(f"the row {name} of the account {account}: {problem}")
-        for name, account in rows:
+        # The clean-clone proof of this run has already passed make check of the product
+        # on the release commit, in a new clone, so the same command in the product
+        # clone would only take its long time again. Only this exact command counts as
+        # covered; another target or other arguments may check something else.
+        covered = f"make -C ../{self.project} check"
+        for name, account, command in rows:
             if name == self.skip_check and account == self.impl_account:
                 self.say_skipped()
+            elif account == self.impl_account and command == covered:
+                print(f"jig release: the row {name}: covered by the clean-clone proof of "
+                      f"{self.commit}", flush=True)
             elif account == self.impl_account:
                 # A heavy row may wait for a slot of the host; its wait lines show here
                 # while it waits, not only in the log.
