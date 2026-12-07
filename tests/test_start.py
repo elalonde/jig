@@ -11,11 +11,10 @@ import shutil
 import stat
 import subprocess
 import sys
-import time
 import unittest
 from unittest import mock
 
-from tests.support import CO_AUTHOR_ADDRESS, ROOT, TempTestCase, run
+from tests.support import CO_AUTHOR_ADDRESS, ROOT, TempTestCase, run, wait_for
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -208,11 +207,10 @@ class StartCase(TempTestCase):
         return self.worker_home / name
 
     def wait_for(self, path, text=None):
-        for _ in range(100):
-            if path.exists() and (text is None or text in path.read_text(encoding="utf-8")):
-                return
-            time.sleep(0.1)
-        self.fail(f"{path} never held {text!r}")
+        """Wait until the file exists, and holds text when one is given."""
+        if not wait_for(lambda: path.exists() and (
+                text is None or text in path.read_text(encoding="utf-8"))):
+            self.fail(f"{path} never held {text!r}")
 
     def assert_refused(self, result, name):
         """A refusal names its precondition and leaves every later step undone."""

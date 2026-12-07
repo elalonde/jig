@@ -12,7 +12,7 @@ import json
 import sys
 import time
 
-from tests.support import ROOT, TempTestCase, run
+from tests.support import ROOT, TempTestCase, run, wait_for
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -114,7 +114,10 @@ class FirstToolTest(TempTestCase):
         written = first.read_text(encoding="utf-8")
         self.assertIsNotNone(WAIT.parse_first_tool(written))
         self.assertEqual(written.count("\n"), 1)
-        time.sleep(1.1)
+        # The time is in whole seconds, so the second call waits until the clock has
+        # passed the next second; a call in the same second could not show a rewrite.
+        self.assertTrue(wait_for(lambda: time.time() >= WAIT.parse_first_tool(written) + 1),
+                        "the clock did not reach the next second")
         self.hook("tool", state, tool="Read")
         self.assertEqual(first.read_text(encoding="utf-8"), written)
         self.assertTrue(state.read_text(encoding="utf-8").startswith("busy Read "))
