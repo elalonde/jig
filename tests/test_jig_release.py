@@ -535,9 +535,9 @@ class PrepareFailTest(ReleaseCase):
 class PrepareScratchTest(ReleaseCase):
     """prepare works in scratch folders under a scratch root, and removes each one.
 
-    The product's check writes what it sees into files outside the clone: in the clone,
-    TMPDIR and its working folder; in the unpacked source archive of the offline build,
-    TMPDIR.
+    The product's check writes what it sees into files outside the clone: in the clone
+    and in the unpacked source archive of the offline build, TMPDIR and its working
+    folder.
     """
 
     def setUp(self):
@@ -549,14 +549,19 @@ class PrepareScratchTest(ReleaseCase):
     def record_check(self, extra=""):
         """Give the product a check that records what it sees, then runs extra in the clone."""
         record = (f"\tif [ -e .git ]; then printf '%s\\n%s\\n' \"$$TMPDIR\" \"$$PWD\" "
-                  f"> {self.seen}; else printf '%s\\n' \"$$TMPDIR\" > {self.seen_offline}; "
-                  f"fi\n")
+                  f"> {self.seen}; else printf '%s\\n%s\\n' \"$$TMPDIR\" \"$$PWD\" "
+                  f"> {self.seen_offline}; fi\n")
         if extra:
             record += f"\tif [ -e .git ]; then {extra}; fi\n"
         self.change_product({"Makefile": MAKEFILE.replace("check:\n", "check:\n" + record, 1)})
 
     def seen_lines(self):
         return self.seen.read_text(encoding="utf-8").splitlines()
+
+    def assert_only_the_lock_file(self, root):
+        # The build folder goes at the end of its step; the lock file beside it stays,
+        # and holds no lock once its run has ended.
+        self.assertEqual(list(root.iterdir()), [root / f"jig-build-{PROJECT}.lock"])
 
     def assert_scratch_line(self, out, root):
         # The line of the free space comes in the step of the clean-clone proof, before
@@ -570,9 +575,9 @@ class PrepareScratchTest(ReleaseCase):
     def test_with_tmpdir_and_no_key_the_clone_and_its_temporary_files_are_under_tmpdir(self):
         # TMPDIR names a folder that does not exist yet, and the conf file has no
         # SCRATCH_DIR: prepare makes the folder with mode 700, prints its free space,
-        # clones into a scratch folder of its own there, runs each make of the proof,
-        # also the offline build, with TMPDIR set to tmp/ of that folder, and passes
-        # with no scratch folder left.
+        # clones into the build folder of the project there, runs each make of the
+        # proof, also the offline build, with TMPDIR set to tmp/ of that folder, builds
+        # the archive in offline/source/, and passes with no build folder left.
         root = self.tmp / "scratch-from-tmpdir"
         self.extra_env = {"TMPDIR": str(root)}
         self.record_check()
@@ -580,15 +585,63 @@ class PrepareScratchTest(ReleaseCase):
         self.assertEqual(code, 0, result)
         self.assert_scratch_line(out, root)
         temporary, clone = map(pathlib.Path, self.seen_lines())
-        self.assertEqual(temporary.name, "tmp")
-        self.assertEqual(temporary.parent.parent, root)
-        self.assertTrue(temporary.parent.name.startswith("jig-release."))
-        self.assertEqual(clone, temporary.parent / "clone")
-        offline = pathlib.Path(self.seen_offline.read_text(encoding="utf-8").strip())
-        self.assertEqual(offline, temporary)
+        build = root / f"jig-build-{PROJECT}"
+        self.assertEqual(temporary, build / "tmp")
+        self.assertEqual(clone, build / "clone")
+        offline_tmp, offline = map(pathlib.Path, self.seen_offline.read_text(
+            encoding="utf-8").splitlines())
+        self.assertEqual(offline_tmp, temporary)
+        self.assertEqual(offline, build / "offline" / "source")
         self.assertEqual(root.stat().st_mode & 0o777, 0o700)
-        self.assertEqual(list(root.iterdir()), [])
+        self.assert_only_the_lock_file(root)
         self.assertEqual(err, "")
+
+    def test_a_second_run_builds_at_the_same_paths_and_finds_nothing_of_an_old_build(self):
+        # A first run passes. Then a file stands in the build folder and one in
+        # clone/target/, as a run that SIGKILL ended leaves them. A second run on the
+        # same release commit clones and builds at the same paths as the first, the
+        # first make of its step sees neither file, and the build folder was made again
+        # with mode 700.
+        root = self.tmp / "scratch-from-tmpdir"
+        self.extra_env = {"TMPDIR": str(root)}
+        build = root / f"jig-build-{PROJECT}"
+        stale, old_output = build / "left-by-a-killed-run", build / "clone" / "target" / "old"
+        planted = self.tmp / "planted"
+        self.record_check(f"if [ -e {stale} ] || [ -e {old_output} ]; then echo present; "
+                          f"else echo absent; fi > {planted}; "
+                          f"stat -c %a {build} >> {planted}")
+        first = self.prepare()
+        self.assertEqual(first[0], 0, first)
+        paths = (self.seen_lines(), self.seen_offline.read_text(encoding="utf-8"))
+        old_output.parent.mkdir(parents=True)
+        stale.write_text("old\n", encoding="utf-8")
+        old_output.write_text("old\n", encoding="utf-8")
+        second = self.prepare()
+        self.assertEqual(second[0], 0, second)
+        self.assertEqual((self.seen_lines(), self.seen_offline.read_text(encoding="utf-8")),
+                         paths)
+        self.assertEqual(planted.read_text(encoding="utf-8").split(), ["absent", "700"])
+        self.assert_only_the_lock_file(root)
+
+    @unittest.skipIf(os.geteuid() == 0, "root removes a file from a directory of any mode")
+    def test_a_build_folder_that_cannot_be_removed_fails_the_step_with_its_line(self):
+        # The build folder holds a file in a folder without write permission, so the
+        # removal before the clean-clone proof cannot empty it: the step fails with the
+        # one line that names the build folder, and no clone is made.
+        root = self.tmp / "scratch-from-tmpdir"
+        self.extra_env = {"TMPDIR": str(root)}
+        build = root / f"jig-build-{PROJECT}"
+        locked = build / "locked"
+        locked.mkdir(parents=True)
+        (locked / "file").write_text("old\n", encoding="utf-8")
+        locked.chmod(0o500)
+        self.addCleanup(locked.chmod, 0o700)
+        code, out, err = result = self.prepare()
+        self.assertEqual(code, 1, result)
+        self.assertIn("jig release: prepare 3/7: the clean-clone proof", out)
+        self.assertEqual(err.splitlines(), [f"jig release: build folder {build} not removed"])
+        self.assertFalse((build / "clone").exists())
+        self.assertFalse((self.staging / "SHA256SUMS").exists())
 
     def test_the_scratch_folder_is_gone_after_a_clean_clone_proof_that_fails(self):
         # The product's check fails in the clone: prepare fails at the clean-clone
@@ -599,7 +652,7 @@ class PrepareScratchTest(ReleaseCase):
         result = self.prepare()
         self.assert_failed_at(result, "the clean-clone proof", "make check exited")
         self.assertTrue(root.is_dir())
-        self.assertEqual(list(root.iterdir()), [])
+        self.assert_only_the_lock_file(root)
 
     def test_the_key_of_the_conf_file_wins_over_tmpdir(self):
         # SCRATCH_DIR starts with ~ and TMPDIR names another folder: the scratch folder
@@ -654,7 +707,7 @@ class PrepareScratchTest(ReleaseCase):
         self.assertEqual(err.splitlines(), [
             "jig release: prepare failed at the clean-clone proof: stopped by SIGTERM"])
         self.assertFalse(process_runs(sleeper))
-        self.assertEqual(list(root.iterdir()), [])
+        self.assert_only_the_lock_file(root)
         self.assertEqual(self.git("-C", self.product, "status", "--porcelain"), "")
 
     @unittest.skipIf(os.geteuid() == 0, "root removes a file from a directory of any mode")
@@ -673,6 +726,96 @@ class PrepareScratchTest(ReleaseCase):
         self.assertEqual(err.splitlines(),
                          [f"jig release: scratch folder {folder} not removed"])
         self.assertTrue(folder.exists())
+
+
+# A process that holds the lock of a prepare that runs: it takes flock on the file that
+# its argument names, writes its process ID there as prepare does, says "locked", and
+# waits until the test ends it.
+HOLD_LOCK = """\
+import fcntl, os, sys, time
+descriptor = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(descriptor, fcntl.LOCK_EX)
+os.ftruncate(descriptor, 0)
+os.write(descriptor, f"{os.getpid()}\\n".encode())
+print("locked", flush=True)
+time.sleep(600)
+"""
+
+
+class PrepareLockTest(ReleaseCase):
+    """Two runs of prepare of one project never use the build folder at the same time."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.tmp / "scratch-from-tmpdir"
+        self.extra_env = {"TMPDIR": str(self.root)}
+        self.lock = self.root / f"jig-build-{PROJECT}.lock"
+        self.build = self.root / f"jig-build-{PROJECT}"
+
+    def hold_lock(self):
+        self.root.mkdir(mode=0o700, exist_ok=True)
+        holder = subprocess.Popen([sys.executable, "-c", HOLD_LOCK, str(self.lock)],
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline(), "locked\n")
+        return holder
+
+    def direct(self, *options):
+        """Run prepare outside tmux, for a refusal that comes before any step."""
+        return run([RELEASE, PROJECT, "prepare", "--entry", self.entry, "--trailer", TRAILER,
+                    *options], env=self.tmux_env(), cwd=self.dev)
+
+    def test_a_run_while_another_holds_the_lock_refuses_and_changes_nothing(self):
+        # A process holds the lock and its file names it: prepare exits 1 with the one
+        # line that names that process and the build folder, before its first step, so
+        # origin gets no release commit and no build folder is made.
+        holder = self.hold_lock()
+        before = self.origin_head()
+        result = self.direct()
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.splitlines(), [
+            f"jig release: another prepare of {PROJECT} runs (pid {holder.pid}) "
+            f"and uses {self.build}"])
+        self.assertEqual(self.origin_head(), before)
+        self.assertFalse(self.build.exists())
+
+    def test_a_lock_file_that_no_process_holds_does_not_stop_a_run(self):
+        # The lock file of a run that ended names its old process: prepare takes the
+        # lock, passes, and leaves its own process ID in the file in place of the old one.
+        self.root.mkdir(mode=0o700)
+        self.lock.write_text("4194999\n", encoding="utf-8")
+        result = self.prepare()
+        self.assertEqual(result[0], 0, result)
+        pid = self.lock.read_text(encoding="utf-8").strip()
+        self.assertTrue(pid.isdigit(), pid)
+        self.assertNotEqual(pid, "4194999")
+
+    def test_a_lock_file_that_cannot_be_made_fails_before_the_first_step(self):
+        # The scratch root would be inside a plain file, so neither it nor the lock file
+        # can be made: prepare exits 1 with one line that names the lock file, before any
+        # step, and origin gets no release commit.
+        blocker = self.tmp / "a-plain-file"
+        blocker.write_text("x\n", encoding="utf-8")
+        root = blocker / "root"
+        self.extra_env = {"TMPDIR": str(root)}
+        before = self.origin_head()
+        result = self.direct()
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.splitlines(), [
+            f"jig release: cannot lock {root / f'jig-build-{PROJECT}.lock'}: Not a directory"])
+        self.assertEqual(self.origin_head(), before)
+
+    def test_a_wrong_skip_check_name_is_refused_before_the_lock_is_asked(self):
+        # Another run holds the lock, and the option names no row: the refusal of the
+        # option comes first, so the caller learns of the typo, not of the other run.
+        self.hold_lock()
+        result = self.direct("--skip-check", "no-such-row")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual(len(result.stderr.splitlines()), 1, result)
+        self.assertIn("has no row no-such-row", result.stderr)
 
 
 def process_runs(pid):
@@ -1457,6 +1600,22 @@ class PublishPassTest(PublishCase):
                      "would read the release", "would push"):
             self.assertIn(text, result[1])
         self.assertEqual(result[1].count("would push "), 2)
+
+    def test_publish_and_verify_run_while_a_prepare_holds_the_build_lock(self):
+        # A prepare of the project holds the lock of its build folder: a dry run of
+        # publish passes and verify gets past the lock to its own checks, because neither
+        # takes the lock.
+        lock = self.home / ".cache" / "jig" / PROJECT / "tmp" / f"jig-build-{PROJECT}.lock"
+        lock.parent.mkdir(parents=True)
+        holder = subprocess.Popen([sys.executable, "-c", HOLD_LOCK, str(lock)],
+                                  stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline(), "locked\n")
+        result = self.release("publish", "--dry-run")
+        self.assertEqual(result[0], 0, result)
+        result = self.release("verify", f"{LINE}.0")
+        self.assertNotIn("another prepare", result[2])
 
     def test_a_rerun_after_a_stop_between_the_tag_and_the_upload_acts_only_on_what_is_missing(self):
         # The first run tags both repos, makes the release and uploads one file, then an

@@ -52,7 +52,7 @@ with the release commit of the run before.
   CI green on that commit: tools/ci-green --wait, with the seconds from
     JIG_RELEASE_CI_WAIT (1800 unless set) and the token file
     ~/.config/jig/<project>-token.
-  the clean-clone proof: in a new clone of that commit, make check, make package
+  the clean-clone proof: in a fresh clone of that commit, make check, make package
     package-check source-archive, and make in the unpacked source archive under
     unshare -rn, which leaves it no network. The commands in the clone run with
     LINT_TERMS=<REPO>/terms.txt, because the clone has no -dev clone beside it,
@@ -63,7 +63,7 @@ with the release commit of the run before.
     The files that package and source-archive
     wrote into dist/ are copied into the staging directory
     ~/ws/reviews/<project>/release/<X.Y.Z>/. Each make of this step runs with TMPDIR
-    set to the folder tmp/ of its scratch folder (below), so that the temporary files
+    set to the folder tmp/ of the build folder (below), so that the temporary files
     of the build and of the product's tests are on the same disk and go with it.
   the release files: README.md, LICENSE, THIRD-PARTY-NOTICES and SOURCE-OFFER are in
     the tree of that commit; package-check has already checked the package.
@@ -89,13 +89,36 @@ under a scratch root on disk: SCRATCH_DIR of the conf file, else TMPDIR, else
 ~/.cache/jig/<project>/tmp/; the first that is set and not empty, with a ~ at its
 start read as the home of the account. /tmp is a small tmpfs on a shared host, and
 the clean build of a large product does not fit in it. The root is made with mode 700
-when it is missing, and before the clean-clone proof prepare prints
-"jig release: scratch root <path>: <n> GiB free", which is only for the reader. Each
-command of a step runs in a process group of its own. A scratch folder is removed at
-the end of its step, when the step passes, when it fails and at SIGINT or SIGTERM; at
-a signal the process group of the running command first gets SIGTERM, then SIGKILL
-after a grace of 30 seconds, so that nothing writes into the folder after its
-removal. A removal that fails prints "jig release: scratch folder <path> not removed".
+when it is missing. Each command of a step runs in a process group of its own. A
+scratch folder is removed at the end of its step, when the step passes, when it fails
+and at SIGINT or SIGTERM; at a signal the process group of the running command first
+gets SIGTERM, then SIGKILL after a grace of 30 seconds, so that nothing writes into the
+folder after its removal. A removal that fails prints "jig release: scratch folder
+<path> not removed".
+
+The scratch folder of the clean-clone proof is the build folder of the project,
+jig-build-<project>/ under the root, at the same path at each run: the clone in
+clone/, the source archive unpacked into offline/, with its one top folder renamed
+source/, and the temporary files in tmp/. A compile cache such as sccache keys a
+crate by its path, so a build at a new path each time could never hit. The terms
+check keeps a new folder of its own, named jig-release.<random>. Before the
+clean-clone proof prepare removes the build folder whole, with anything an earlier
+run that was killed left in it, and makes it again empty with mode 700, so that the
+cache is the only reuse a build gets; a removal that fails fails the step with the
+one line "jig release: build folder <path> not removed". Then it prints
+"jig release: scratch root <path>: <n> GiB free", which is only for the reader.
+
+Because the build folder is shared by every run of the project, prepare takes an
+exclusive flock(2) lock on jig-build-<project>.lock under the root before its first
+step, after the check of --skip-check, writes its process ID into the file, and holds
+the lock until it exits; the kernel frees it when the process ends, also at SIGKILL,
+so a lock file that stays holds no lock. While another run holds it, prepare exits 1
+with "jig release: another prepare of <project> runs (pid <pid>) and uses <path>"
+before it changes anything. A lock file that cannot be made or locked exits 1 with
+"jig release: cannot lock <path>: <reason>". The commands that prepare runs do not
+inherit the lock: a compile in the clone may start the account's own sccache server,
+which lives on for days and would keep an inherited lock taken. publish and verify
+take no lock.
 
 The unit reports since the last release are the files impl/log/<ID>-report.md added in
 the -dev commits after the tag v<X.Y.Z> of the previous release; when the line has no
@@ -222,6 +245,7 @@ Every command exits 0 when every step passes, 1 when one fails, 2 on a usage err
 
 import collections
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -285,6 +309,10 @@ STARTER = "starter"
 # place: a folder of the account on disk, because /tmp is a small shared tmpfs.
 DEFAULT_SCRATCH = "~/.cache/jig/{project}/tmp"
 SCRATCH_PREFIX = "jig-release."
+# The fixed folder of the clean-clone proof under the scratch root, and the lock file
+# beside it that keeps two runs of prepare of one project out of it at the same time.
+BUILD_FOLDER = "jig-build-{project}"
+BUILD_LOCK = "jig-build-{project}.lock"
 GIB = 1 << 30
 # The signals that stop prepare, and how long the command it runs then gets after
 # SIGTERM to end itself and its children before SIGKILL: as long as jig run-check gives
@@ -315,6 +343,10 @@ def product_clone(dev):
 
 class StepFailed(Exception):
     """The current step cannot pass; the message is the reason."""
+
+
+class OwnLine(StepFailed):
+    """A failed step whose message is the whole line to print, not a reason after the step."""
 
 
 class Interrupted(BaseException):
@@ -407,6 +439,27 @@ def make_private_dirs(path):
         path = path.parent
     for folder in reversed(missing):
         folder.mkdir(mode=0o700, exist_ok=True)
+
+
+def remove_tree(path):
+    """Remove the folder or file at path; say whether nothing is left there."""
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return not os.path.lexists(path)
+
+
+def read_pid(descriptor):
+    """Return the process ID that the lock file holds, or "unknown" when it holds none."""
+    try:
+        text = os.pread(descriptor, 64, 0).decode("ascii", errors="replace").strip()
+    except OSError:
+        text = ""
+    return text if text.isdigit() else "unknown"
 
 
 def free_gib(path):
@@ -610,6 +663,9 @@ class Prepare:
         self.impl_account = conf.get("IMPL_ACCOUNT") or DEFAULT_IMPL_ACCOUNT
         self.releases = pathlib.Path(os.path.expanduser(f"~/ws/reviews/{project}/release"))
         self.scratch_root = scratch_root(project, conf)
+        self.build_folder = self.scratch_root / BUILD_FOLDER.format(project=project)
+        self.lock_file = self.scratch_root / BUILD_LOCK.format(project=project)
+        self.lock = None
         # The option may skip one row and no more, and only a row that exists: a name
         # with a typo would otherwise skip nothing and let the failing row stop the
         # release again, after the long steps before it.
@@ -692,19 +748,77 @@ class Prepare:
         other accounts.
         """
         folder = pathlib.Path(tempfile.mkdtemp(prefix=SCRATCH_PREFIX, dir=self.scratch_root))
-        try:
+        with self.removed_at_end(folder):
             yield folder
+
+    @contextlib.contextmanager
+    def fresh_build_folder(self):
+        """Give the build folder of the project, emptied first, and remove it at the end.
+
+        Whatever an earlier run left in it goes first, also the build output of a run
+        that SIGKILL ended, so that a build here reuses nothing but the compile cache.
+        """
+        folder = self.build_folder
+        if not remove_tree(folder):
+            raise OwnLine(f"jig release: build folder {folder} not removed")
+        folder.mkdir(mode=0o700)
+        with self.removed_at_end(folder):
+            yield folder
+
+    @contextlib.contextmanager
+    def removed_at_end(self, folder):
+        """Remove folder when the block ends, however it ends, and name it if it stays."""
+        try:
+            yield
         finally:
             # A signal in the middle of the removal would leave half a folder behind; it
             # waits until the removal is over.
             masked = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
             try:
-                shutil.rmtree(folder, ignore_errors=True)
-                if os.path.lexists(folder):
+                if not remove_tree(folder):
                     print(f"jig release: scratch folder {folder} not removed",
                           file=sys.stderr, flush=True)
             finally:
                 signal.pthread_sigmask(signal.SIG_SETMASK, masked)
+
+    def take_lock(self):
+        """Lock the build folder of the project for this run; return None, or the exit code.
+
+        The lock is flock on a descriptor that only this process holds, so the kernel
+        frees it when prepare ends in any way, also at SIGKILL. The commands of the
+        steps do not inherit it: a compile in the clone can start the sccache server
+        of the account, which lives on long after the run and would keep the lock.
+        """
+        try:
+            make_private_dirs(self.scratch_root)
+            descriptor = os.open(self.lock_file, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC,
+                                 0o600)
+        except OSError as error:
+            return self.cannot_lock(error)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder = read_pid(descriptor)
+            os.close(descriptor)
+            print(f"jig release: another prepare of {self.project} runs (pid {holder}) "
+                  f"and uses {self.build_folder}", file=sys.stderr)
+            return 1
+        except OSError as error:
+            os.close(descriptor)
+            return self.cannot_lock(error)
+        try:
+            os.ftruncate(descriptor, 0)
+            os.pwrite(descriptor, f"{os.getpid()}\n".encode(), 0)
+        except OSError as error:
+            os.close(descriptor)
+            return self.cannot_lock(error)
+        self.lock = descriptor
+        return None
+
+    def cannot_lock(self, error):
+        print(f"jig release: cannot lock {self.lock_file}: {error.strerror or error}",
+              file=sys.stderr)
+        return 1
 
     def make(self, cwd, *targets, wrapper=(), env=None):
         code, _ = self.logged([*wrapper, "make", *targets], cwd, env=env)
@@ -715,6 +829,11 @@ class Prepare:
     def run(self):
         steps = (self.release_commit, self.ci_green, self.clean_clone, self.release_files,
                  self.terms_and_privacy, self.rows, self.sums)
+        # The lock comes before the first step, so a run that finds another one
+        # running makes no release commit and changes nothing.
+        refused = self.take_lock()
+        if refused is not None:
+            return refused
         for number in STOP_SIGNALS:
             signal.signal(number, on_stop_signal)
         name = STEPS[0]
@@ -742,7 +861,10 @@ class Prepare:
     def failed(self, name, reason):
         if self.staging is not None:
             shutil.rmtree(self.staging, ignore_errors=True)
-        print(f"jig release: prepare failed at {name}: {reason}", file=sys.stderr)
+        if isinstance(reason, OwnLine):
+            print(reason, file=sys.stderr)
+        else:
+            print(f"jig release: prepare failed at {name}: {reason}", file=sys.stderr)
         return 1
 
     def release_commit(self):
@@ -849,9 +971,10 @@ class Prepare:
 
     def clean_clone(self):
         make_private_dirs(self.scratch_root)
-        print(f"jig release: scratch root {self.scratch_root}: "
-              f"{free_gib(self.scratch_root):.1f} GiB free", flush=True)
-        with self.scratch() as work:
+        with self.fresh_build_folder() as work:
+            # After the removal, so the line counts the space that an old build held.
+            print(f"jig release: scratch root {self.scratch_root}: "
+                  f"{free_gib(self.scratch_root):.1f} GiB free", flush=True)
             temporary = work / "tmp"
             temporary.mkdir()
             clone = work / "clone"
@@ -864,7 +987,7 @@ class Prepare:
             if code != 0:
                 raise StepFailed(f"git checkout of {self.commit} failed: {last_line(output)}")
             # Lint A of a clone looks for the private terms in the -dev clone beside
-            # it, and fails without them; this clone stands alone in its scratch folder.
+            # it, and fails without them; this clone stands alone in the build folder.
             terms = dict(os.environ, LINT_TERMS=str(self.dev / "terms.txt"),
                          TMPDIR=str(temporary))
             self.make(clone, "check", env=terms)
@@ -895,8 +1018,15 @@ class Prepare:
                 tar.extractall(target, filter="data")
         except (OSError, tarfile.TarError) as error:
             raise StepFailed(f"cannot unpack {archive.name}: {error}") from None
+        # The top folder of an archive often holds the version in its name, which would
+        # move the build to a new path, and past the compile cache, at each release.
+        # Anyone may unpack the archive under any name, so the rename proves the same.
         entries = list(target.iterdir())
-        build = entries[0] if len(entries) == 1 and entries[0].is_dir() else target
+        build = target
+        if len(entries) == 1 and entries[0].is_dir() and not entries[0].is_symlink():
+            build = target / "source"
+            if entries[0] != build:
+                entries[0].rename(build)
         # Whoever builds the published archive has no private terms file, so the
         # build must pass without one even when the caller's environment names it.
         # A compiler wrapper such as sccache is dropped as well: the build has no
