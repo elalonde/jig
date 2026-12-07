@@ -31,7 +31,9 @@ import unittest
 import uuid
 from unittest import mock
 
-from tests.support import CLAUDE_DOUBLE, ROOT, TempTestCase, git_ok, push_kickoff, run
+from tests import support
+from tests.support import (BUSY_DELAY, CLAUDE_DOUBLE, COMMAND_LIMIT, LIMIT, QUIET, ROOT,
+                           TempTestCase, git_ok, push_kickoff, run, wait_for)
 from tests.units_support import DIALOG_SCREEN
 
 sys.path.insert(0, str(ROOT / "lib"))
@@ -44,10 +46,22 @@ LIB = ROOT / "lib"
 TEMPLATE = ROOT / "templates" / "project.conf"
 PROJECT = "demo"
 SESSION = f"{PROJECT}-orch"
-POLL = "0.3"
+# The loop polls on the scale of the tests, so that a test that waits for a line gets it
+# soon; a test that sleeps a quiet time to show that a line does not come sleeps QUIET,
+# several of these polls.
+POLL = str(support.POLL)
 # Short, so that a loop that ends spends little time on its last look for forks.
-FORK_WINDOW = "0.1"
+FORK_WINDOW = str(2 * support.POLL)
+# The loop fetches origin once a second: often enough for a test to wait for a report
+# line, and seldom enough that the fetches do not crowd the host.
 REPORT_POLL = "1"
+# The time limit of each tmux call of the loop in the tests of a late reply, and the time
+# after which the tmux double replies to the call that it makes late. A busy host can
+# delay a call that replies at once by BUSY_DELAY, which must stay inside the limit, and
+# can delay the loop's own look at its limit by as much again, which must still come
+# before the late reply.
+TMUX_LIMIT = BUSY_DELAY + 1
+LATE_REPLY = TMUX_LIMIT + 2 * BUSY_DELAY
 BRANCH = "master"
 STANDING = "You are the orchestrator of demo.\nRead state.md first.\n"
 SOCKETS = itertools.count(1)
@@ -55,7 +69,8 @@ SOCKETS = itertools.count(1)
 # A tmux that runs the real one on the test's own server. It notes each send-keys call,
 # and, as a session is made, copies the event file as it is at that moment. While the
 # flag file tmux-late is in HOME, the next new-session or respawn-pane is carried out
-# and then gives no reply for 5 s, as from a busy server; the flag is used up by it.
+# and then gives no reply for LATE_REPLY seconds, as from a busy server; the flag is used
+# up by it.
 TMUX_DOUBLE = '''#!/bin/bash
 if [ "$1" = send-keys ]; then printf '%s\\n' "$*" >> "$HOME/tmux-send-keys"; fi
 if [ "$1" = new-session ]; then
@@ -65,7 +80,7 @@ fi
 if [ -e "$HOME/tmux-late" ] && { [ "$1" = new-session ] || [ "$1" = respawn-pane ]; }; then
     rm -f "$HOME/tmux-late"
     @TMUX@ -L @SOCKET@ "$@"
-    sleep 5 > /dev/null 2>&1
+    sleep @LATE@ > /dev/null 2>&1
     exit 0
 fi
 exec @TMUX@ -L @SOCKET@ "$@"
@@ -92,7 +107,7 @@ class OrchTestCase(TempTestCase):
         self.bin_dir.mkdir()
         self.socket = f"jig-orch-test-{os.getpid()}-{next(SOCKETS)}"
         self.script("tmux", TMUX_DOUBLE.replace("@TMUX@", shutil.which("tmux"))
-                    .replace("@SOCKET@", self.socket))
+                    .replace("@SOCKET@", self.socket).replace("@LATE@", str(LATE_REPLY)))
         self.script("claude", CLAUDE_DOUBLE)
         self.srv = self.tmp / "srv"
         for part in ("in", "out", "blocks"):
@@ -121,7 +136,8 @@ class OrchTestCase(TempTestCase):
     def base_env(self):
         # The loop reads the lock directory for its activity file: never the host's.
         env = self.env(PATH=f"{self.bin_dir}:{os.environ['PATH']}", JIG_SRV=str(self.srv),
-                       JIG_LOCK_DIR=str(self.tmp / "lock"), JIG_ORCH_POLL=POLL,
+                       JIG_LOCK_DIR=str(self.tmp / "lock"),
+                       JIG_ORCH_POLL=getattr(self, "loop_poll", POLL),
                        JIG_ORCH_REPORT_POLL=getattr(self, "report_poll", REPORT_POLL),
                        JIG_ORCH_HOURLY=getattr(self, "hourly", "3600"),
                        JIG_ORCH_FORK_WINDOW=getattr(self, "fork_window", FORK_WINDOW))
@@ -176,12 +192,9 @@ class OrchTestCase(TempTestCase):
         except (OSError, ValueError, IndexError):
             return None
 
-    def until(self, test, seconds=20.0, what="the condition"):
-        deadline = time.monotonic() + seconds
-        while not test():
-            if time.monotonic() >= deadline:
-                self.fail(f"{what} did not come within {seconds} s; log:\n{self.log()}")
-            time.sleep(0.1)
+    def until(self, test, seconds=LIMIT, what="the condition"):
+        if not wait_for(test, seconds):
+            self.fail(f"{what} did not come within {seconds} s; log:\n{self.log()}")
 
     def read(self, path):
         return path.read_text(encoding="utf-8") if path.exists() else ""
@@ -381,38 +394,40 @@ class TestAnnouncements(OrchTestCase):
         new.write_bytes(data)
         line = f"inbox: {new} ({len(data)}, sha256 {hashlib.sha256(data).hexdigest()[:8]})"
         began = time.monotonic()
-        self.until(lambda: line in self.events(), seconds=60, what="the inbox line")
+        self.until(lambda: line in self.events(), what="the inbox line")
         self.assertLess(time.monotonic() - began, 60)
-        time.sleep(4 * float(POLL))
+        time.sleep(QUIET)
         self.assertEqual(self.events(), [line], "old.md was announced, or a line twice")
 
     def test_new_readback_is_announced(self):
         self.start()
         (self.srv / "out" / PROJECT / "b7k2.txt").write_text("exit 0\n", encoding="utf-8")
-        self.until(lambda: "readback: b7k2" in self.events(), seconds=60,
+        self.until(lambda: "readback: b7k2" in self.events(),
                    what="the readback line")
 
     def test_file_that_lands_while_no_loop_runs_is_announced_at_the_next_start(self):
         self.start()
         first = self.srv / "out" / PROJECT / "b1.txt"
         first.write_text("exit 0\n", encoding="utf-8")
-        self.until(lambda: "readback: b1" in self.events(), seconds=60,
+        self.until(lambda: "readback: b1" in self.events(),
                    what="the first readback line")
         self.assertEqual(self.orch("stop").returncode, 0, self.log())
         self.until(lambda: not self.alive(), what="the end of the session")
         (self.srv / "out" / PROJECT / "b2.txt").write_text("exit 0\n", encoding="utf-8")
         self.start()
-        self.until(lambda: "readback: b2" in self.events(), seconds=60,
+        self.until(lambda: "readback: b2" in self.events(),
                    what="the readback that came while no loop ran")
-        time.sleep(4 * float(POLL))
+        time.sleep(QUIET)
         lines = [line for line in self.events() if line.startswith("readback:")]
         self.assertEqual(lines, ["readback: b1", "readback: b2"])
 
     def test_readback_of_a_block_that_pauses_is_announced_once_when_complete(self):
         self.start()
         block = self.srv / "blocks" / PROJECT / "b9.sh"
-        # The pause is ten polls: a readback that held still for one would be announced.
-        block.write_text("echo start\nsleep 3\necho end\n", encoding="utf-8")
+        # The pause is twenty polls of the loop: a readback that held still for one would
+        # be announced.
+        block.write_text(f"echo start\nsleep {20 * float(POLL):g}\necho end\n",
+                         encoding="utf-8")
         digest = hashlib.sha256(block.read_bytes()).hexdigest()[:8]
         running = subprocess.Popen([str(ROOT / "libexec" / "jig-run"), PROJECT, "b9", digest],
                                    env=self.base_env(), stdout=subprocess.DEVNULL,
@@ -420,11 +435,11 @@ class TestAnnouncements(OrchTestCase):
         self.addCleanup(running.kill)
         while running.poll() is None:
             self.assertNotIn("readback: b9", self.events(), "announced while the block ran")
-            time.sleep(0.1)
+            time.sleep(support.POLL)
         self.assertEqual(running.returncode, 0)
-        self.until(lambda: "readback: b9" in self.events(), seconds=60,
+        self.until(lambda: "readback: b9" in self.events(),
                    what="the readback line")
-        time.sleep(4 * float(POLL))
+        time.sleep(QUIET)
         lines = [line for line in self.events() if line.startswith("readback:")]
         self.assertEqual(lines, ["readback: b9"])
         readback = self.srv / "out" / PROJECT / "b9.txt"
@@ -432,19 +447,26 @@ class TestAnnouncements(OrchTestCase):
         self.assertFalse((self.srv / "out" / PROJECT / ".b9.txt").exists())
 
     def test_file_still_being_written_is_announced_once_when_it_holds_still(self):
+        # The file grows by a line at each poll of the test for two polls of the loop, so
+        # every two polls of the loop in that time see two sizes. The loop polls more
+        # slowly than a busy host can hold the writer back, so a writer that is late
+        # never leaves the file still from one poll of the loop to the next: the line
+        # comes once, with the whole size.
+        self.loop_poll = str(BUSY_DELAY + 1)
+        writes = round(2 * float(self.loop_poll) / support.POLL)
         self.start()
         path = self.srv / "in" / PROJECT / "growing.log"
         with open(path, "wb") as stream:
-            for _ in range(10):
+            for _ in range(writes):
                 stream.write(b"more\n")
                 stream.flush()
-                time.sleep(float(POLL) * 0.6)
+                time.sleep(support.POLL)
         self.until(lambda: any("growing.log" in line for line in self.events()),
-                   seconds=60, what="the line for growing.log")
-        time.sleep(4 * float(POLL))
+                   what="the line for growing.log")
+        time.sleep(QUIET)
         lines = [line for line in self.events() if "growing.log" in line]
         self.assertEqual(len(lines), 1, lines)
-        self.assertIn("(50, sha256 ", lines[0])
+        self.assertIn(f"({5 * writes}, sha256 ", lines[0])
 
 
     def test_readback_written_again_gets_a_second_line_and_after_removal_a_third(self):
@@ -454,7 +476,7 @@ class TestAnnouncements(OrchTestCase):
         readback = self.srv / "out" / PROJECT / "b1.txt"
         readback.write_text("exit 1\n", encoding="utf-8")
         count = lambda: self.events().count("readback: b1")  # noqa: E731
-        self.until(lambda: count() == 1, seconds=30, what="the first readback line")
+        self.until(lambda: count() == 1, what="the first readback line")
         first = readback.stat()
         # Written again as jig run writes it, to a hidden file renamed over the old one.
         # The modification time is set back, so only the inode tells the two apart.
@@ -462,16 +484,16 @@ class TestAnnouncements(OrchTestCase):
         hidden.write_text("exit 0\n", encoding="utf-8")
         os.utime(hidden, ns=(first.st_atime_ns, first.st_mtime_ns))
         os.replace(hidden, readback)
-        self.until(lambda: count() == 2, seconds=30, what="the second readback line")
+        self.until(lambda: count() == 2, what="the second readback line")
         # Removed, and once the loop has seen it gone, written again with the old
         # modification time: it is new even if it gets the old inode back.
         second = readback.stat()
         readback.unlink()
-        time.sleep(4 * float(POLL))
+        time.sleep(QUIET)
         readback.write_text("exit 0\n", encoding="utf-8")
         os.utime(readback, ns=(second.st_atime_ns, second.st_mtime_ns))
-        self.until(lambda: count() == 3, seconds=30, what="the third readback line")
-        time.sleep(4 * float(POLL))
+        self.until(lambda: count() == 3, what="the third readback line")
+        time.sleep(QUIET)
         self.assertEqual(count(), 3)
 
     def test_inbox_file_that_grew_gets_a_second_line(self):
@@ -481,12 +503,12 @@ class TestAnnouncements(OrchTestCase):
         path = self.srv / "in" / PROJECT / "note.md"
         path.write_bytes(b"first part\n")
         first = self.inbox_line(path)
-        self.until(lambda: first in self.events(), seconds=30, what="the first line")
+        self.until(lambda: first in self.events(), what="the first line")
         with open(path, "ab") as stream:
             stream.write(b"second part\n")
         second = self.inbox_line(path)
-        self.until(lambda: second in self.events(), seconds=30, what="the second line")
-        time.sleep(4 * float(POLL))
+        self.until(lambda: second in self.events(), what="the second line")
+        time.sleep(QUIET)
         self.assertEqual([line for line in self.events() if "note.md" in line],
                          [first, second])
 
@@ -506,7 +528,7 @@ class TestAnnouncements(OrchTestCase):
         new.write_bytes(b"new\n")
         line = self.inbox_line(new)
         # Had old.md or b1.txt counted as new, its line would have come first.
-        self.until(lambda: line in self.events(), seconds=30, what="the line for new.md")
+        self.until(lambda: line in self.events(), what="the line for new.md")
         self.assertEqual(self.events(), [line])
         lines = record.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(lines), 3, lines)
@@ -706,12 +728,12 @@ class TestRestart(OrchTestCase):
     def test_3_quick_exits_stop_the_loop(self):
         (self.home / "claude-exit-now").write_text("", encoding="utf-8")
         self.orch("start")
-        self.until(lambda: self.orch("status").returncode == 3, seconds=30,
+        self.until(lambda: self.orch("status").returncode == 3,
                    what="the end of the loop")
         self.assertEqual(len(self.calls()), 3)
         self.assertIn(f"stopped: session {SESSION} exited 3 times in 10 minutes", self.log())
         self.assertIn(f"stopped: session {SESSION} exited 3 times in 10 minutes", self.tee())
-        time.sleep(4 * float(POLL))
+        time.sleep(QUIET)
         self.assertEqual(len(self.calls()), 3)
         # Each Claude Code exited at once, and still the session stayed: made once,
         # respawned twice, and left with its dead pane for the next start.
@@ -893,7 +915,7 @@ class TestSessionPane(OrchTestCase):
         self.assertEqual(self.recorded_ids(), f"{before['id']} {second}\n")
         self.assertEqual(self.new_sessions(), 1)
         size = len(self.tee())
-        self.until(lambda: len(self.tee()) > size, seconds=5,
+        self.until(lambda: len(self.tee()) > size,
                    what="new output of the respawned pane in the tee")
 
     def test_attached_client_stays_across_the_respawn_and_the_stop(self):
@@ -949,9 +971,12 @@ class TestSessionPane(OrchTestCase):
                     # its sessions from the start and give the loop's tmux ID again.
                     self.tmux("new-session", "-d", "-s", "keeper", "sleep 60")
                     self.tmux("kill-session", "-t", f"={SESSION}")
+                    # One tmux call makes the session and keeps its pane when the
+                    # command exits, so that a busy host cannot let the command end
+                    # and take the session with it before the option is set.
                     self.tmux("new-session", "-d", "-s", SESSION,
-                              f"sleep 0.5; true --session-id {recorded}")
-                    self.tmux("set-option", "-w", "-t", f"={SESSION}:", "remain-on-exit", "on")
+                              f"true --session-id {recorded}", ";", "set-option", "-w",
+                              "-t", f"={SESSION}:", "remain-on-exit", "on")
                 self.until(lambda: self.pane()["dead"], what="the end of the person's command")
                 before = self.pane()
                 result = self.orch("start")
@@ -982,7 +1007,7 @@ class TestSessionPane(OrchTestCase):
         self.start()
         calls = len(self.calls())
         self.respawn_as_a_person(f"sleep 0.5; true --session-id {other_id}")
-        self.until(lambda: self.orch("status").returncode == 3, seconds=10,
+        self.until(lambda: self.orch("status").returncode == 3,
                    what="the end of the loop")
         self.assertIn(f"stopped: tmux session {SESSION} is not the loop's own", self.log())
         self.assertEqual(len(self.calls()), calls)
@@ -1025,8 +1050,9 @@ class TestSessionPane(OrchTestCase):
 class TestLateReplyToAStart(OrchTestCase):
     """A start or a respawn that tmux carries out after the loop's time limit for it."""
 
-    # Short, so that the late call passes the limit soon; the double replies after 5 s.
-    tmux_seconds = "2"
+    # Short, so that the late call passes the limit soon; the double replies after
+    # LATE_REPLY seconds.
+    tmux_seconds = str(TMUX_LIMIT)
 
     def shown(self, *args):
         return self.tmux(*args).stdout.strip()
@@ -1108,7 +1134,7 @@ class TestEventFile(OrchTestCase):
         old = self.orch("events", "--old")
         self.assertEqual((old.returncode, old.stdout), (0, f"{inbox}\n"))
         watcher = start_watcher(self, self.base_env())
-        self.assertEqual(read_line(watcher.stdout, 5), b"readback: b1\n")
+        self.assertEqual(read_line(watcher.stdout, LIMIT), b"readback: b1\n")
 
     def test_no_event_is_typed_into_the_session(self):
         # An inbox file and a readback land while the session waits at an empty input
@@ -1119,7 +1145,7 @@ class TestEventFile(OrchTestCase):
         path.write_text("hello\n", encoding="utf-8")
         (self.srv / "out" / PROJECT / "b1.txt").write_text("exit 0\n", encoding="utf-8")
         self.until(lambda: len(self.events()) == 2, what="both lines")
-        time.sleep(6 * float(POLL))
+        time.sleep(QUIET)
         self.assertEqual(sorted(self.events()), sorted([self.inbox_line(path), "readback: b1"]))
         self.assertEqual(self.keys_sent(), [])
         self.assertEqual(self.submitted(), [])
@@ -1139,13 +1165,13 @@ class TestEventFile(OrchTestCase):
         self.until(lambda: "cannot append" in self.log(), what="the failure")
         second = self.srv / "in" / PROJECT / "second.md"
         second.write_text("two\n", encoding="utf-8")
-        time.sleep(6 * float(POLL))
+        time.sleep(QUIET)
         self.assertEqual(self.log().count("cannot append"), 1, self.log())
         self.assertIn("cannot append", self.tee())
         self.event_file().rmdir()
         lines = [self.inbox_line(first), self.inbox_line(second)]
         self.until(lambda: self.events() == lines, what="both lines after the failure")
-        time.sleep(4 * float(POLL))
+        time.sleep(QUIET)
         self.assertEqual(self.event_lines(), lines)
 
     def test_file_whose_line_a_stop_drops_is_announced_once_at_the_next_start(self):
@@ -1160,16 +1186,16 @@ class TestEventFile(OrchTestCase):
         note.write_text("one\n", encoding="utf-8")
         self.until(lambda: "cannot append" in self.log(), what="the failure")
         (self.srv / "out" / PROJECT / "b1.txt").write_text("exit 0\n", encoding="utf-8")
-        time.sleep(4 * float(POLL))
+        time.sleep(QUIET)
         self.assertEqual(self.orch("stop").returncode, 0, self.log())
         self.until(lambda: not self.alive(), what="the end of the session")
         self.assertNotIn(str(note), self.read(self.reviews / "orch" / "announced"))
         self.event_file().rmdir()
         self.start()
         lines = [self.inbox_line(note), "readback: b1"]
-        self.until(lambda: self.events() == lines, seconds=60,
+        self.until(lambda: self.events() == lines,
                    what="both lines after the restart")
-        time.sleep(4 * float(POLL))
+        time.sleep(QUIET)
         self.assertEqual(self.events(), lines)
 
 
@@ -1201,7 +1227,7 @@ class ForkTestCase(OrchTestCase):
         self.until(lambda: len(self.calls()) == 2, what="the restart")
         self.until(self.ready, what="the restarted session's input bar")
 
-    def assert_ended(self, child, old, seconds=10.0):
+    def assert_ended(self, child, old, seconds=LIMIT):
         self.until(lambda: child.poll() is not None, seconds=seconds,
                    what=f"the end of pid {child.pid}")
         self.assertEqual(child.returncode, -signal.SIGTERM)
@@ -1247,7 +1273,7 @@ class TestForks(ForkTestCase):
         plain = self.process("--session-id", old, f"{old}.jsonl")
         self.restart()
         self.assert_ended(fork, old)
-        time.sleep(float(self.fork_window) + 4 * float(POLL))
+        time.sleep(float(self.fork_window) + QUIET)
         self.assertIsNone(other.poll())
         self.assertIsNone(plain.poll())
         for child in (other, plain):
@@ -1291,19 +1317,20 @@ class TestForksWhenTheLoopEnds(ForkTestCase):
     window after the first look, the second look may have passed already: the test
     lets the process finish and runs its case again, a few times at most.
 
-    When no try sets the race up, the test skips itself with that reason instead of
-    failing: a host too busy to freeze a process in time says nothing about the code,
-    and a failure there would turn a whole run red on a slow shared runner. Once the
-    race is set up, the test asserts as usual.
+    The window is longer than the time that the freeze can take on a busy host: the
+    second of the log line's time that is cut off, and a delay of the test's poll for
+    the line and of its wait for the stop. So the race is set up at the first try even
+    on a loaded host, and a test whose tries all fail shows a fault, not the load.
     """
 
-    fork_window = "4"
+    fork_window = str(3 * BUSY_DELAY)
     attempts = 3
 
     def look_bound(self):
         """Seconds within which a frozen process that goes on takes its second look
-        and ends: the window and a poll, with a margin of three times for a slow host."""
-        return round(3 * (float(self.fork_window) + float(POLL)), 1)
+        and ends: the window and a poll, and a delay of a busy host at the end of the
+        window, at the end of the fork and at the test's own poll."""
+        return float(self.fork_window) + float(POLL) + 3 * BUSY_DELAY
 
     def first_look(self, session_id, offset):
         """Wait for the line of the first look that names the session, and return it.
@@ -1355,8 +1382,8 @@ class TestForksWhenTheLoopEnds(ForkTestCase):
             pass
 
     def too_slow(self):
-        self.skipTest(f"the host never let the test freeze the process within the window "
-                      f"of {self.fork_window} s in {self.attempts} tries")
+        self.fail(f"the test never froze the process within the window of "
+                  f"{self.fork_window} s in {self.attempts} tries; log:\n{self.log()}")
 
     def stop_in_background(self):
         stop = subprocess.Popen([ORCH, PROJECT, "stop"], env=self.base_env(),
@@ -1376,7 +1403,7 @@ class TestForksWhenTheLoopEnds(ForkTestCase):
             loop = self.loop_pid()
             stop = self.stop_in_background()
             fork = self.fork_between_the_looks(loop, old, offset, "--resume", "{}")
-            out, err = stop.communicate(timeout=60)
+            out, err = stop.communicate(timeout=LIMIT)
             self.assertEqual(stop.returncode, 0, err)
             self.assertIn("jig orch: stopped the loop", out)
             if fork:
@@ -1418,9 +1445,10 @@ class TestForksWhenTheLoopEnds(ForkTestCase):
             self.until(lambda: not self.loop_runs(), what="the end of the killed loop")
             stop = self.stop_in_background()
             fork = self.fork_between_the_looks(stop.pid, old, offset, "--resume", "{}")
-            out, err = stop.communicate(timeout=60)
+            out, err = stop.communicate(timeout=LIMIT)
             self.assertEqual(stop.returncode, 0, err)
-            self.assertIn(f"looking for forks of Claude Code session {old} for 4 s", out)
+            self.assertIn(f"looking for forks of Claude Code session {old} for "
+                          f"{self.fork_window} s", out)
             self.assertIn("jig orch: no loop runs", out)
             self.assertTrue(self.pane()["dead"])
             if fork:
@@ -1458,14 +1486,17 @@ class TestDialog(OrchTestCase):
         (self.home / "claude-dialog").write_text("", encoding="utf-8")
         began = time.monotonic()
         report = f"dialog: session {SESSION} shows no input bar"
-        self.until(lambda: report in self.tee(), seconds=10, what="the dialog report")
-        self.assertLess(time.monotonic() - began, 3 * float(POLL) + 2)
+        self.until(lambda: report in self.tee(), what="the dialog report")
+        # The polls that the rule of a dialog counts and one more, with a delay of a busy
+        # host at the redraw of the double and at the loop.
+        self.assertLess(time.monotonic() - began,
+                        (jig_tmux.DIALOG_POLLS + 1) * float(POLL) + 2 * BUSY_DELAY)
         self.assertIn(report, self.log())
         path = self.srv / "in" / PROJECT / "note.md"
         path.write_text("hello\n", encoding="utf-8")
         self.until(lambda: self.events() == [self.inbox_line(path)],
                    what="the inbox line while the dialog shows")
-        time.sleep(6 * float(POLL))
+        time.sleep(QUIET)
         self.assertFalse((self.home / "claude-answered").exists())
         self.assertEqual(self.submitted(), [])
         self.assertEqual(self.keys_sent(), [])
@@ -1536,7 +1567,7 @@ class ReportTestCase(OrchTestCase):
         Most tests need no such wait: one fetch queues the log commits oldest first, so a
         line that should not come would come before the line the test waits for.
         """
-        time.sleep(float(REPORT_POLL) + 2 * float(POLL))
+        time.sleep(float(REPORT_POLL) + QUIET)
 
 
 class TestReportLines(ReportTestCase):
@@ -1545,7 +1576,7 @@ class TestReportLines(ReportTestCase):
         # and grep finds it exactly once in the event file.
         self.start()
         self.push_log("a1", "OK: the tool and its test")
-        self.until(lambda: "report: a1 OK" in self.events(), seconds=30,
+        self.until(lambda: "report: a1 OK" in self.events(),
                    what="the report line")
         self.settle()
         found = run(["grep", "-c", "-x", "report: a1 OK", self.event_file()])
@@ -1555,7 +1586,7 @@ class TestReportLines(ReportTestCase):
         # The status is the text before the first colon, so the reason stays out of it.
         self.start()
         self.push_log("a1", "NEEDS ERIC: model is Sonnet 5.5, not Opus")
-        self.until(lambda: self.reports(), seconds=30, what="the report line")
+        self.until(lambda: self.reports(), what="the report line")
         self.assertEqual(self.reports(), ["report: a1 NEEDS ERIC"])
 
     def test_line_without_a_colon_is_the_status_and_a_missing_report_is_unreadable(self):
@@ -1565,18 +1596,18 @@ class TestReportLines(ReportTestCase):
         self.push_log("a1", "OK")
         self.push_log("a2", None)
         expected = ["report: a1 OK", "report: a2 unreadable"]
-        self.until(lambda: self.reports() == expected, seconds=30, what="the two lines")
+        self.until(lambda: self.reports() == expected, what="the two lines")
 
     def test_report_commit_of_jig_report_gives_no_line(self):
         # jig report commits the filled report as "report: <ID>"; that is not the end of
         # a unit, so only the two log commits get lines.
         self.start()
         self.push_log("a1", "OK")
-        self.until(lambda: self.reports() == ["report: a1 OK"], seconds=30,
+        self.until(lambda: self.reports() == ["report: a1 OK"],
                    what="the line for a1")
         self.push_log("a1", "OK: filled by jig report", subject="report: a1")
         self.push_log("a2", "OK")
-        self.until(lambda: "report: a2 OK" in self.reports(), seconds=30,
+        self.until(lambda: "report: a2 OK" in self.reports(),
                    what="the line for a2")
         self.assertEqual(self.reports(), ["report: a1 OK", "report: a2 OK"])
 
@@ -1585,13 +1616,13 @@ class TestReportLines(ReportTestCase):
         # lands while no loop runs is announced at the next start.
         self.start()
         self.push_log("a1", "OK")
-        self.until(lambda: self.reports() == ["report: a1 OK"], seconds=30,
+        self.until(lambda: self.reports() == ["report: a1 OK"],
                    what="the line for a1")
         self.assertEqual(self.orch("stop").returncode, 0, self.log())
         self.until(lambda: not self.alive(), what="the end of the session")
         self.push_log("a2", "OK")
         self.start()
-        self.until(lambda: "report: a2 OK" in self.reports(), seconds=30,
+        self.until(lambda: "report: a2 OK" in self.reports(),
                    what="the line for a2")
         self.assertEqual(self.reports(), ["report: a1 OK", "report: a2 OK"])
 
@@ -1601,7 +1632,7 @@ class TestReportLines(ReportTestCase):
         old = self.push_log("a1", "OK", when=self.an_hour_ago())
         self.start()
         new = self.push_log("a2", "OK")
-        self.until(lambda: "report: a2 OK" in self.reports(), seconds=30,
+        self.until(lambda: "report: a2 OK" in self.reports(),
                    what="the line for a2")
         self.assertEqual(self.reports(), ["report: a2 OK"])
         # The loop writes the record after it appends the line, so wait for it too.
@@ -1618,7 +1649,7 @@ class TestReportLines(ReportTestCase):
         failing.write_text("", encoding="utf-8")
         self.start()
         failure = f"cannot fetch {BRANCH} from origin"
-        self.until(lambda: failure in self.log(), seconds=30, what="the fetch failure")
+        self.until(lambda: failure in self.log(), what="the fetch failure")
         self.push_log("a2", "OK")
         time.sleep(3 * float(REPORT_POLL))
         self.assertEqual(self.log().count(failure), 1, self.log())
@@ -1626,7 +1657,7 @@ class TestReportLines(ReportTestCase):
         self.assertIn(failure, self.tee())
         self.assertFalse(self.record.exists())
         failing.unlink()
-        self.until(lambda: "report: a2 OK" in self.reports(), seconds=30,
+        self.until(lambda: "report: a2 OK" in self.reports(),
                    what="the line for a2")
         self.assertEqual(self.reports(), ["report: a2 OK"])
         self.assertIn("works again", self.log())
@@ -1636,10 +1667,10 @@ class TestReportLines(ReportTestCase):
         # into the event file, and nothing answers the dialog.
         self.start()
         (self.home / "claude-dialog").write_text("", encoding="utf-8")
-        self.until(lambda: "dialog: session" in self.tee(), seconds=10,
+        self.until(lambda: "dialog: session" in self.tee(),
                    what="the dialog report")
         self.push_log("a1", "OK")
-        self.until(lambda: self.reports() == ["report: a1 OK"], seconds=30,
+        self.until(lambda: self.reports() == ["report: a1 OK"],
                    what="the report line while the dialog shows")
         self.assertFalse((self.home / "claude-answered").exists())
         self.assertEqual(self.keys_sent(), [])
@@ -1679,12 +1710,12 @@ class TestBranchMove(ReportTestCase):
         self.push_log("a1", "OK", when=self.an_hour_ago())
         self.start()
         self.push_log("a2", "OK")
-        self.until(lambda: self.reports() == ["report: a2 OK"], seconds=30,
+        self.until(lambda: self.reports() == ["report: a2 OK"],
                    what="the line for a2")
         self.push_new_line("b1", when=self.an_hour_ago())
         new = self.push_new_line("b2")
         self.move_conf()
-        self.until(lambda: "report: b2 OK" in self.reports(), seconds=30,
+        self.until(lambda: "report: b2 OK" in self.reports(),
                    what="the line for b2 on the new line")
         self.settle()
         self.assertEqual(self.reports(), ["report: a2 OK", "report: b2 OK"])
@@ -1744,7 +1775,7 @@ class TestEventOrder(ReportTestCase):
         (self.srv / "out" / PROJECT / "b1.txt").write_text("exit 0\n", encoding="utf-8")
         self.until(lambda: self.events()[-1:] == ["readback: b1"], what="the readback line")
         self.push_log("a1", "OK: done")
-        self.until(lambda: self.events()[-1:] == ["report: a1 OK"], seconds=30,
+        self.until(lambda: self.events()[-1:] == ["report: a1 OK"],
                    what="the report line")
         self.settle()
         self.assertEqual(self.orch("stop").returncode, 0, self.log())
@@ -1766,7 +1797,7 @@ class TestReportFetch(ReportTestCase):
         before = self.refs()
         self.start()
         commit = self.push_log("a1", "OK")
-        self.until(lambda: "report: a1 OK" in self.reports(), seconds=30,
+        self.until(lambda: "report: a1 OK" in self.reports(),
                    what="the report line")
         self.assertEqual(self.watched(), commit)
         self.assertEqual(self.refs(), before)
@@ -1787,7 +1818,7 @@ class TestReportFetch(ReportTestCase):
                 failures.append(result.stderr)
             if commit is None and time.monotonic() - began > float(REPORT_POLL):
                 commit = self.push_log("a1", "OK")
-        self.until(lambda: "report: a1 OK" in self.reports(), seconds=30,
+        self.until(lambda: "report: a1 OK" in self.reports(),
                    what="the report line")
         self.assertEqual(failures, [], f"{len(failures)} of {count} plain fetches failed")
         self.assertEqual(self.reports(), ["report: a1 OK"])
@@ -1795,19 +1826,22 @@ class TestReportFetch(ReportTestCase):
 
     def test_stalled_fetch_does_not_stop_an_inbox_line(self):
         # The fetch hangs. An inbox line still goes out while it hangs, and the loop ends
-        # the fetch at its cap, which is the report poll here, and logs that once.
-        self.report_poll = "3"
+        # the fetch at its cap, which is the report poll here, and logs that once. The
+        # cap is longer than the inbox line can take on a busy host, a delay at each of
+        # the two polls that see the file hold still and at the test's own poll, so the
+        # line comes first even under load.
+        self.report_poll = str(4 * BUSY_DELAY)
         self.script("git", GIT_DOUBLE.replace("@GIT@", shutil.which("git")))
         (self.home / "fetch-stalls").write_text("", encoding="utf-8")
         self.start()
         path = self.srv / "in" / PROJECT / "note.md"
         path.write_text("hello\n", encoding="utf-8")
         line = self.inbox_line(path)
-        timeout = "no answer within 3 s"
-        self.until(lambda: line in self.events(), seconds=30, what="the inbox line")
+        timeout = f"no answer within {self.report_poll} s"
+        self.until(lambda: line in self.events(), what="the inbox line")
         self.assertNotIn(timeout, self.log(), "the line came only after the fetch ended")
-        self.until(lambda: timeout in self.log(), seconds=30, what="the end of the fetch")
-        time.sleep(float(self.report_poll) + 4 * float(POLL))
+        self.until(lambda: timeout in self.log(), what="the end of the fetch")
+        time.sleep(float(self.report_poll) + QUIET)
         self.assertEqual(self.log().count(timeout), 1, self.log())
 
 
@@ -1830,6 +1864,22 @@ def start_watcher(test, env):
 
     test.addCleanup(end)
     return watcher
+
+
+def follows(watcher):
+    """Say whether the follow read sleeps between two looks at the event file.
+
+    The watcher sleeps only in that loop, after its first look, so a test that waits
+    for this knows that the watcher has read the file as it is, or found it missing,
+    and has its stop signals in place. A line written after that is new to it. A fixed
+    wait would not tell this on a busy host, which can hold back the start of the
+    watcher for seconds.
+    """
+    try:
+        with open(f"/proc/{watcher.pid}/wchan", encoding="utf-8") as stream:
+            return "nanosleep" in stream.read()
+    except OSError:
+        return False
 
 
 def read_line(stream, seconds):
@@ -1874,7 +1924,8 @@ class TestWatcher(TempTestCase):
         return start_watcher(self, self.env())
 
     def first_lines(self, watcher, count):
-        return [read_line(watcher.stdout, 5).decode().rstrip("\n") for _ in range(count)]
+        return [read_line(watcher.stdout, LIMIT).decode().rstrip("\n")
+                for _ in range(count)]
 
     def test_once_read_gives_the_events_of_the_session_before_the_newest(self):
         # With two start lines and more, the lines between the last two; with one, the
@@ -1896,7 +1947,7 @@ class TestWatcher(TempTestCase):
                    "inbox: two")
         watcher = self.follow()
         self.assertEqual(self.first_lines(watcher, 2), ["report: a1 OK", "inbox: two"])
-        self.assertEqual(read_line(watcher.stdout, 1), b"")
+        self.assertEqual(read_line(watcher.stdout, QUIET), b"")
 
     def test_follow_read_with_one_start_line_and_with_none(self):
         # One start line: the lines after it. No start line: every line from the top.
@@ -1911,13 +1962,15 @@ class TestWatcher(TempTestCase):
         # out within a few seconds while the watcher still runs.
         self.write("start s1")
         watcher = self.follow()
-        time.sleep(0.5)
+        self.assertTrue(wait_for(lambda: follows(watcher)), "the watcher never followed")
         for line in ("report: a1 OK", "start s2", "inbox: one"):
             with open(self.path, "a", encoding="utf-8") as stream:
                 stream.write(f"{line}\n")
             began = time.monotonic()
-            self.assertEqual(read_line(watcher.stdout, 5), f"{line}\n".encode())
-            self.assertLess(time.monotonic() - began, 5)
+            self.assertEqual(read_line(watcher.stdout, LIMIT), f"{line}\n".encode())
+            # A poll of the follow read, a fraction of a second, with a delay of a busy
+            # host at that poll and at the test's read.
+            self.assertLess(time.monotonic() - began, 1 + 2 * BUSY_DELAY)
         self.assertIsNone(watcher.poll(), "the watcher ended")
 
     def test_follow_read_waits_for_a_missing_file(self):
@@ -1925,7 +1978,8 @@ class TestWatcher(TempTestCase):
         # keeps running. Once the loop writes the file, each of its lines is new and
         # comes out, the start line too.
         watcher = self.follow()
-        self.assertEqual(read_line(watcher.stdout, 1), b"")
+        self.assertTrue(wait_for(lambda: follows(watcher)), "the watcher never followed")
+        self.assertEqual(read_line(watcher.stdout, QUIET), b"")
         self.assertIsNone(watcher.poll(), "the watcher ended")
         self.write("start s1", "reminder: one")
         self.assertEqual(self.first_lines(watcher, 2), ["start s1", "reminder: one"])
@@ -1938,41 +1992,37 @@ class TestWatcher(TempTestCase):
         with open(self.path, "a", encoding="utf-8") as stream:
             stream.write("report: a1")
             stream.flush()
-            self.assertEqual(read_line(watcher.stdout, 1), b"")
+            self.assertEqual(read_line(watcher.stdout, QUIET), b"")
             stream.write(" OK\n")
-        self.assertEqual(read_line(watcher.stdout, 5), b"report: a1 OK\n")
+        self.assertEqual(read_line(watcher.stdout, LIMIT), b"report: a1 OK\n")
 
     def test_stop_signal_ends_the_follow_read_with_no_error(self):
         self.write("start s1")
         watcher = self.follow()
-        time.sleep(0.5)
+        self.assertTrue(wait_for(lambda: follows(watcher)), "the watcher never followed")
         watcher.terminate()
-        self.assertEqual(watcher.wait(timeout=5), 0)
+        self.assertEqual(watcher.wait(timeout=LIMIT), 0)
         self.assertEqual(watcher.stderr.read(), b"")
 
-
-# How long a test waits for a process it started before it gives up. A runner that
-# stalls for a few seconds must not fail a test; a passing run never waits this long.
-SLOW_RUNNER_SECONDS = 30
 
 # Stands in for jig wait as the child of events --next, one file of each kind for each
 # unit ID, its second argument. It notes its arguments, prints two lines, and notes its
 # pid only after them, so that a test that has read the pid knows the lines are out.
 # Then it exits with the code in wait-exit-<ID> in HOME once that file exists, which a
-# test can write at the moment it wants, or after a minute, so that a child that a
-# failed test leaves behind still ends.
+# test can write at the moment it wants, or after the time limit of a test, so that a
+# child that a failed test leaves behind still ends.
 # Stands in for a running jig batch: its name in the arguments of the process is what
 # makes it one. It only sleeps, and a test ends it when the batch should end.
 BATCH_DOUBLE = "#!/usr/bin/env python3\nimport time\ntime.sleep(600)\n"
 
-WAIT_DOUBLE = """#!/bin/bash
+WAIT_DOUBLE = f"""#!/bin/bash
 echo "$@" > "$HOME/wait-args-$2"
 echo "jig wait: watching $2"
 echo "$2 runs past three times its expected minutes"
 echo $$ > "$HOME/wait-pid-$2"
-for _ in $(seq 600); do
+for _ in $(seq {round(LIMIT / support.POLL)}); do
     if [ -e "$HOME/wait-exit-$2" ]; then exit "$(cat "$HOME/wait-exit-$2")"; fi
-    sleep 0.1
+    sleep {support.POLL}
 done
 """
 
@@ -2015,7 +2065,7 @@ class TestNextEvent(TempTestCase):
 
     def finished(self, watcher):
         """Wait for the watcher to exit 0 and return the lines it printed."""
-        self.assertEqual(watcher.wait(timeout=SLOW_RUNNER_SECONDS), 0,
+        self.assertEqual(watcher.wait(timeout=LIMIT), 0,
                          watcher.stderr.read())
         return watcher.stdout.read().decode().splitlines()
 
@@ -2027,11 +2077,9 @@ class TestNextEvent(TempTestCase):
         read a file that is not there yet. The bound only stops a test that would
         otherwise hang.
         """
-        deadline = time.monotonic() + SLOW_RUNNER_SECONDS
-        while not (value := test()):
-            if time.monotonic() >= deadline:
-                self.fail(f"{what} did not come within {SLOW_RUNNER_SECONDS} s")
-            time.sleep(0.02)
+        value = wait_for(test)
+        if not value:
+            self.fail(f"{what} did not come within {LIMIT} s")
         return value
 
     def mark_is(self, text):
@@ -2062,7 +2110,7 @@ class TestNextEvent(TempTestCase):
         self.until(gone, "the end of the fixture wait")
 
     def assert_still_waiting(self, watcher):
-        time.sleep(0.6)
+        time.sleep(QUIET)
         self.assertIsNone(watcher.poll(), "the watcher ended")
 
     def assert_gone(self, pid):
@@ -2149,7 +2197,7 @@ class TestNextEvent(TempTestCase):
                 result = subprocess.run(
                     [str(ORCH), PROJECT, "events", "--next", "u1", word],
                     env=self.env(JIG_ORCH_WAIT=str(self.wait)), capture_output=True,
-                    timeout=SLOW_RUNNER_SECONDS, check=False)
+                    timeout=COMMAND_LIMIT, check=False)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertEqual(result.stdout, b"")
         self.assertEqual(sorted(path.name for path in self.home.glob("wait-*")), [])
@@ -2370,7 +2418,7 @@ class TestWatcherOfAnEndedSession(OrchTestCase):
             stream.write("inbox: ready\n")
         self.until(lambda: "inbox: ready" in self.screen("fixture"), what="the first line")
         self.tmux("kill-session", "-t", "=fixture")
-        self.until(lambda: not running(pid), seconds=5, what="the end of the watcher")
+        self.until(lambda: not running(pid), what="the end of the watcher")
 
 
 def end_watcher(pid):
@@ -2515,7 +2563,7 @@ class TestHourly(HourlyChecks, OrchTestCase):
 class TestHourlyOrigin(HourlyChecks, ReportTestCase):
     def wait_for_fetch(self, commit=None):
         self.until(lambda: self.watched() == commit if commit else self.watched(),
-                   seconds=30, what="the loop's fetch")
+                   what="the loop's fetch")
 
     def test_pushed_commit_that_changes_only_the_update_log_is_no_change(self):
         # The orchestrator pushes its update log alone. Once the loop has fetched it,
@@ -2542,7 +2590,7 @@ class TestHourlyOrigin(HourlyChecks, ReportTestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("a new rule\n", encoding="utf-8")
         self.push("spec: a new rule")
-        self.until(lambda: any(CHANGED in tick for tick in self.ticks()), seconds=30,
+        self.until(lambda: any(CHANGED in tick for tick in self.ticks()),
                    what="the tick that finds the change")
         self.stop_loop()
         self.assertEqual(self.hourly_lines(), [])
@@ -2558,7 +2606,7 @@ class TestHourlyOrigin(HourlyChecks, ReportTestCase):
         self.push("status: a1 start")
         self.start()
         self.until(lambda: " idle: waits for unit a1 since " in self.read(self.updates()),
-                   seconds=30, what="an idle line that names a1")
+                   what="an idle line that names a1")
         self.assertEqual(self.hourly_lines(), [])
 
 

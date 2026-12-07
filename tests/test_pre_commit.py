@@ -15,7 +15,8 @@ import time
 import unittest
 
 from tests import clone_cases
-from tests.support import ROOT, SteppedClock, TempTestCase, group_members, run
+from tests.support import (COMMAND_LIMIT, LIMIT, POLL, ROOT, SHORT_CAP, SteppedClock,
+                           TempTestCase, group_members, run, wait_for)
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -38,6 +39,12 @@ ACCOUNT = pwd.getpwuid(os.getuid()).pw_name
 HOLDER = "other\tab12\tbuild\tsomeone\t-\t1\n"
 # A check that keeps running until it is stopped, and says where its group is.
 LONG = "echo $$ > sh.pid; sleep 30 & echo $! > child.pid; wait"
+# A slot held for longer than any test runs, so that a hook that waited for it would
+# reach the time limit of the test first.
+HELD_FOR_GOOD = COMMAND_LIMIT
+# A poll of the slots long enough beside the start of the hook that three of them show
+# in the hook's run time.
+SLOW_SLOT_POLL = 4 * POLL
 
 
 class PreCommitCase(TempTestCase):
@@ -192,9 +199,11 @@ class HookFreezeTest(TempTestCase):
             self.addCleanup(signal.signal, signum, signal.getsignal(signum))
         module.TICK_SECONDS = 0.02
         # The first read starts the count, so the second is the first step: 31 s, and
-        # every other step is 0. The check ends once the jump has been read.
+        # every other step is 0. The check ends once the jump has been read, or after
+        # the time limit of a test if it never is.
         module.clock = SteppedClock(0.0, 2, 31.0, self.mark)
-        command = f"while [ ! -e {shlex.quote(str(self.mark))} ]; do sleep 0.01; done"
+        command = (f"i=0; while [ ! -e {shlex.quote(str(self.mark))} ] "
+                   f"&& [ $i -lt {round(LIMIT / POLL)} ]; do sleep {POLL}; i=$((i+1)); done")
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
             code = module.run_check(command, self.tmp, dict(os.environ), 10)
@@ -227,7 +236,7 @@ class PreCommitHeavyTest(PreCommitCase):
     def env(self, **extra):
         if self.srv_dir is not None:
             extra.update(JIG_SRV=str(self.srv_dir), JIG_HEAVY_DIR=str(self.heavy))
-            extra.setdefault("JIG_HEAVY_POLL", "0.1")
+            extra.setdefault("JIG_HEAVY_POLL", str(POLL))
         return super().env(**extra)
 
     def hold(self, seconds):
@@ -269,11 +278,8 @@ class PreCommitHeavyTest(PreCommitCase):
         return self.said_file.read_text(encoding="utf-8")
 
     def wait_until(self, ready, what):
-        for _ in range(200):
-            if ready():
-                return
-            time.sleep(0.05)
-        self.fail(f"{what} did not happen; the hook said: {self.said()!r}")
+        if not wait_for(ready):
+            self.fail(f"{what} did not happen; the hook said: {self.said()!r}")
 
     def assert_slot_free(self):
         descriptor = jig_checks.try_slot(self.heavy / "1")
@@ -290,7 +296,7 @@ class PreCommitHeavyTest(PreCommitCase):
         self.wait_until(lambda: child.exists() and child.read_text().strip(), "the check")
         group = int((self.dev / "sh.pid").read_text(encoding="utf-8"))
         hook.send_signal(signal.SIGTERM)
-        self.assertEqual(hook.wait(timeout=20), 143, self.said())
+        self.assertEqual(hook.wait(timeout=LIMIT), 143, self.said())
         self.assertEqual(group_members(group), [])
         self.assertIn("stopped by SIGTERM; the commit is refused", self.said())
         self.assert_slot_free()
@@ -300,11 +306,11 @@ class PreCommitHeavyTest(PreCommitCase):
         # ends the hook with 143; the check never ran, and the holder's line is still in
         # the slot, so the hook never took it.
         self.write_rows(("terms", "echo ran > ran.txt", "implementer", "60", "heavy"))
-        release = self.hold(30)
+        release = self.hold(HELD_FOR_GOOD)
         hook = self.start()
         self.wait_until(lambda: "every heavy slot is held" in self.said(), "the wait")
         hook.send_signal(signal.SIGTERM)
-        self.assertEqual(hook.wait(timeout=20), 143, self.said())
+        self.assertEqual(hook.wait(timeout=LIMIT), 143, self.said())
         self.assertIn("stopped by SIGTERM; the commit is refused", self.said())
         self.assertFalse((self.dev / "ran.txt").exists())
         release()
@@ -314,29 +320,30 @@ class PreCommitHeavyTest(PreCommitCase):
     def test_a_heavy_term_check_inside_a_heavy_row_runs_while_the_slot_is_held(self):
         # The variable says that the process tree around the hook already holds a slot,
         # as for a commit made by the command of a heavy row: the hook does not wait for
-        # the slot that its own tree holds, and says nothing about slots.
+        # the slot that its own tree holds, and says nothing about slots. The slot stays
+        # held for longer than the test runs, so a hook that waited for it would reach
+        # the time limit of the test.
         self.write_rows(("terms", "echo ran > ran.txt", "implementer", "60", "heavy"))
-        self.hold(5)
-        began = time.monotonic()
+        self.hold(HELD_FOR_GOOD)
         hook = self.start(JIG_HEAVY_SLOT="1")
-        self.assertEqual(hook.wait(timeout=20), 0, self.said())
-        self.assertLess(time.monotonic() - began, 3)
+        self.assertEqual(hook.wait(timeout=LIMIT), 0, self.said())
         self.assertTrue((self.dev / "ran.txt").exists())
         self.assertNotIn("slot", self.said())
 
     @unittest.skipIf(os.geteuid() == 0, "root opens a file of any mode")
     def test_a_slot_file_that_cannot_be_opened_is_refused_after_three_more_polls(self):
         # The slot file allows no one to open it, as one of another account without
-        # group write would. The hook tries again at each of the next three polls of
-        # 0.2 s, then refuses the commit with a line that names the file and its owner.
+        # group write would. The hook tries again at each of the next three polls, then
+        # refuses the commit with a line that names the file and its owner. A busy host
+        # can only make the three polls take longer.
         path = self.heavy / "1"
         path.write_text("", encoding="utf-8")
         path.chmod(0)
         self.write_rows(("terms", "echo ran > ran.txt", "implementer", "60", "heavy"))
         began = time.monotonic()
-        hook = self.start(JIG_HEAVY_POLL="0.2")
-        self.assertEqual(hook.wait(timeout=20), 1, self.said())
-        self.assertGreaterEqual(time.monotonic() - began, 0.6)
+        hook = self.start(JIG_HEAVY_POLL=str(SLOW_SLOT_POLL))
+        self.assertEqual(hook.wait(timeout=LIMIT), 1, self.said())
+        self.assertGreaterEqual(time.monotonic() - began, 3 * SLOW_SLOT_POLL)
         self.assertIn(f"cannot open {path}, a file of {ACCOUNT}, after 3 more tries; "
                       "the commit is refused", self.said())
         self.assertFalse((self.dev / "ran.txt").exists())
@@ -348,7 +355,7 @@ class PreCommitHeavyTest(PreCommitCase):
             with self.subTest(value):
                 conf.write_text(f"HEAVY_SLOTS={value}\n", encoding="utf-8")
                 hook = self.start()
-                self.assertEqual(hook.wait(timeout=20), 1, self.said())
+                self.assertEqual(hook.wait(timeout=LIMIT), 1, self.said())
                 self.assertIn(f"{conf}: HEAVY_SLOTS='{value}' is not a whole number of 1 "
                               "or more; the commit is refused", self.said())
                 self.assertFalse((self.dev / "ran.txt").exists())
@@ -362,35 +369,49 @@ class PreCommitHeavyTest(PreCommitCase):
         conf.chmod(0)
         self.write_rows(("terms", "echo ran > ran.txt", "implementer", "60", "heavy"))
         hook = self.start()
-        self.assertEqual(hook.wait(timeout=20), 1, self.said())
+        self.assertEqual(hook.wait(timeout=LIMIT), 1, self.said())
         self.assertIn(f"cannot read {conf}", self.said())
         self.assertFalse((self.dev / "ran.txt").exists())
         self.write_rows(("terms", "echo ran > ran.txt", "implementer", "60", "light"))
         hook = self.start()
-        self.assertEqual(hook.wait(timeout=20), 0, self.said())
+        self.assertEqual(hook.wait(timeout=LIMIT), 0, self.said())
         self.assertTrue((self.dev / "ran.txt").exists())
 
     def test_a_heavy_term_check_waits_for_the_slot_and_its_cap_counts_after(self):
-        # The slot is held for about 1.5 s and the row's cap is one second: the hook
-        # says whom it waits for, takes the slot, and the commit goes through. The slot
-        # then holds the hook's line: the project from the -dev clone's name, no unit
-        # outside tmux, and the row.
-        self.write_rows(("terms", "sleep 0.2", "implementer", "1", "heavy"))
+        # The slot is let go a second after the row's cap would have passed, counted
+        # from when the hook says whom it waits for: the hook takes the slot, and the
+        # commit goes through. The slot then holds the hook's line: the project from the
+        # -dev clone's name, no unit outside tmux, and the row. The commit runs in the
+        # background, with what it says in a file, so that the slot is let go only after
+        # the hook waits; a slot let go at a fixed time could be free before a slow
+        # start of the hook on a busy host.
+        self.write_rows(("terms", "sleep 0.2", "implementer", str(SHORT_CAP), "heavy"))
         self.install()
-        self.hold(1.5)
-        result = self.commit()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        release = self.hold(HELD_FOR_GOOD)
+        self.git("add", "-A")
+        self.said_file = self.tmp / "commit.err"
+        with open(self.said_file, "w", encoding="utf-8") as stream:
+            commit = subprocess.Popen(
+                ["git", "-C", self.product, "commit", "-q", "-m", "Change the notes"],
+                env=self.env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=stream)
+        self.addCleanup(self.end, commit)
+        self.wait_until(lambda: "every heavy slot is held" in self.said(), "the wait")
+        timer = threading.Timer(SHORT_CAP + 1, release)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        self.assertEqual(commit.wait(timeout=LIMIT), 0, self.said())
         self.assertEqual(self.commits(), 1)
         self.assertIn("every heavy slot is held, waiting: slot 1: project other, unit ab12, "
-                      "row build", result.stderr)
-        self.assertRegex(result.stderr, r"took heavy slot 1 after [0-9]+ s")
+                      "row build", self.said())
+        self.assertRegex(self.said(), r"took heavy slot 1 after [0-9]+ s")
         fields = (self.heavy / "1").read_text(encoding="utf-8").split("\t")
         self.assertEqual(fields[:3], ["demo", "-", "terms"])
 
     def test_a_light_term_check_does_not_wait_for_a_held_slot(self):
         # The test holds the slot for longer than the test runs; a row light by its
         # fifth field, or with four fields, commits at once.
-        self.hold(30)
+        self.hold(HELD_FOR_GOOD)
         for weight in ("light", None):
             with self.subTest(weight=weight):
                 row = ("terms", "true", "implementer", "60")

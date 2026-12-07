@@ -21,13 +21,21 @@ import time
 import unittest
 from unittest import mock
 
-from tests.support import ROOT, run
+from tests.support import BUSY_DELAY, LIMIT, POLL, ROOT, run, wait_for
 from tests.units_support import NORMAL_SCREEN, UnitsTestCase
+
+# The close delay that the tests of the close set, in whole seconds: short, so that the
+# tests stay quick. A busy host can only make a close come later, never sooner, and the
+# tests check only that it does not come sooner.
+CLOSE_DELAY = BUSY_DELAY
 
 # One script for the four doubles; the file name says which tool it stands for. Each
 # call appends "<tool> <ID>" to calls. The exit code comes from codes/<tool>-<ID>, one
 # code per call, 0 when the list is used up; a wait first sleeps the seconds that
-# sleep/wait-<ID> gives for that call. A wait that lands the report also commits
+# sleep/wait-<ID> gives for that call, and then, when until/wait-<ID> exists, waits
+# until the file named on its first line holds the text of its second line, for at most
+# the time limit of a test. A test that needs a unit to run on while something else
+# happens waits for that event, so that a busy host cannot let the unit end first. A wait that lands the report also commits
 # findings-<ID>, when it exists, as impl/log/<ID>-findings.md, the file that a pre-check
 # or review session writes. A start writes the hold file when hold-at-start-<ID> exists,
 # and the report of a unit does so after its commit when hold-after-<ID> exists: by then
@@ -114,6 +122,13 @@ else:
             sys.exit(143)
         signal.signal(signal.SIGTERM, ended)
         time.sleep(float(take(f"sleep/wait-{unit}", "0")))
+        awaited = fake / "until" / f"wait-{unit}"
+        if awaited.exists():
+            path, text = awaited.read_text().split("\\n")[:2]
+            deadline = time.monotonic() + @LIMIT@
+            while time.monotonic() < deadline and not (
+                    os.path.exists(path) and text in pathlib.Path(path).read_text()):
+                time.sleep(@POLL@)
     code = int(take(f"codes/{tool}-{unit}", "0"))
     if tool == "start" and code == 0:
         commit(f"status: {unit} start", append="start started")
@@ -174,13 +189,14 @@ class BatchCase(UnitsTestCase):
         (self.tree / "libexec").mkdir(parents=True)
         (self.tree / "lib").symlink_to(ROOT / "lib")
         shutil.copy(ROOT / "libexec" / "jig-batch", self.tree / "libexec" / "jig-batch")
-        double = DOUBLE.replace("@REAL_CLOSE@", str(ROOT / "libexec" / "jig-close"))
+        double = DOUBLE.replace("@REAL_CLOSE@", str(ROOT / "libexec" / "jig-close")) \
+            .replace("@LIMIT@", str(LIMIT)).replace("@POLL@", str(POLL))
         for name in ("start", "wait", "report", "close"):
             path = self.tree / "libexec" / f"jig-{name}"
             path.write_text(double, encoding="utf-8")
             path.chmod(0o755)
         self.script("jig", INSTALLED_JIG)
-        for name in ("codes", "sleep"):
+        for name in ("codes", "sleep", "until"):
             (self.fake / name).mkdir()
         self.hold_dir = self.tmp / "hold"
         self.hold_dir.mkdir()
@@ -200,6 +216,14 @@ class BatchCase(UnitsTestCase):
 
     def control(self, name, text):
         (self.fake / name).write_text(text, encoding="utf-8")
+
+    def wait_until(self, unit, path, text):
+        """Make the wait of the unit run on until the file holds the text."""
+        self.control(f"until/wait-{unit}", f"{path}\n{text}\n")
+
+    def wait_until_called(self, unit, call):
+        """Make the wait of the unit run on until the batch has made the call."""
+        self.wait_until(unit, self.fake / "calls", call)
 
     def batch(self, *rows, delay="0", **extra):
         path = self.tmp / "batch.tsv"
@@ -418,16 +442,17 @@ class BatchCloseTest(BatchCase):
 
     def test_a_stopped_batch_closes_its_reporting_worker_after_the_delay_then_exits(self):
         # The only unit reports NEEDS ERIC, which stops the batch at once. Its worker is
-        # still closed, but only once the delay of 2 seconds has passed since the
-        # report, and the close is the last thing the batch does. The output gives
-        # whole seconds, so two lines 2 seconds apart differ by at least 2.
+        # still closed, but only once the close delay has passed since the report, and
+        # the close is the last thing the batch does. The output gives whole seconds,
+        # so two lines that many seconds apart differ by at least that many.
         self.control("status-u1", "NEEDS_ERIC:_a_choice")
-        result = self.batch(self.row("u1"), delay="2")
+        result = self.batch(self.row("u1"), delay=str(CLOSE_DELAY))
         self.assert_stopped(result, 3, "u1: NEEDS ERIC")
         self.assertEqual(self.calls(), self.one_unit("u1"))
         reported = said_at(result.stdout, "report u1: ")
         closed = said_at(result.stdout, "closed u1 in implementer")
-        self.assertGreaterEqual((closed - reported).total_seconds(), 2, result.stdout)
+        self.assertGreaterEqual((closed - reported).total_seconds(), CLOSE_DELAY,
+                                result.stdout)
         lines = result.stdout.splitlines()
         stop = next(index for index, line in enumerate(lines) if " stop: " in line)
         self.assertLess(stop, lines.index(next(line for line in lines
@@ -435,16 +460,18 @@ class BatchCloseTest(BatchCase):
 
     def test_a_worker_with_no_next_start_in_its_account_is_closed_after_the_delay(self):
         # u1 runs as specwriter, u2 as implementer, so no start follows u1 in its
-        # account. While the batch waits on u2, u1's worker is closed 2 seconds after
-        # its report, before u2 reports. The wait on u2 is ended at the report of u1
-        # and again at the close, and only its third wait sees the report.
-        self.control("sleep/wait-u2", "60 60 0")
+        # account. While the batch waits on u2, u1's worker is closed the close delay
+        # after its report, before u2 reports. The wait on u2 is ended at the report of
+        # u1 and again at the close, and only its third wait sees the report. The first
+        # two waits would each sleep for the time limit of a test.
+        self.control("sleep/wait-u2", f"{LIMIT} {LIMIT} 0")
         result = self.batch(self.row("u1", account="specwriter", role="spec"),
-                            self.row("u2"), delay="2")
+                            self.row("u2"), delay=str(CLOSE_DELAY))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         reported = said_at(result.stdout, "report u1: ")
         closed = said_at(result.stdout, "closed u1 in specwriter")
-        self.assertGreaterEqual((closed - reported).total_seconds(), 2, result.stdout)
+        self.assertGreaterEqual((closed - reported).total_seconds(), CLOSE_DELAY,
+                                result.stdout)
         self.assertLess(self.calls().index("close u1"), self.calls().index("report u2"))
 
     def test_the_delay_is_60_seconds_by_default_and_a_whole_number(self):
@@ -467,27 +494,27 @@ class BatchCloseTest(BatchCase):
         # right before the second start in the same account; the last one is closed
         # when its delay has passed, before the batch exits.
         began = time.monotonic()
-        result = self.batch(self.row("u1"), self.row("u2"), delay="2")
+        result = self.batch(self.row("u1"), self.row("u2"), delay=str(CLOSE_DELAY))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.calls(), self.one_unit("u1") + self.one_unit("u2"))
-        self.assertGreaterEqual(time.monotonic() - began, 2)
+        self.assertGreaterEqual(time.monotonic() - began, CLOSE_DELAY)
 
     def test_a_close_in_another_account_ends_jig_wait_and_starts_it_again(self):
         # The first unit runs as specwriter, the second as implementer, and the second
         # depends on the first, so it starts after the first report. The first's
         # close falls due during the second's wait: that wait is ended, the close
-        # runs, and a new wait sees the report. The first wait would have slept 60 s, so
-        # a batch that ends well within that cannot have waited it out; the cap of 30 s
-        # leaves room for a loaded host and is reached only when the wait is not ended.
-        self.control("sleep/wait-u2", "60 0")
+        # runs, and a new wait sees the report. The first wait would sleep for the time
+        # limit of a test, so a batch that ends within that limit cannot have waited it
+        # out.
+        self.control("sleep/wait-u2", f"{LIMIT} 0")
         began = time.monotonic()
         result = self.batch(self.row("u1", account="specwriter", role="spec"),
-                            self.row("u2", depends="u1"), delay="1")
+                            self.row("u2", depends="u1"), delay=str(CLOSE_DELAY))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.calls(), ["start u1", "wait u1", "report u1",
                                         "start u2", "wait u2", "ended wait u2", "close u1",
                                         "wait u2", "report u2", "close u2"])
-        self.assertLess(time.monotonic() - began, 30)
+        self.assertLess(time.monotonic() - began, LIMIT)
         self.assertIn("ended jig wait on u2 for a close that fell due", result.stdout)
         start_u2 = self.start_lines()[1]
         self.assertIn("role=impl", start_u2)
@@ -527,10 +554,10 @@ class BatchAtOnceTest(BatchCase):
         return process.pid
 
     def test_a_spec_row_and_an_implementer_row_with_no_dependency_start_at_once(self):
-        # Each wait takes 2 seconds, so a batch that ran one row at a time would report
-        # the spec row before it starts the implementer row.
-        self.control("sleep/wait-s1", "2")
-        self.control("sleep/wait-u1", "2")
+        # The spec row's wait runs on until the implementer row has started, so a batch
+        # that ran one row at a time would report the spec row before it starts the
+        # implementer row.
+        self.wait_until_called("s1", "start u1")
         result = self.batch(self.spec_row("s1"), self.row("u1"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = self.calls()
@@ -539,8 +566,8 @@ class BatchAtOnceTest(BatchCase):
         self.assertEqual(self.tools_called(), set(self.one_unit("s1") + self.one_unit("u1")))
 
     def test_an_implementer_row_that_depends_on_a_spec_row_starts_after_its_report(self):
-        # u1 names s1; u2 names nothing and starts with s1.
-        self.control("sleep/wait-s1", "1")
+        # u1 names s1; u2 names nothing and starts with s1, while s1 runs on.
+        self.wait_until_called("s1", "start u2")
         result = self.batch(self.spec_row("s1"), self.row("u1", depends="s1"), self.row("u2"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = self.calls()
@@ -550,7 +577,7 @@ class BatchAtOnceTest(BatchCase):
     def test_two_ready_implementer_rows_never_run_at_once_and_the_first_starts_first(self):
         # u1 and u2 are both ready from the start, in one account: u2 starts only after
         # u1 reported and its worker was closed, while the spec row ran beside u1.
-        self.control("sleep/wait-s1", "1")
+        self.wait_until_called("s1", "start u2")
         result = self.batch(self.spec_row("s1"), self.row("u1"), self.row("u2"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = self.calls()
@@ -573,9 +600,10 @@ class BatchAtOnceTest(BatchCase):
     def test_a_hold_while_two_rows_run_starts_no_row_and_waits_for_both_reports(self):
         # The hold comes at the start of u1, while s1 runs too; u2 waits for the
         # account of u1. No row starts after the hold, both running rows report and
-        # are closed, one line stopping: names both, and the batch exits 5.
-        self.control("sleep/wait-s1", "2")
-        self.control("sleep/wait-u1", "2")
+        # are closed, one line stopping: names both, and the batch exits 5. Both waits
+        # run on until that line is written, so neither row can report before it.
+        for unit in ("s1", "u1"):
+            self.wait_until(unit, self.orch / "events.log", "stopping:")
         self.control("hold-at-start-u1", "")
         result = self.batch(self.spec_row("s1"), self.row("u1"), self.row("u2"))
         self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
@@ -589,9 +617,10 @@ class BatchAtOnceTest(BatchCase):
 
     def test_a_needs_eric_report_lets_the_other_running_row_report_and_stops_with_3(self):
         # s1 reports NEEDS ERIC while u1 still runs: u1 goes on to its report and is
-        # closed, u2 never starts, and the exit code is that of the first stop.
+        # closed, u2 never starts, and the exit code is that of the first stop. u1's wait
+        # runs on until the batch says that it stops, so u1 cannot report first.
         self.control("status-s1", "NEEDS_ERIC:_a_choice")
-        self.control("sleep/wait-u1", "2")
+        self.wait_until("u1", self.orch / "events.log", "stopping:")
         result = self.batch(self.spec_row("s1"), self.row("u1"), self.row("u2"))
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertEqual(self.tools_called(), set(self.one_unit("s1") + self.one_unit("u1")))
@@ -884,10 +913,10 @@ class BatchFindingsTest(BatchCase):
         self.assertEqual(self.calls(), [])
 
     def test_a_stop_on_findings_closes_the_worker_that_reported_before_the_exit(self):
-        # With a close delay of one second, the batch stops on the findings first and
-        # then waits to close the pre-check's worker before it exits.
+        # With a close delay, the batch stops on the findings first and then waits to
+        # close the pre-check's worker before it exits.
         self.control("findings-c1", MUST_FIX)
-        result = self.batch(*self.checked_unit(), delay="1")
+        result = self.batch(*self.checked_unit(), delay=str(CLOSE_DELAY))
         self.assert_stopped(result, 15, "pre-check row c1")
         self.assertEqual(self.calls(), self.one_unit("c1"))
         lines = result.stdout.splitlines()
@@ -1054,7 +1083,7 @@ class BatchExpectedTest(BatchCase):
     lock in the lock directory and polls the fixture screen, as it does for a unit."""
 
     # Short polls.
-    FAST_WAIT = {"JIG_WAIT_POLL": "0.05"}
+    FAST_WAIT = {"JIG_WAIT_POLL": str(POLL)}
 
     def setUp(self):
         super().setUp()
@@ -1081,11 +1110,9 @@ class BatchExpectedTest(BatchCase):
                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True)
         self.addCleanup(self.stop, process)
-        for _ in range(200):
-            if self.ssh_targets():
-                return process
-            time.sleep(0.05)
-        self.fail("the jig wait of the batch never polled the screen")
+        if not wait_for(self.ssh_targets):
+            self.fail("the jig wait of the batch never polled the screen")
+        return process
 
     def stop(self, process):
         if process.poll() is None:
@@ -1094,7 +1121,7 @@ class BatchExpectedTest(BatchCase):
 
     def finish(self, process):
         try:
-            out, err = process.communicate(timeout=20)
+            out, err = process.communicate(timeout=LIMIT)
         except subprocess.TimeoutExpired:
             self.fail("the batch did not end")
         return subprocess.CompletedProcess(process.args, process.returncode, out, err)
@@ -1112,11 +1139,13 @@ class BatchExpectedTest(BatchCase):
         self.assertEqual(self.calls(), ["start u1"])
 
     def test_a_longer_expected_time_keeps_a_running_batch_past_the_old_timeout(self):
-        # The unit started 5 seconds less than 3 minutes ago with 1 expected, so the
-        # timeout is 5 seconds away. A second jig wait sets 30 minutes before then. The
-        # batch is still waiting a second after the old timeout, and when the report
-        # lands it reports and closes the unit as usual.
-        start = self.lock_started(175, 1)
+        # The unit started a little less than 3 minutes ago with 1 expected, so the
+        # timeout comes soon, but only after the batch has started and a second jig
+        # wait has set 30 minutes, five steps that a busy host can each delay. The
+        # batch still waits after the old timeout: its jig wait goes on polling the
+        # screen through ssh, which a wait that ended on the timeout would not. When
+        # the report lands it reports and closes the unit as usual.
+        start = self.lock_started(180 - 5 * BUSY_DELAY, 1)
         batch = self.start_batch()
         setter = subprocess.Popen(
             [ROOT / "libexec" / "jig-wait", "jig", "u1", "--expected", "30"],
@@ -1124,16 +1153,18 @@ class BatchExpectedTest(BatchCase):
             stderr=subprocess.DEVNULL)
         self.addCleanup(self.stop, setter)
         expected = self.lock_dir / "jig-implementer.expected"
-        for _ in range(100):
-            if expected.read_text(encoding="utf-8") == "30\n":
-                break
-            time.sleep(0.05)
+        self.assertTrue(wait_for(lambda: expected.read_text(encoding="utf-8") == "30\n"),
+                        "the new value was never written")
+        # From here on only the batch's jig wait calls ssh.
+        self.stop(setter)
         old_timeout = start + datetime.timedelta(minutes=3)
         self.assertLess(datetime.datetime.now().astimezone(), old_timeout,
                         "the new value came after the old timeout")
         time.sleep(max(0.0, (old_timeout - datetime.datetime.now().astimezone())
-                       .total_seconds()) + 1)
-        self.assertIsNone(batch.poll(), "the batch stopped on the old timeout")
+                       .total_seconds()))
+        calls = len(self.ssh_targets())
+        polled = wait_for(lambda: len(self.ssh_targets()) >= calls + 10)
+        self.assertTrue(polled and batch.poll() is None, "the batch stopped on the old timeout")
         log = self.seed / "impl" / "log"
         log.mkdir(parents=True, exist_ok=True)
         (log / "u1-report.md").write_text("OK: done\n", encoding="utf-8")
@@ -1190,7 +1221,7 @@ class BatchEventTest(BatchCase):
     def test_sigterm_gives_one_line_ended_143(self):
         # The batch is in the jig wait of its first row when SIGTERM comes: it ends the
         # wait, exits 143 and says so in its one line.
-        self.control("sleep/wait-u1", "30")
+        self.control("sleep/wait-u1", str(LIMIT))
         self.path.write_text(self.row("u1") + "\n", encoding="utf-8")
         env = self.base_env(DOUBLE_CLONE=str(self.seed), JIG_HOLD_DIR=str(self.hold_dir),
                             JIG_BATCH_CLOSE_DELAY="0")
@@ -1198,12 +1229,9 @@ class BatchEventTest(BatchCase):
                                    env=env, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: process.poll() is None and process.kill())
-        for _ in range(200):
-            if "wait u1" in self.calls():
-                break
-            time.sleep(0.05)
+        self.assertTrue(wait_for(lambda: "wait u1" in self.calls()), "the wait never began")
         process.terminate()
-        self.assertEqual(process.wait(timeout=20), 143)
+        self.assertEqual(process.wait(timeout=LIMIT), 143)
         self.assertEqual(self.event_lines(), [f"batch: {self.path} ended: 143"])
 
     def test_with_no_orch_directory_a_line_on_stderr_and_the_same_exit_code(self):

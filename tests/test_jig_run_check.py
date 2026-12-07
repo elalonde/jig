@@ -14,7 +14,8 @@ import threading
 import time
 import unittest
 
-from tests.support import ROOT, SteppedClock, TempTestCase, group_members, run
+from tests.support import (LIMIT, POLL, QUIET, ROOT, SHORT_CAP, SteppedClock,
+                           TempTestCase, group_members, run, wait_for)
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -22,6 +23,10 @@ import jig_checks  # noqa: E402
 
 RUN_CHECK = ROOT / "libexec" / "jig-run-check"
 ACCOUNT = pwd.getpwuid(os.getuid()).pw_name
+
+# The cap of the quick heavy row, in whole seconds. A test that makes the row wait for
+# its slot makes it wait longer than this.
+QUICK_CAP = SHORT_CAP
 
 # The rows the tests use, each in the account that runs the tests unless it says so.
 ROWS = [
@@ -40,14 +45,14 @@ ROWS = [
 # of its -dev clone, so that a test can read when its command ran.
 # A build that notes when it starts and ends, and runs until the test creates the file
 # go in its root, so that the test, not the speed of the host, decides when it ends.
-TIMED = ("date +%s.%N > started.txt; while [ ! -e go ]; do sleep 0.05; done; "
+TIMED = (f"date +%s.%N > started.txt; while [ ! -e go ]; do sleep {POLL}; done; "
          "date +%s.%N > ended.txt")
 # The start of the line that a heavy row prints on stderr when it has to wait.
 WAITING = "every heavy slot is held, waiting"
 HEAVY_ROWS = [
     ("build", TIMED, ACCOUNT, "60", "heavy"),
     ("capped", "sleep 60 & echo $! > child.pid; wait", ACCOUNT, "1", "heavy"),
-    ("quick", "sleep 0.2; echo quick ran", ACCOUNT, "1", "heavy"),
+    ("quick", "sleep 0.2; echo quick ran", ACCOUNT, str(QUICK_CAP), "heavy"),
     ("light-row", "echo light ran", ACCOUNT, "60", "light"),
     ("outer", f"{RUN_CHECK} jig inner", ACCOUNT, "30", "heavy"),
     ("inner", "echo inner ran", ACCOUNT, "30", "heavy"),
@@ -122,11 +127,9 @@ class KillGroupTest(TempTestCase):
         process = subprocess.Popen(["sh", "-c", f"{command}; true"], start_new_session=True,
                                    stdin=subprocess.DEVNULL)
         self.addCleanup(self.end, process)
-        for _ in range(100):
-            if self.ready.exists() and self.ready.read_text(encoding="utf-8"):
-                break
-            time.sleep(0.05)
-        self.assertTrue(self.ready.exists(), "the child never got ready")
+        self.assertTrue(wait_for(lambda: self.ready.exists()
+                                 and self.ready.read_text(encoding="utf-8")),
+                        "the child never got ready")
         return process, int(self.ready.read_text(encoding="utf-8"))
 
     def end(self, process):
@@ -153,24 +156,26 @@ class KillGroupTest(TempTestCase):
 
     def test_a_child_that_ignores_sigterm_is_killed_when_the_grace_ends(self):
         # With a one-second grace, the kill waits that long for a child that ignores
-        # SIGTERM, then kills it.
+        # SIGTERM, no less and no more, then kills it. The grace counts on a fixture clock
+        # that moves a quarter second at each read, so no load moves it: the reads after
+        # the first, which starts the count, must span the grace exactly.
         self.module.GRACE_SECONDS = 1
+        clock = self.module.clock = SteppedClock(0.25)
         process, child = self.start("ignore")
-        took = self.kill(process)
-        self.assertGreaterEqual(took, 0.9)
-        self.assertLess(took, 5)
-        for _ in range(50):
-            if not runs(child):
-                break
-            time.sleep(0.05)
-        self.assertFalse(runs(child), "the child that ignored SIGTERM still runs")
+        self.kill(process)
+        self.assertEqual((clock.reads - 1) * clock.step, 1.0)
+        self.assertTrue(wait_for(lambda: not runs(child)),
+                        "the child that ignored SIGTERM still runs")
 
     def test_a_stop_of_the_host_in_the_grace_does_not_cut_the_cleanup_off(self):
-        # The grace is 1 s, and the first step after SIGTERM is a jump of 31 s; then
-        # each read moves the fixture clock by 0.02 s. The child's cleanup of half a
-        # second must still finish, and the jump is named.
+        # The grace is 1 s, and the first step after SIGTERM is a jump of 31 s. After it,
+        # each read moves the fixture clock so little that the rest of the grace lasts
+        # the time limit of a test in polls of the kill, longer than the child's cleanup
+        # of half a second takes on a busy host. The cleanup must still finish, and the
+        # jump is named; a kill that counted the jump would cut the cleanup off at once.
         self.module.GRACE_SECONDS = 1
-        self.module.clock = SteppedClock(0.02, 2, 31.0)
+        step = self.module.GRACE_SECONDS * self.module.POLL_SECONDS / LIMIT
+        self.module.clock = SteppedClock(step, 2, 31.0)
         process, _ = self.start("clean")
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
@@ -181,11 +186,12 @@ class KillGroupTest(TempTestCase):
 
     def test_a_group_that_ends_at_sigterm_is_not_kept_waiting_for_the_grace(self):
         # Every process of the group dies at SIGTERM, so the kill returns at once and
-        # does not sit out the grace, here a long one.
-        self.module.GRACE_SECONDS = 10
+        # does not sit out the grace, here the time limit of a test, which a busy host
+        # cannot use up.
+        self.module.GRACE_SECONDS = LIMIT
         process, child = self.start("plain")
         took = self.kill(process)
-        self.assertLess(took, 2)
+        self.assertLess(took, LIMIT)
         self.assertFalse(runs(child))
 
 
@@ -221,11 +227,13 @@ class FreezeTest(TempTestCase):
 
     def test_a_step_of_31_s_does_not_stop_the_command_and_is_named(self):
         # Under a cap of 10 s, the first step is 31 s and every other step is 0. The
-        # command ends once the jump has been read; the jump must not end it, and the
-        # line must name it on stderr and in the output, before the wall line.
+        # command ends once the jump has been read, or after the time limit of a test if
+        # it never is; the jump must not end it, and the line must name it on stderr and
+        # in the output, before the wall line.
         clock = SteppedClock(0.0, FIRST_STEP, 31.0, self.mark)
-        command = f"while [ ! -e {shlex.quote(str(self.mark))} ]; do sleep 0.01; done; " \
-                  "echo done"
+        command = (f"i=0; while [ ! -e {shlex.quote(str(self.mark))} ] "
+                   f"&& [ $i -lt {round(LIMIT / POLL)} ]; do sleep {POLL}; i=$((i+1)); "
+                   "done; echo done")
         code, stderr, output = self.run_command(command, clock)
         self.assertEqual(code, 0, output)
         self.assertIn(FREEZE_LINE, stderr)
@@ -233,19 +241,32 @@ class FreezeTest(TempTestCase):
 
     def test_a_step_of_30_s_counts_toward_the_cap(self):
         # A step of exactly 30 s is a busy host, not a stop: under a cap of 10 s, it
-        # ends a command that would run for 5 s more, with the code of a time cap.
+        # ends a command that would run for the time limit of a test, with the code of a
+        # time cap. The command runs that long so that a busy host cannot let it end
+        # before the step is read.
         clock = SteppedClock(0.0, FIRST_STEP, 30.0)
-        code, stderr, output = self.run_command("sleep 5", clock)
+        code, stderr, output = self.run_command(f"sleep {LIMIT}", clock)
         self.assertEqual(code, self.module.TIMED_OUT, output)
         self.assertNotIn("did not run", stderr + output)
 
     def test_a_command_with_no_stop_of_the_host_ends_at_its_cap(self):
         # Every step is 1 s, so the tenth step reaches the cap of 10 s and the command,
-        # which would sleep for 30 s, is stopped with the code of a time cap.
+        # which would sleep for the time limit of a test, is stopped with the code of a
+        # time cap. The kill starts with exactly 10 s counted, neither before the cap
+        # nor after it; the fixture clock moves only at each read, so no load moves it.
+        counted = []
+        kill_group = self.module.kill_group
+
+        def note_count(process, ran=None):
+            counted.append(ran.seconds)
+            kill_group(process, ran)
+
+        self.module.kill_group = note_count
         began = time.monotonic()
-        code, stderr, output = self.run_command("sleep 30", SteppedClock(1.0))
+        code, stderr, output = self.run_command(f"sleep {LIMIT}", SteppedClock(1.0))
         self.assertEqual(code, self.module.TIMED_OUT, output)
-        self.assertLess(time.monotonic() - began, 20)
+        self.assertLess(time.monotonic() - began, LIMIT)
+        self.assertEqual(counted, [10.0])
         self.assertNotIn("did not run", stderr + output)
 
 
@@ -342,11 +363,7 @@ class RunCheckCase(TempTestCase):
     def finish(self, out):
         """Wait for the run that start began; return its code, stdout and stderr."""
         code = pathlib.Path(f"{out}.code")
-        for _ in range(600):
-            if code.exists():
-                break
-            time.sleep(0.05)
-        else:
+        if not wait_for(code.exists):
             self.fail(f"jig run-check did not finish: {out}")
         return (int(code.read_text(encoding="utf-8")),
                 pathlib.Path(f"{out}.out").read_text(encoding="utf-8"),
@@ -382,18 +399,16 @@ class RunCheckResultTest(RunCheckCase):
         self.assertIn("about to fail", self.output("fails"))
 
     def test_a_check_past_its_cap_is_killed_with_its_children_and_records_124(self):
-        # The command and the child it started both sleep past the one-second cap.
+        # The command and the child it started both sleep past the one-second cap. A
+        # busy host can only end the cap sooner, since a delay counts toward it; whether
+        # the cap ends neither too early nor too late is shown on a fixture clock above.
         began = time.monotonic()
         result = self.in_session("jig-impl-demo", "jig", "slow")
-        self.assertLess(time.monotonic() - began, 20)
+        self.assertLess(time.monotonic() - began, LIMIT)
         self.assertEqual(result[0], 124, result)
         self.assertEqual(self.recorded("slow"), "124\n")
         child = int((self.dev / "child.pid").read_text(encoding="utf-8"))
-        for _ in range(50):
-            if not runs(child):
-                break
-            time.sleep(0.1)
-        self.assertFalse(runs(child), "the child still runs")
+        self.assertTrue(wait_for(lambda: not runs(child)), "the child still runs")
 
     def test_the_output_ends_with_the_wall_time_on_a_line_of_its_own(self):
         # The command's last line has no newline; the wall line still stands alone.
@@ -597,7 +612,7 @@ class RunCheckHeavyCase(RunCheckCase):
 
     def tmux_env(self):
         return self.env(TMUX_TMPDIR=str(self.tmux_dir), JIG_SRV=str(self.srv),
-                        JIG_HEAVY_DIR=str(self.heavy), JIG_HEAVY_POLL="0.1")
+                        JIG_HEAVY_DIR=str(self.heavy), JIG_HEAVY_POLL=str(POLL))
 
     def slots(self, value):
         text = "" if value is None else f"HEAVY_SLOTS={value}\n"
@@ -624,20 +639,14 @@ class RunCheckHeavyCase(RunCheckCase):
                      for name in ("started.txt", "ended.txt"))
 
     def wait_for(self, path):
-        for _ in range(200):
-            if path.exists() and path.read_text(encoding="utf-8").strip():
-                return
-            time.sleep(0.05)
-        self.fail(f"{path} did not appear")
+        if not wait_for(lambda: path.exists() and path.read_text(encoding="utf-8").strip()):
+            self.fail(f"{path} did not appear")
 
     def wait_until_waiting(self, out):
         """Wait until the run that start began says that it waits for a slot."""
         err = pathlib.Path(f"{out}.err")
-        for _ in range(600):
-            if err.exists() and WAITING in err.read_text(encoding="utf-8"):
-                return
-            time.sleep(0.05)
-        self.fail(f"jig run-check never said that it waits: {out}")
+        if not wait_for(lambda: err.exists() and WAITING in err.read_text(encoding="utf-8")):
+            self.fail(f"jig run-check never said that it waits: {out}")
 
     def two_builds(self):
         """Start the heavy row build of both projects at once; return both results.
@@ -649,16 +658,15 @@ class RunCheckHeavyCase(RunCheckCase):
         roots = {"jig": self.dev, "demo": self.other}
         runs = {"jig": self.start("jig-impl-one", "jig", "build"),
                 "demo": self.start("demo-impl-two", "demo", "build")}
-        for _ in range(600):
+        def both_or_one_waiting():
             started = [name for name, root in roots.items()
                        if (root / "started.txt").exists()]
             waiting = [name for name, out in runs.items()
                        if pathlib.Path(f"{out}.err").exists()
                        and WAITING in pathlib.Path(f"{out}.err").read_text(encoding="utf-8")]
-            if len(started) == 2 or (started and waiting):
-                break
-            time.sleep(0.05)
-        else:
+            return len(started) == 2 or bool(started and waiting)
+
+        if not wait_for(both_or_one_waiting):
             self.fail("the two builds neither both ran nor had one waiting with its wait line")
         for root in roots.values():
             (root / "go").touch()
@@ -715,28 +723,28 @@ class RunCheckHeavyTest(RunCheckHeavyCase):
         self.assertRegex(taken[2], r"took heavy slot 1 after [0-9]+ s")
 
     def test_a_light_row_runs_at_once_while_every_slot_is_held(self):
-        # The test holds the only slot; a light row, by its fifth field or with four
-        # fields, runs and says nothing about slots.
+        # The test holds the only slot and never lets it go; a light row, by its fifth
+        # field or with four fields, runs and says nothing about slots. A row that
+        # waited for the slot would never finish, and its wait would fail the test at the
+        # time limit of a test.
         self.hold()
         for name in ("light-row", "passes"):
             with self.subTest(name):
-                began = time.monotonic()
                 result = self.in_session("jig-impl-demo", "jig", name)
                 self.assertEqual(result[0], 0, result)
-                self.assertLess(time.monotonic() - began, 5)
                 self.assertNotIn("slot", result[2])
 
     def test_a_waiter_keeps_the_holders_text_and_names_its_holder(self):
         # The test holds the only slot with a holder line. While the row waits and polls,
         # the line stays as it was; the row's wait line names that holder. The slot is
         # let go only once the row says that it waits, so a slow start cannot find it
-        # free; the short pause after that gives the row a few polls of a tenth of a
-        # second, and fewer polls on a busy host make the check weaker, never wrong.
+        # free. The quiet time after that gives the row a few polls, and fewer polls on a
+        # busy host make the check weaker, never wrong.
         text = "demo\tab12\tbuild\tsomeone\t-\t1\n"
         release = self.hold(text)
         waiting = self.start("jig-impl-demo", "jig", "quick")
         self.wait_until_waiting(waiting)
-        time.sleep(0.3)
+        time.sleep(QUIET)
         self.assertEqual((self.heavy / "1").read_text(encoding="utf-8"), text)
         release()
         result = self.finish(waiting)
@@ -755,20 +763,21 @@ class RunCheckHeavyTest(RunCheckHeavyCase):
         self.assertIn(f"{WAITING}: slot 1: ?", result[2])
 
     def test_the_cap_of_a_waiting_row_counts_only_after_its_wait(self):
-        # The row's cap is one second, and the slot is let go two seconds after the row
-        # says that it waits: it still passes, and its output names a wait of at least
-        # two seconds before the wall time. A busy host can only make the wait longer.
+        # The slot is let go a second after the row's cap would have passed, counted
+        # from when the row says that it waits: it still passes, and its output names a
+        # wait of at least that long before the wall time. A busy host can only make the
+        # wait longer.
         release = self.hold()
         waiting = self.start("jig-impl-demo", "jig", "quick")
         self.wait_until_waiting(waiting)
-        self.release_later(release, 2)
+        self.release_later(release, QUICK_CAP + 1)
         result = self.finish(waiting)
         self.assertEqual(result[0], 0, result)
         lines = self.output("quick").splitlines()
         self.assertEqual(lines[0], "quick ran")
         waited = re.fullmatch(r"wait: ([0-9]+)s", lines[-2])
         self.assertIsNotNone(waited, lines)
-        self.assertGreaterEqual(int(waited.group(1)), 2, lines)
+        self.assertGreaterEqual(int(waited.group(1)), QUICK_CAP + 1, lines)
         self.assertRegex(lines[-1], r"^wall: [0-9]+s$")
 
     def test_a_row_that_did_not_wait_has_no_wait_line(self):

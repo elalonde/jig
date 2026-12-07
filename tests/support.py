@@ -31,6 +31,10 @@ BUSY_DELAY = 2
 # of a test may run before it is killed.
 LIMIT = 60
 COMMAND_LIMIT = 120
+# The cap, in whole seconds, of a short check that a test runs under a tool that caps
+# it: longer than the check takes when a busy host delays each step of it, so that the
+# cap never ends it on a loaded host.
+SHORT_CAP = 2 * BUSY_DELAY + 1
 # A quiet time short enough to keep a test quick, for a tool whose quiet time a test
 # sets on the real clock.
 QUIET = 0.3
