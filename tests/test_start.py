@@ -14,7 +14,8 @@ import sys
 import unittest
 from unittest import mock
 
-from tests.support import CO_AUTHOR_ADDRESS, ROOT, TempTestCase, run, wait_for
+from tests.support import (BUSY_DELAY, CO_AUTHOR_ADDRESS, LIMIT, ROOT, START_SETTLE, TempTestCase,
+                           run, wait_for)
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -42,7 +43,8 @@ ADDED_DIALOG = (" Adding a new directory:\n {folder}\n This session hasn't worke
                 "before. Is this a directory you created or one\n you trust?\n"
                 " ❯ No, exit\n   Yes, add it\n Enter to confirm · Esc to cancel\n")
 
-# Stands in for claude: says what it was given, then waits as a live session does.
+# Stands in for claude: says what it was given, then waits as a live session does. With
+# claude-dialog-delay in its home, it shows its dialog only after that many seconds.
 CLAUDE_DOUBLE = """#!/bin/bash
 printf '%s\\0' "$@" > "$HOME/claude-args"
 cp "$HOME/.claude.json" "$HOME/claude-json-at-start" 2>/dev/null
@@ -51,6 +53,7 @@ cp "$JIG_UNIT_STATE" "$HOME/state-at-start" 2>/dev/null
 pwd > "$HOME/claude-cwd"
 echo "double claude output"
 [ -f "$HOME/claude-exits" ] && exit 3
+[ -f "$HOME/claude-dialog-delay" ] && sleep "$(cat "$HOME/claude-dialog-delay")"
 [ -f "$HOME/claude-dialog" ] && cat "$HOME/claude-dialog"
 read -r -t 300 answer && echo "$answer" > "$HOME/claude-answered"
 """
@@ -153,7 +156,7 @@ class StartCase(TempTestCase):
         env = self.env(JIG_ROOT=str(self.tmp / "no-install"),
                        PATH=f"{self.bin_dir}:{os.environ['PATH']}", JIG_SSH=str(self.ssh),
                        WORKER_HOME=str(self.worker_home), JIG_LOCK_DIR=str(self.lock_dir),
-                       TMUX_TMPDIR=str(self.tmux_dir), JIG_START_SETTLE="0.8")
+                       TMUX_TMPDIR=str(self.tmux_dir), JIG_START_SETTLE=str(START_SETTLE))
         env.update(extra)
         return env
 
@@ -185,14 +188,17 @@ class StartCase(TempTestCase):
     def tmux(self, *args):
         return run(["tmux", *args], env=self.base_env())
 
-    def start(self, *extra, unit="demo", role="impl", prompt=None):
+    # A test that expects a refusal while the worker watches the new session passes
+    # settle=LIMIT, so that the watch outlasts a slow fixture.
+    def start(self, *extra, unit="demo", role="impl", prompt=None, settle=START_SETTLE):
         return run([JIG, "start", "jig", role, unit, prompt or self.prompt, "--expected", "45",
-                    *extra], env=self.base_env())
+                    *extra], env=self.base_env(JIG_START_SETTLE=str(settle)))
 
-    def worker_alone(self, *extra, unit="demo", role="impl", prompt=None):
+    def worker_alone(self, *extra, unit="demo", role="impl", prompt=None, settle=START_SETTLE):
         return run([WORKER, "jig", role, unit, prompt or self.prompt, "--account", "implementer",
                     "--expected", "45", "--model", "claude-haiku-5-5", *extra],
-                   env=self.base_env(HOME=str(self.worker_home)))
+                   env=self.base_env(HOME=str(self.worker_home),
+                                     JIG_START_SETTLE=str(settle)))
 
     def lock(self):
         return self.lock_dir / "jig-implementer"
@@ -1035,12 +1041,23 @@ git push -q origin master
 
     def test_start_names_the_trust_dialog_and_does_not_answer_it(self):
         (self.worker_home / "claude-dialog").write_text(DIALOG, encoding="utf-8")
-        result = self.start()
+        result = self.start(settle=LIMIT)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("folder-trust dialog", result.stderr)
         self.assertIn(SESSION, result.stderr)
         self.assertEqual(self.tmux("has-session", "-t", f"={SESSION}").returncode, 0)
         self.assertTrue(self.lock().exists())
+        self.assertFalse(self.worker_file("claude-answered").exists())
+
+    def test_start_refuses_a_trust_dialog_drawn_two_seconds_after_the_start(self):
+        # Claude Code draws the folder-trust dialog only after a busy host's delay. The
+        # worker still watches the session then, so the start is refused at the dialog.
+        (self.worker_home / "claude-dialog").write_text(DIALOG, encoding="utf-8")
+        (self.worker_home / "claude-dialog-delay").write_text(str(BUSY_DELAY),
+                                                              encoding="utf-8")
+        result = self.start(settle=LIMIT)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("folder-trust dialog", result.stderr)
         self.assertFalse(self.worker_file("claude-answered").exists())
 
     def test_start_passes_a_pane_without_the_dialog(self):
@@ -1049,7 +1066,7 @@ git push -q origin master
 
     def test_start_keeps_the_lock_for_close_dead_when_the_session_ends_at_once(self):
         (self.worker_home / "claude-exits").touch()
-        result = self.start()
+        result = self.start(settle=LIMIT)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("refused: session:", result.stderr)
         self.assertIn("jig close --dead jig demo", result.stderr)
@@ -1061,7 +1078,7 @@ git push -q origin master
     def test_start_worker_alone_frees_the_lock_when_the_session_ends_at_once(self):
         self.write_conf(self.worker_home)
         (self.worker_home / "claude-exits").touch()
-        result = self.worker_alone("--approved-tag", "spec-p0")
+        result = self.worker_alone("--approved-tag", "spec-p0", settle=LIMIT)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("refused: session:", result.stderr)
         self.assertFalse(self.lock().exists())
@@ -1352,7 +1369,7 @@ class StartFolderTrustTest(StartCase):
         folder = self.in_worker("ws/reviews/jig")
         (self.worker_home / "claude-dialog").write_text(ADDED_DIALOG.format(folder=folder),
                                                         encoding="utf-8")
-        result = self.start()
+        result = self.start(settle=LIMIT)
         self.assertEqual(result.returncode, 1, result.stderr)
         refusal = [line for line in result.stderr.splitlines() if "refused: dialog:" in line]
         self.assertEqual(len(refusal), 1)
@@ -1467,11 +1484,11 @@ class StartGroupTest(StartCase):
                 return group.gr_name
         return self.skipTest("this account is a member of every group")
 
-    def start_with_group(self, group, *extra):
+    def start_with_group(self, group, *extra, settle=START_SETTLE):
         return run([sys.executable, "-c", WORKER_WITH_GROUP, WORKER, group, "jig", "impl", "demo",
                     self.tricky, "--account", "implementer", "--expected", "45",
                     "--model", "claude-haiku-5-5", "--approved-tag", "spec-p0", *extra],
-                   env=self.base_env(HOME=str(self.worker_home)))
+                   env=self.base_env(HOME=str(self.worker_home), JIG_START_SETTLE=str(settle)))
 
     def assert_session_ran_with_the_prompt_unchanged(self, result):
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1526,7 +1543,7 @@ class StartGroupTest(StartCase):
     def test_start_through_sg_names_the_trust_dialog(self):
         self.script("sg", SG_DOUBLE)
         (self.worker_home / "claude-dialog").write_text(DIALOG, encoding="utf-8")
-        result = self.start_with_group(self.own_group())
+        result = self.start_with_group(self.own_group(), settle=LIMIT)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("folder-trust dialog", result.stderr)
         self.assertTrue(self.lock().exists())

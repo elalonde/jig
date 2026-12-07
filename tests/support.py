@@ -38,6 +38,12 @@ SHORT_CAP = 2 * BUSY_DELAY + 1
 # A quiet time short enough to keep a test quick, for a tool whose quiet time a test
 # sets on the real clock.
 QUIET = 0.3
+# How long jig start watches the new session for a dialog or an early end, in a test
+# that expects the start to pass: short, because such a start always waits it out. A
+# test that expects a refusal inside that time sets LIMIT instead, so that a slow
+# fixture still draws its dialog, or ends, before the watch is over; the refusal comes
+# as soon as the worker sees it, so the long time costs nothing in a test that passes.
+START_SETTLE = 0.8
 # The poll that a tool uses in use, every 30 s, for a tool that a test runs on a fixture
 # clock, and the count of those polls after which the fixture clock stops the tool. That
 # count is long after any end that such a test expects, so a tool that never ends fails
