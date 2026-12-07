@@ -417,9 +417,13 @@ class RunCheckResultTest(RunCheckCase):
         lines = self.output("no-newline").splitlines()
         self.assertEqual(lines[-2], "last words")
         self.assertRegex(lines[-1], r"^wall: [0-9]+s$")
-        # The command sleeps 1.2 s, so the rounded wall time is at least 1. No upper
-        # bound: a busy host can stretch the run by seconds with no fault of the tool.
-        self.assertGreaterEqual(int(lines[-1][len("wall: "):-1]), 1)
+        # The command sleeps 1.2 s, so the rounded wall time is at least 1. The upper
+        # bound is the most a test waits for anything: a busy host can stretch the run
+        # by seconds with no fault of the tool, but a value in milliseconds or a time
+        # of the clock is far above it.
+        wall = int(lines[-1][len("wall: "):-1])
+        self.assertGreaterEqual(wall, 1)
+        self.assertLessEqual(wall, LIMIT)
 
     def test_the_id_comes_from_the_session_name(self):
         result = self.in_session("jig-rev-ab12", "jig", "passes")

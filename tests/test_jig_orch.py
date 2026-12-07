@@ -1541,8 +1541,8 @@ class TestResumes(unittest.TestCase):
 class TestDialog(OrchTestCase):
     def test_dialog_is_reported_at_once_and_events_are_still_appended(self):
         # The session shows a dialog. The loop reports it once, to the tee and its log,
-        # within the polls that the rule of a dialog counts and one more, and answers
-        # nothing. An inbox file that lands meanwhile still gets its line in the event
+        # after the polls that the rule of a dialog counts and within one more, and
+        # answers nothing. An inbox file that lands meanwhile still gets its line in the event
         # file, and no key reaches the session.
         (self.home / "tmux-count-captures").touch()
         self.start()
@@ -1560,7 +1560,10 @@ class TestDialog(OrchTestCase):
             if read != "nobar":
                 break
             polls += 1
-        self.assertGreater(polls, 0, shown)
+        # The loop reports at the read that makes the count DIALOG_POLLS; one more read
+        # may come before the report reaches the log. A loop that reported at the first
+        # read with no input bar would take a passing redraw for a dialog.
+        self.assertGreaterEqual(polls, jig_tmux.DIALOG_POLLS, shown)
         self.assertLessEqual(polls, jig_tmux.DIALOG_POLLS + 1, shown)
         self.assertIn(report, self.log())
         path = self.srv / "in" / PROJECT / "note.md"
