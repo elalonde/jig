@@ -33,13 +33,10 @@ RULE = "─" * 40
 # A poll every 0.05 s.
 FAST = {"JIG_WAIT_POLL": "0.05"}
 
-# Some tests below wait for an end that needs an unbroken quiet time. jig wait takes
-# a gap of more than 3 polls for a freeze of the host and starts that quiet time
-# again, and with polls of 0.05 s a busy host delays a poll by that much all the
-# time. Then the end comes too late or the run hits its 2-minute limit. These tests
-# are skipped until their time scale holds on a loaded host.
-LOADED_HOST_SKIP = ("on a loaded host, a delay of 0.15 s between polls counts as a "
-                    "freeze of the host and starts the quiet time again")
+# The delay that a busy host can add to each poll of jig wait. The tests that run on
+# the fixture clock add it to every poll, to show that a slow poll is not a freeze of
+# the host: with polls of 30 s, only a step of more than 90 s is one.
+BUSY_HOST_DELAY = 2
 
 (REPORT, REFUSED, USAGE, DIALOG, TIMEOUT, ENDED, UNREACHABLE, UNPUSHED, STOPPED,
  STATE_FAULT) = 0, 1, 2, 3, 4, 6, 7, 8, 9, 10
@@ -139,6 +136,22 @@ class WaitCase(UnitsTestCase):
         path = self.state_file(account, unit)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
+
+    def run_wait(self, clock, **settings):
+        """Run jig wait on the unit in this process with the fixture clock, a poll every
+        30 s of that clock; return its exit code, or None when the clock ended it, with
+        its stdout and stderr."""
+        module = load_wait()
+        module.time = clock
+        env = self.base_env(JIG_WAIT_POLL="30", **settings)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = module.main(["jig", "demo"])
+            except Ended:
+                code = None
+        return code, out.getvalue(), err.getvalue()
 
 
 class JigWaitTest(WaitCase):
@@ -389,14 +402,15 @@ class WaitStateTest(WaitCase):
     from the fixture origin, for the test of a commit that is not pushed. The pane's
     process is Claude Code, and the ps double lists what each test gives it. The quiet
     time, 2 minutes in use, is a fraction of a second here, except where a test sets a
-    line's time against the 2 minutes themselves.
+    line's time against the 2 minutes themselves, or runs the wait on the fixture clock
+    with its 2 minutes of polls of 30 s.
     """
 
     QUIET = 0.3
 
     def setUp(self):
         super().setUp()
-        self.write_lock()
+        self.start = int(self.write_lock().timestamp())
         self.set_screen("implementer", NORMAL_SCREEN)
         src = self.account("implementer") / "ws" / "src"
         src.mkdir(parents=True)
@@ -424,6 +438,24 @@ class WaitStateTest(WaitCase):
         began = time.monotonic()
         result = self.tool("wait", "jig", "demo", **settings)
         return result, time.monotonic() - began
+
+    def wait_on_clock(self, polls=12):
+        """Run the wait on a fixture clock that starts at the start of the lock, with the
+        quiet time of 2 minutes in use, and return its exit code, its output and the
+        clock.
+
+        A test whose end needs an unbroken quiet time runs here and not on the real
+        clock. On the real clock a busy host delays a fast poll by more than 3 polls, and
+        jig wait takes that step for a freeze of the host and counts its quiet time
+        again, so the end comes too late. This clock moves only when the wait sleeps, by
+        the poll and the delay of a busy host, so no load moves it. The clock stops the
+        wait at the given poll, long after any end that a test expects, so that a wait
+        that never ends fails its test instead of running on.
+        """
+        clock = SteppedTime(self.start, jumps=dict.fromkeys(range(1, polls), BUSY_HOST_DELAY),
+                            polls=polls)
+        code, out, err = self.run_wait(clock)
+        return code, out + err, clock
 
     def test_a_busy_line_that_stays_past_ten_minutes_gives_no_end(self):
         # A long check prints nothing and writes no new line: the wait runs on until
@@ -503,59 +535,46 @@ class WaitStateTest(WaitCase):
         result, _ = self.wait()
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
-    @unittest.skip(LOADED_HOST_SKIP)
     def test_a_process_that_ended_inside_the_quiet_time_holds_the_end_back(self):
-        # The background command runs for the first 1.5 s of the wait, inside the wait's
-        # own quiet time of 2 s; the end comes a full quiet time after its last sight.
-        # The wait reads its clock before the ssh call that lists the processes, and
-        # under load that call can take most of a second, so the test allows 1 s of the
-        # quiet time for it.
+        # A background command shows at the first 3 polls, at 0, 32 and 64 s of the
+        # clock, inside the wait's own quiet time of 2 minutes, and is gone after that.
+        # With no process at all the wait would end at the poll at 128 s; it ends at
+        # 192 s instead, the first poll a full quiet time after the last sight.
         self.state(f"idle {stamp(180)}")
-        self.processes('''now=$(date +%s.%N)
-[ -f "$HOME/first-ps" ] || echo "$now" > "$HOME/first-ps"
-echo "100 1 5000 claude"
-if awk -v a="$(cat "$HOME/first-ps")" -v b="$now" 'BEGIN { exit !(b - a < 1.5) }'; then
-    echo "200 100 1 bash"; echo "$now" > "$HOME/last-child"
-fi
-''')
-        result, _ = self.wait(quiet=2.0)
-        ended = time.time()
-        self.assertEqual(result.returncode, STOPPED, result.stdout + result.stderr)
-        last = float((self.account("implementer") / "last-child").read_text(encoding="utf-8"))
-        self.assertGreaterEqual(ended - last, 1.0)
+        self.processes('echo "100 1 5000 claude"\n'
+                       'if [ "$1" -le 3 ]; then echo "200 100 1 bash"; fi\n')
+        code, out, clock = self.wait_on_clock()
+        self.assertEqual(code, STOPPED, out)
+        self.assertEqual(clock.wall - self.start, 192, out)
 
-    @unittest.skip(LOADED_HOST_SKIP)
     def test_a_child_that_started_with_the_session_is_no_process_left(self):
         # A local tool server started with Claude Code, before the first tool call, and
         # runs on with a child of its own: the unit stopped, and the wait ends.
         self.state(f"idle {stamp(180)}")
         self.processes(SESSION_CHILD)
-        self.end_session_after("implementer", 200)
-        result, _ = self.wait()
-        self.assertEqual(result.returncode, STOPPED, result.stdout + result.stderr)
-        self.assertIn("the unit stopped with no report", result.stdout)
+        code, out, _ = self.wait_on_clock()
+        self.assertEqual(code, STOPPED, out)
+        self.assertIn("the unit stopped with no report", out)
 
-    @unittest.skip(LOADED_HOST_SKIP)
     def test_a_child_that_started_with_the_session_and_an_unpushed_commit_give_code_8(self):
+        # The same tool server, and a commit that is not pushed in the product clone:
+        # the wait ends with the code of an unpushed commit and names the clone.
         self.state(f"idle {stamp(180)}")
         self.processes(SESSION_CHILD)
-        self.end_session_after("implementer", 200)
         self.ok(["git", "-C", self.clones["jig"], "commit", "-q", "--no-verify",
                  "--allow-empty", "-m", "a report that is not pushed"])
-        result, _ = self.wait()
-        self.assertEqual(result.returncode, UNPUSHED, result.stdout + result.stderr)
-        self.assertIn("a commit that is not pushed in ~/ws/src/jig ", result.stdout)
+        code, out, _ = self.wait_on_clock()
+        self.assertEqual(code, UNPUSHED, out)
+        self.assertIn("a commit that is not pushed in ~/ws/src/jig ", out)
 
-    @unittest.skip(LOADED_HOST_SKIP)
     def test_a_report_only_in_the_review_directory_ends_as_stopped(self):
         # A unit that could not push left its report beside its state file and stopped,
         # with a tool server of the session still running: the end with no report.
         self.state(f"idle {stamp(180)}")
         self.processes(SESSION_CHILD)
         self.state_file().with_name("demo-report.md").write_text("OK\n", encoding="utf-8")
-        self.end_session_after("implementer", 200)
-        result, _ = self.wait()
-        self.assertEqual(result.returncode, STOPPED, result.stdout + result.stderr)
+        code, out, _ = self.wait_on_clock()
+        self.assertEqual(code, STOPPED, out)
 
     def test_a_child_that_started_after_the_first_tool_call_gives_no_end(self):
         # Beside the tool server of the session, a tool call started a command in the
@@ -1060,21 +1079,6 @@ class WaitFreezeTest(WaitCase):
 
     def freeze_file(self):
         return self.lock_dir / "jig-implementer.freeze"
-
-    def run_wait(self, clock, **settings):
-        """Run jig wait on the unit with the clock; return its exit code, or None when
-        the clock ended it, with its stdout and stderr."""
-        module = load_wait()
-        module.time = clock
-        env = self.base_env(JIG_WAIT_POLL="30", **settings)
-        out, err = io.StringIO(), io.StringIO()
-        with mock.patch.dict(os.environ, env, clear=True), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                code = module.main(["jig", "demo"])
-            except Ended:
-                code = None
-        return code, out.getvalue(), err.getvalue()
 
     def at(self, offset):
         """The local time HH:MM of the given seconds after the start of the lock."""
