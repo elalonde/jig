@@ -379,9 +379,30 @@ def checked_by_lines(dev, classes):
     return found
 
 
-def git(product, *args):
-    return subprocess.run(["git", "-C", str(product), *args], capture_output=True, text=True,
-                          check=False)
+# surrogateescape turns each byte that is not UTF-8 into one code point of this
+# range, from U+DC80 for byte 0x80 to U+DCFF for byte 0xFF.
+_ESCAPED_BYTES = {code: "�" for code in range(0xDC80, 0xDD00)}
+
+
+def git(product, *args, replace=False):
+    """Run git in the product and return the result with its output as text.
+
+    By default the output must be UTF-8, and a byte that is not stops the caller
+    with UnicodeDecodeError. With replace, each such byte becomes U+FFFD instead,
+    so that a diff of a binary file or of a text file in another encoding still
+    reads in full. Every byte gets its own U+FFFD, also where a run of bytes
+    would otherwise share one, so a path or a function name shows each byte that
+    could not be read.
+    """
+    if not replace:
+        return subprocess.run(["git", "-C", str(product), *args], capture_output=True,
+                              text=True, check=False)
+    result = subprocess.run(["git", "-C", str(product), *args], capture_output=True,
+                            check=False)
+    result.stdout, result.stderr = (
+        raw.decode("utf-8", "surrogateescape").translate(_ESCAPED_BYTES)
+        for raw in (result.stdout, result.stderr))
+    return result
 
 
 def in_product(product, commit):

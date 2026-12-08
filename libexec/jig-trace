@@ -1004,7 +1004,7 @@ def form(start, commit):
     shown = jig_trace.git(
         product, "-c", f"core.attributesFile={DIFF_ATTRIBUTES}", "-c", "core.quotePath=false",
         "-c", "log.showRoot=true", "show", "--format=", "--no-color", "--no-ext-diff", "--no-renames",
-        "--diff-merges=first-parent", "--src-prefix=a/", "--dst-prefix=b/", full)
+        "--diff-merges=first-parent", "--src-prefix=a/", "--dst-prefix=b/", full, replace=True)
     if shown.returncode != 0:
         return [f"{full}: git show failed: {shown.stderr.strip()}"]
     lines = [f"commit: {full}", f"unit: {FILL}", "", "| file | function | rules |",

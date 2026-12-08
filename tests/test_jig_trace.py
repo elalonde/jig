@@ -2,6 +2,7 @@
 
 import ast
 import json
+import os
 import shutil
 import sys
 import unittest
@@ -1457,6 +1458,63 @@ class FormTest(TraceCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stderr.splitlines(),
                          [f"jig trace form: {OLD_HASH}: is not a commit of the product"])
+
+
+# A text file in Latin-1 whose lines hold the bytes 0xE9 and 0xE8, which are not
+# UTF-8 on their own, so a diff that changes it holds them too. git shows the
+# file as text. Its default hunk rule names the last line above a hunk that
+# starts with a letter, so a change four lines below the heading gives a hunk
+# header that names the heading.
+def latin1_menu(value):
+    lines = ["menu", "  café", "  thé", "  crème", f"  crêpe {value}",
+             "  gâteau"]
+    return ("\n".join(lines) + "\n").encode("latin-1")
+
+
+# The start of a PNG file. The NUL byte makes git show it as a binary file.
+PNG_START = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff"
+
+
+class UnreadableBytesFormTest(TraceCase):
+    """jig trace form on commits whose diff holds bytes that are not UTF-8."""
+
+    def form_lines(self):
+        result = run([TRACE, "form", "HEAD"], env=self.env(), cwd=self.dev)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        return result.stdout.splitlines()
+
+    def test_form_of_a_binary_file_and_a_changed_latin1_file_gives_every_row(self):
+        # A commit adds a binary file and changes a Latin-1 text file below its
+        # heading. The outline is whole: the binary file gets one row with no
+        # function, and the text file the row of its heading.
+        (self.product / "menu.txt").write_bytes(latin1_menu(4))
+        self.git_commit_all(self.product)
+        (self.product / "logo.png").write_bytes(PNG_START)
+        (self.product / "menu.txt").write_bytes(latin1_menu(40))
+        self.git_commit_all(self.product)
+        self.assertEqual(self.form_lines()[3:], [
+            "| file | function | rules |",
+            "| --- | --- | --- |",
+            "| logo.png | - | <fill> |",
+            "| menu.txt | menu | <fill> |",
+        ])
+
+    def test_form_of_an_added_text_file_that_is_not_utf8_gives_a_complete_outline(self):
+        # A commit adds a text file whose name and contents are not UTF-8. The
+        # name holds a lone byte 0xE9 and the first two bytes of a three-byte
+        # character; the outline is whole, and each of the three bytes shows as
+        # its own U+FFFD in the path.
+        name = os.fsdecode(b"caf\xe9-\xe2\x82.txt")
+        (self.product / name).write_bytes(b"caf\xe9 cr\xe8me\n")
+        self.git_commit_all(self.product)
+        self.assertEqual(self.form_lines(), [
+            f"commit: {self.head()}",
+            "unit: <fill>",
+            "",
+            "| file | function | rules |",
+            "| --- | --- | --- |",
+            "| caf�-��.txt | - | <fill> |",
+        ])
 
 
 # A Rust impl block whose method changes four lines below its fn line, so that
