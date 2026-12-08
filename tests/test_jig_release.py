@@ -23,7 +23,7 @@ from unittest import mock
 
 from tests.support import (BUSY_DELAY, COMMAND_LIMIT, LIMIT, POLL, ROOT, SHORT_CAP,
                            TempTestCase, git_ok, run, wait_for)
-from tests.test_ci_green import SUCCESS, FakeApi, loopback_works
+from tests.test_ci_green import SUCCESS, FakeApi, FakeApiHandler, loopback_works
 
 RELEASE = ROOT / "libexec" / "jig-release"
 ACCOUNT = pwd.getpwuid(os.getuid()).pw_name
@@ -926,11 +926,11 @@ class PrepareCiWaitTest(ReleaseCase):
         self.addCleanup(thread.join)
         self.addCleanup(done.set)
 
-    def start_prepare(self):
+    def start_prepare(self, options=()):
         """Start prepare outside tmux, for a run that ends before the rows."""
         process = subprocess.Popen(
             [str(RELEASE), PROJECT, "prepare", "--entry", str(self.entry), "--trailer",
-             TRAILER], env=self.tmux_env(), cwd=self.dev, stdin=subprocess.DEVNULL,
+             TRAILER, *options], env=self.tmux_env(), cwd=self.dev, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: process.poll() is None and process.kill())
         return process
@@ -1069,6 +1069,160 @@ class PrepareCiWaitTest(ReleaseCase):
         if self.sleeper.exists():
             self.assertFalse(process_runs(int(self.sleeper.read_text(encoding="utf-8"))))
         self.assert_only_the_lock_file()
+
+    # The record of a result of CI that is not green, which prepare writes only with
+    # --no-ci-block, for publish and verify to read.
+    def ci_record(self):
+        return self.home / "ws" / "reviews" / PROJECT / "release" / f"{LINE}.0-ci.txt"
+
+    def test_with_no_ci_block_a_red_run_lets_the_release_go_on_and_names_each_run(self):
+        # A run with a failed job fails prepare at the step of CI. With --no-ci-block
+        # and the same entry file, the run is in progress until the product's check in
+        # the clean clone has started; then it fails, and that check ends only once the
+        # wait for CI has ended. prepare passes on the same release commit: it names
+        # both runs of the commit and that the release goes on, in its output, its log
+        # and the record, stages its files, and its last line names the option.
+        self.clone_check(f"touch {self.mark}; while [ ! -e {self.go} ]; do sleep {POLL}; done")
+        red = {"id": 11, "status": "completed", "conclusion": "failure"}
+        green = {"id": 12, "status": "completed", "conclusion": "success"}
+        self.api.runs = [red, green]
+        self.api.jobs = {11: [FAILED_JOB], 12: [SUCCESS]}
+        self.go.write_text("", encoding="utf-8")
+        self.assert_failed_at(self.prepare(), release.STEPS[1], "ci-green exited 1")
+        head = self.origin_head()
+        self.go.unlink()
+        self.mark.unlink(missing_ok=True)
+        self.api.runs = [{"id": 11, "status": "in_progress"}, green]
+        self.api.jobs = {11: [RUNNING], 12: [SUCCESS]}
+        failed = []
+
+        def fail_ci():
+            self.api.runs = [red, green]
+            self.api.jobs = {11: [FAILED_JOB], 12: [SUCCESS]}
+            failed.append(True)
+
+        self.when(self.mark.exists, fail_ci)
+        self.when(lambda: bool(failed) and not ci_green_processes(self.product),
+                  lambda: self.go.write_text("", encoding="utf-8"))
+        code, out, _ = result = self.prepare(options=("--no-ci-block",))
+        self.assertEqual(code, 0, result)
+        self.assertEqual(self.origin_head(), head)
+        named = [f"jig release: CI run 11 of {head}: completed, conclusion failure",
+                 f"jig release: CI run 12 of {head}: completed, conclusion success",
+                 "jig release: CI not green on the release commit; the release goes on "
+                 "(--no-ci-block)"]
+        lines = out.splitlines()
+        self.assertEqual(lines[lines.index(named[0]):lines.index(named[0]) + 3], named)
+        self.assertEqual(self.ci_record().read_text(encoding="utf-8"),
+                         "".join(f"{line}\n" for line in named))
+        log = pathlib.Path(out.split("; output in ", 1)[1].splitlines()[0])
+        self.assertIn("\n".join(named), log.read_text(encoding="utf-8"))
+        self.assertTrue((self.staging / "SHA256SUMS").exists())
+        self.assertEqual(lines[-1], f"jig release: {PROJECT} {LINE}.0 is prepared: {head}, "
+                                    f"with CI not green (--no-ci-block)")
+
+    def test_with_no_ci_block_a_run_that_could_not_start_passes_and_a_rerun_drops_its_record(self):
+        # The only run of the release commit completed with startup_failure and no job.
+        # With --no-ci-block prepare passes with the line of that run and writes the
+        # record. A rerun without the option fails at the step of CI, and the record of
+        # the first run is gone.
+        self.api.runs = [{"id": 11, "status": "completed", "conclusion": "startup_failure"}]
+        self.api.jobs = {11: []}
+        code, out, _ = result = self.prepare(options=("--no-ci-block",))
+        self.assertEqual(code, 0, result)
+        head = self.origin_head()
+        self.assertIn(f"jig release: CI run 11 of {head}: completed, conclusion "
+                      f"startup_failure\n", out)
+        self.assertTrue(self.ci_record().exists())
+        self.assert_failed_at(self.prepare(), release.STEPS[1], "cannot turn green")
+        self.assertFalse(self.ci_record().exists())
+
+    def test_with_no_ci_block_a_proof_that_fails_still_fails_and_names_no_run(self):
+        # CI failed and the product's check fails in the clean clone: with --no-ci-block
+        # prepare fails at the clean-clone proof, prints no line of a run, and writes no
+        # record.
+        self.api.runs = [{"id": 11, "status": "completed", "conclusion": "failure"}]
+        self.api.jobs = {11: [FAILED_JOB]}
+        self.change_product({"break-check": ""})
+        code, out, err = result = self.finish(self.start_prepare(("--no-ci-block",)))
+        self.assert_failed_at(result, "the clean-clone proof", "make check exited")
+        self.assertNotIn("CI run", out)
+        self.assertFalse(self.ci_record().exists())
+        self.assert_only_the_lock_file()
+
+    def test_with_no_ci_block_an_api_that_does_not_answer_still_fails_the_step_of_ci(self):
+        self.api.status = 503
+        result = self.finish(self.start_prepare(("--no-ci-block",)))
+        self.assert_failed_at(result, "CI green on the release commit", "ci-green exited 2")
+        self.assertFalse(self.ci_record().exists())
+
+    def test_with_no_ci_block_runs_that_cannot_be_read_after_the_wait_fail_the_step_of_ci(self):
+        # The API answers the wait, which ends not green on a failed job, and then
+        # refuses every read of the runs, so prepare cannot name them: it fails at the
+        # step of CI with the line that says so, after the proof, and writes no record.
+        self.api.runs = [{"id": 11, "status": "completed", "conclusion": "failure"}]
+        self.api.jobs = {11: [FAILED_JOB]}
+        self.api.jobs_read = False
+        self.api.RequestHandlerClass = RunsRefusedAfterJobsHandler
+        result = self.finish(self.start_prepare(("--no-ci-block",)))
+        self.assert_failed_at(result, "CI green on the release commit",
+                              f"the runs of {self.origin_head()} could not be read: ")
+        self.assertIn("jig release: prepare 3/7: the clean-clone proof\n", result[1])
+        self.assertFalse(self.ci_record().exists())
+
+    def test_with_no_ci_block_a_green_run_writes_no_record_and_a_red_ci_green_row_goes_on(self):
+        # CI is green, and checks.tsv has a row ci-green that exits 1. With --no-ci-block
+        # the step of the rows passes with the line of that row, no record is written,
+        # and the last line is that of a green release.
+        self.api.jobs = {11: [SUCCESS]}
+        self.add_rows(f"ci-green\tfalse\t{ACCOUNT}\t60")
+        code, out, _ = result = self.prepare(options=("--no-ci-block",))
+        self.assertEqual(code, 0, result)
+        lines = out.splitlines()
+        self.assertIn("jig release: the row ci-green: not green; the release goes on "
+                      "(--no-ci-block)", lines)
+        self.assertNotIn("CI not green", out)
+        self.assertFalse(self.ci_record().exists())
+        self.assertEqual(lines[-1], f"jig release: {PROJECT} {LINE}.0 is prepared: "
+                                    f"{self.origin_head()}, files in {self.staging}")
+
+    def test_a_second_no_ci_block_and_one_with_skip_check_ci_green_are_refused_at_once(self):
+        # Each is refused with exit 1 and one line before the first step: the line,
+        # the origin and the record of an earlier run stay as they were.
+        self.ci_record().parent.mkdir(parents=True)
+        self.ci_record().write_text("an earlier result\n", encoding="utf-8")
+        before = self.origin_head()
+        for options, line in (
+                (("--no-ci-block", "--no-ci-block"),
+                 "jig release: refused: no-ci-block: given more than once; it takes no value"),
+                (("--no-ci-block", "--skip-check", "ci-green"),
+                 "jig release: --no-ci-block already covers the row ci-green; give no "
+                 "--skip-check ci-green")):
+            with self.subTest(options=options):
+                result = run([RELEASE, PROJECT, "prepare", "--entry", self.entry, "--trailer",
+                              TRAILER, *options], env=self.tmux_env(), cwd=self.dev)
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (1, "", f"{line}\n"))
+        self.assertEqual(self.origin_head(), before)
+        self.assertEqual(self.ci_record().read_text(encoding="utf-8"), "an earlier result\n")
+
+
+class RunsRefusedAfterJobsHandler(FakeApiHandler):
+    """The fake API, except that once it has answered a read of jobs, it refuses every
+    read of the runs of a commit.
+
+    ci-green reads the runs and then their jobs, and ends at a failed job, so a read of
+    the runs after that is the one that prepare makes to name them.
+    """
+
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path.endswith("/actions/runs") and self.server.jobs_read:
+            self.send_error(503)
+            return
+        if path.endswith("/jobs"):
+            self.server.jobs_read = True
+        super().do_GET()
 
 
 # A process that holds the lock of a prepare that runs: it takes flock on the file that

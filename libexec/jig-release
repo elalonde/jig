@@ -2,6 +2,7 @@
 """Prepare, publish and verify a release of a project.
 
 usage: jig release <project> prepare --entry <file> --trailer <line> [--skip-check <name>]
+                                     [--no-ci-block]
        jig release <project> publish [--dry-run]
        jig release <project> verify <version>
 
@@ -26,6 +27,30 @@ does not read the exit file of a row of another account; every other step runs a
 without the option, and the last line ends "with the row <name> skipped". The option
 does not change the release commit, so a rerun with it after the row failed goes on
 with the release commit of the run before.
+
+--no-ci-block lets one release go on when CI of the release commit is not green, and
+is given only on Eric's word for that release; no conf key or environment variable
+gives it. It changes only exit 1 of the wait for CI (a red job, a run that cannot turn
+green, no job, or "CI not finished"): that wait runs to its end as without the option,
+does not end the clean-clone proof, and leaves SIGINT and SIGTERM working. Exit 2, an
+answer that could not be read, still fails the step. Once the proof has passed, prepare
+reads the runs of the release commit (GET /repos/<owner>/<repo>/actions/runs?head_sha=
+<commit>, each page) and prints one line for each, "jig release: CI run <run ID> of
+<commit>: <status>, conclusion <conclusion>" (none when the API gives none), or
+"jig release: CI of <commit>: no run", then "jig release: CI not green on the release
+commit; the release goes on (--no-ci-block)". A read that fails fails the step with
+"... the runs of <commit> could not be read: <reason>", because such a release must
+name its runs. The same lines go into the log and into the record
+~/ws/reviews/<project>/release/<X.Y.Z>-ci.txt, which publish adds to the notes of the
+GitHub release and which lets verify pass with CI of master not green. Each run of
+prepare removes the record of its version before its first step, after its refusals,
+so that the record holds only the result of the last run. With the option, exit 1 of
+the row ci-green prints "jig release: the row ci-green: not green; the release goes on
+(--no-ci-block)" in place of failing the step of the rows; another exit code still
+fails it. The last line of such a release ends "with CI not green (--no-ci-block)".
+prepare refuses, before its first step, a second --no-ci-block and --no-ci-block with
+--skip-check ci-green: --skip-check never changes the step of CI, so only this option
+lets a release pass with CI not green, and it covers the row too.
 
   the change log entry and the release commit: the file that --entry names holds the
     prose of the entry, with the four parts "What changed:", "Files and formats:",
@@ -317,7 +342,7 @@ import jig_clones  # noqa: E402
 import jig_units  # noqa: E402
 
 USAGE = ("usage: jig release <project> prepare --entry <file> --trailer <line> "
-         "[--skip-check <name>]\n"
+         "[--skip-check <name>] [--no-ci-block]\n"
          "       jig release <project> publish [--dry-run]\n"
          "       jig release <project> verify <version>")
 LINE_FORM = re.compile(r"[0-9]+\.[0-9]+")
@@ -420,6 +445,15 @@ STEPS = (
     "the rows of checks.tsv",
     "SHA256SUMS",
 )
+# The row of checks.tsv that reads CI of the release commit, which --no-ci-block covers
+# as it covers the step of CI; the lines that --no-ci-block adds; and the record of
+# them that publish and verify read.
+CI_GREEN_ROW = "ci-green"
+NO_CI_BLOCK = "--no-ci-block"
+CI_GOES_ON = (f"jig release: CI not green on the release commit; the release goes on "
+              f"({NO_CI_BLOCK})")
+CI_RECORD = "{version}-ci.txt"
+RUNS_PAGE = 100
 
 
 def product_clone(dev):
@@ -821,7 +855,7 @@ class Background:
 
 
 class Prepare:
-    def __init__(self, project, entry_file, trailer, skip_checks=()):
+    def __init__(self, project, entry_file, trailer, skip_checks=(), no_ci_block=0):
         self.project = project
         self.entry_file = entry_file
         self.trailer = trailer
@@ -841,6 +875,16 @@ class Prepare:
         if len(skip_checks) > 1:
             jig_units.refuse("skip-check", "given more than once; it skips one row")
         self.skip_check = skip_checks[0] if skip_checks else None
+        # no_ci_block counts the times the option was given, so that a second one is
+        # refused with its reason rather than read as a usage error.
+        if no_ci_block > 1:
+            jig_units.refuse("no-ci-block", "given more than once; it takes no value")
+        self.no_ci_block = bool(no_ci_block)
+        # --skip-check ci-green would only hide the row that this option already lets go
+        # on; asking for both says that the release unit misread one of them.
+        if self.no_ci_block and self.skip_check == CI_GREEN_ROW:
+            raise jig_units.Refused(f"{NO_CI_BLOCK} already covers the row {CI_GREEN_ROW}; "
+                                    f"give no --skip-check {CI_GREEN_ROW}")
         if self.skip_check is not None and self.skip_check not in row_names(self.dev):
             jig_units.refuse("skip-check", f"{self.dev / 'checks.tsv'} has no row "
                                            f"{self.skip_check}")
@@ -858,6 +902,8 @@ class Prepare:
         self.armed = False
         self.ci_code = None
         self.ci_output = ""
+        # True once the wait for CI ended not green and --no-ci-block let the run go on.
+        self.ci_not_green = False
 
     def logged(self, command, cwd, capture=False, env=None, show=None, sweep=False):
         """Run a command with its output in the log; return the code, and the text if asked.
@@ -1037,9 +1083,14 @@ class Prepare:
             if isinstance(error, OSError):
                 error = f"{error.filename or 'a file'}: {error.strerror or error}"
             return self.failed(self.step, error)
+        notes = []
         if self.skip_check is not None:
+            notes.append(f"with the row {self.skip_check} skipped")
+        if self.ci_not_green:
+            notes.append(f"with CI not green ({NO_CI_BLOCK})")
+        if notes:
             print(f"jig release: {self.project} {self.version} is prepared: {self.commit}, "
-                  f"with the row {self.skip_check} skipped")
+                  + ", ".join(notes))
         else:
             print(f"jig release: {self.project} {self.version} is prepared: {self.commit}, "
                   f"files in {self.staging}")
@@ -1075,10 +1126,16 @@ class Prepare:
         The wait for CI takes about as long as the clean-clone proof, and the two read
         nothing of each other, so the proof runs while CI is awaited. Both must pass
         before the release files. A failure of either ends the other at once: a red
-        CI run stops the long build, and a failed build stops the wait.
+        CI run stops the long build, and a failed build stops the wait. With
+        --no-ci-block a wait that ends not green is no failure, so it stops nothing.
         """
+        # The record of an earlier run would let publish and verify pass on a result
+        # that this run has not seen. The fetch of the first step can still change the
+        # version, so that step removes the record of the version it finds as well.
+        self.remove_record(self.early_version())
         self.begin(1)
         self.release_commit()
+        self.remove_record(self.version)
         self.begin(2)
         self.start_wait()
         self.begin(3)
@@ -1086,7 +1143,7 @@ class Prepare:
         try:
             # A wait that failed before the proof began sent no signal, because
             # nothing was armed yet; it stops the proof before its first command.
-            if self.wait.process.returncode not in (None, 0):
+            if self.wait_stops(self.wait.process.returncode):
                 self.armed = False
                 ignore_stop_signals()
                 raise WaitFailed(WAIT_FAILED)
@@ -1222,8 +1279,17 @@ class Prepare:
     def on_wait_end(self, code):
         # Runs in the reader thread of the wait. Only the main thread can stop the
         # command of the proof, so it gets a signal that interrupts its wait.
-        if code != 0 and self.armed:
+        if self.wait_stops(code) and self.armed:
             signal.pthread_kill(threading.main_thread().ident, WAIT_FAILED)
+
+    def wait_stops(self, code):
+        """Tell whether an exit code of the wait for CI fails the run at once.
+
+        None is a wait that still runs. With --no-ci-block, exit 1 says only that CI is
+        not green, which the option lets this release pass; exit 2 says that CI could
+        not be read at all, which no option passes.
+        """
+        return code not in (None, 0) and not (self.no_ci_block and code == 1)
 
     def on_stop_signal(self, signum, _frame):
         # The first stop wins. Neither a second stop signal nor a failure of the wait for
@@ -1271,9 +1337,65 @@ class Prepare:
     def ci_result(self):
         """End the step of CI with the result of its wait, once the proof has passed."""
         self.end_wait()
-        if self.ci_code != 0:
-            self.step = STEPS[1]
+        if self.ci_code == 0:
+            return
+        self.step = STEPS[1]
+        if self.wait_stops(self.ci_code):
             raise StepFailed(self.ci_reason())
+        # Not green, and --no-ci-block lets the release go on. The wait names a run only
+        # when it cannot turn green, so the runs are read here to name each one, in the
+        # state they have now that the proof is over.
+        lines = self.run_lines()
+        lines.append(CI_GOES_ON)
+        text = "".join(f"{line}\n" for line in lines)
+        print(text, end="", flush=True)
+        self.note(text)
+        self.record(self.version).write_text(text, encoding="utf-8")
+        self.ci_not_green = True
+
+    def run_lines(self):
+        """Return one line for each run of the release commit, or the line of no run."""
+        commit = self.commit
+        api = (os.environ.get("JIG_GITHUB_API") or GITHUB_API).rstrip("/")
+        runs = []
+        try:
+            token = read_token(self.project)
+            base = f"{api}/repos/{origin_slug(self.product)}/actions/runs?head_sha={commit}"
+            page = 1
+            while True:
+                url = f"{base}&per_page={RUNS_PAGE}&page={page}"
+                answer = http_json(url, token=token)
+                batch = answer.get("workflow_runs") if isinstance(answer, dict) else None
+                if not isinstance(batch, list) or not all(isinstance(run, dict)
+                                                          for run in batch):
+                    raise StepFailed(f"{url} gave no list of workflow runs")
+                runs.extend(batch)
+                if len(batch) < RUNS_PAGE:
+                    break
+                page += 1
+        except StepFailed as error:
+            raise StepFailed(f"the runs of {commit} could not be read: {error}") from None
+        if not runs:
+            return [f"jig release: CI of {commit}: no run"]
+        return [f"jig release: CI run {run.get('id')} of {commit}: {run.get('status')}, "
+                f"conclusion {run.get('conclusion') or 'none'}" for run in runs]
+
+    def record(self, version):
+        return self.releases / CI_RECORD.format(version=version)
+
+    def early_version(self):
+        """Return the version that the product clone gives before the first step, or None.
+
+        A clone that git cannot read gives none; the first step then fails on it.
+        """
+        try:
+            return next_version(self.product, self.line)[0]
+        except StepFailed:
+            return None
+
+    def remove_record(self, version):
+        if version is not None:
+            self.record(version).unlink(missing_ok=True)
 
     def clean_clone(self):
         make_private_dirs(self.scratch_root)
@@ -1439,7 +1561,12 @@ class Prepare:
                 # while it waits, not only in the log.
                 code, output = self.logged([ROOT / "libexec" / "jig-run-check", self.project,
                                             name], self.dev, show=jig_checks.is_wait_line)
-                if code != 0:
+                if code == 1 and self.no_ci_block and name == CI_GREEN_ROW:
+                    # The row reads CI of the release commit again, which the option
+                    # lets this release pass; any other exit is a fault of the row.
+                    print(f"jig release: the row {CI_GREEN_ROW}: not green; the release "
+                          f"goes on ({NO_CI_BLOCK})", flush=True)
+                elif code != 0:
                     raise StepFailed(f"the row {name} exited {code}: {last_line(output)}")
 
     def say_skipped(self):
@@ -2230,7 +2357,12 @@ def parse(argv):
     options = {}
     # A second --skip-check is no usage error: prepare refuses it with its reason.
     skip_checks = []
+    no_ci_block = 0
     while words:
+        if words[0] == NO_CI_BLOCK:
+            no_ci_block += 1
+            words = words[1:]
+            continue
         if words[0] == "--skip-check" and len(words) >= 2:
             skip_checks.append(words[1])
             words = words[2:]
@@ -2247,7 +2379,7 @@ def parse(argv):
             or "\n" in trailer:
         return None
     return project, command, {"entry_file": options["--entry"], "trailer": trailer,
-                              "skip_checks": skip_checks}
+                              "skip_checks": skip_checks, "no_ci_block": no_ci_block}
 
 
 def main(argv):
