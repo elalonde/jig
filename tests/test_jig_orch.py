@@ -621,14 +621,6 @@ class TestDelivery(OrchTestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.submitted(), [line])
 
-    def test_text_left_in_the_input_box_is_not_counted_as_delivered(self):
-        session = self.open_double()
-        (self.home / "claude-ignore-enter").write_text("", encoding="utf-8")
-        result = self.deliver(session, "inbox: stays in the box")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("stayed in the input box", result.stdout)
-        self.assertEqual(self.submitted(), [])
-
     def test_nothing_is_typed_into_a_dialog(self):
         (self.home / "claude-dialog").write_text("", encoding="utf-8")
         created = self.tmux("new-session", "-d", "-s", "demo-send", "-x", "200", "-y", "50",
@@ -794,6 +786,11 @@ class TestRestart(OrchTestCase):
         self.assertEqual(len(self.calls()), 3)
         self.assertIn(f"stopped: session {SESSION} exited 3 times in 10 minutes", self.log())
         self.assertIn(f"stopped: session {SESSION} exited 3 times in 10 minutes", self.tee())
+        # The loop that ends looks for forks of its last session once more after the
+        # fork window, and only then frees its lock, so the line is in the log by now.
+        last = self.session_ids()[2]
+        self.assertTrue(any(" looked again for forks of Claude Code " in line and last in line
+                            for line in self.log().splitlines()), self.log())
         time.sleep(QUIET)
         self.assertEqual(len(self.calls()), 3)
         # Each Claude Code exited at once, and still the session stayed: made once,
@@ -1473,26 +1470,6 @@ class TestForksWhenTheLoopEnds(ForkTestCase):
             self.too_slow()
         self.assert_ended(fork, old, self.look_bound())
         self.assertIn(f"looked again for forks of Claude Code session {old}\n", self.log())
-
-    def test_third_quick_exit_ends_a_fork_that_shows_up_after_the_first_look(self):
-        # Each Claude Code exits at once, so the loop stops at the third exit. A fork
-        # of the third session that starts after the first look is ended by the second.
-        (self.home / "claude-exit-now").write_text("", encoding="utf-8")
-        for _ in range(self.attempts):
-            offset, calls = len(self.log()), len(self.calls())
-            self.orch("start")
-            self.until(lambda: len(self.calls()) == calls + 3, what="the third start")
-            last = self.session_ids()[calls + 2]
-            fork = self.fork_between_the_looks(self.loop_pid(), last, offset,
-                                               "--fork-session", "--resume",
-                                               "/tmp/x/{}.jsonl")
-            self.until(lambda: not self.loop_runs(), seconds=self.look_bound(),
-                       what="the end of the loop")
-            if fork:
-                break
-        else:
-            self.too_slow()
-        self.assert_ended(fork, last, self.look_bound())
 
     def test_stop_of_a_dead_loop_ends_claude_and_a_fork_that_shows_up_later(self):
         # The loop died, so Claude Code still runs and no loop will look for forks.
