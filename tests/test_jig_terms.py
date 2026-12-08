@@ -433,6 +433,100 @@ class TermsAddedTest(TermsCase):
                            "git rev-parse failed")
 
 
+def catalogs_not_read(count):
+    """The line on stderr for count catalog files whose contents were not read."""
+    return (f"jig terms check: {count} files of translation catalogs not read "
+            "(i18n/<tag>/, tag not en)")
+
+
+class TermsCatalogTest(TermsCase):
+    """Translation catalogs: files in a directory per language under the catalog
+    directory, as fr or en-US.
+
+    For a language other than English, their paths are read and their contents
+    are not, in the product tree, in a directory and in a staged commit.
+    """
+
+    def assert_not_read(self, result, count):
+        """The run exits 0, prints no match and only the line with the count."""
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.splitlines(), [catalogs_not_read(count)])
+
+    def test_a_term_in_a_french_catalog_of_the_product_is_not_read(self):
+        # Two French catalog files hold a term in their contents: no match, exit 0,
+        # and one line on stderr that counts both files.
+        self.commit("Add French", {"i18n/fr/app.ftl": f"titre = {FIRST}\n",
+                                   "i18n/fr/help.ftl": f"aide = {SECOND}\n"})
+        self.assert_not_read(self.terms(), 2)
+
+    def test_a_term_in_an_english_catalog_of_the_product_is_found(self):
+        # The catalogs en and en-US are English, so their contents are read: each
+        # term gives its match, exit 1, and no line of unread catalogs.
+        self.commit("Add English", {"i18n/en/app.ftl": f"title = {FIRST}\n",
+                                    "i18n/en-US/app.ftl": f"title = {SECOND}\n"})
+        result = self.terms()
+        self.assert_found(result, [f"demo/i18n/en-US/app.ftl:1: {SECOND_LINE}",
+                                   f"demo/i18n/en/app.ftl:1: {FIRST_LINE}"])
+        self.assertEqual(result.stderr, "")
+
+    def test_a_term_in_the_name_of_a_french_catalog_file_is_found_in_the_path(self):
+        # The file name holds one term and the contents the other: the path is
+        # still read and gives its match, while the contents give none.
+        self.commit("Add French", {f"i18n/fr/{SECOND.lower()}.ftl": f"titre = {FIRST}\n"})
+        result = self.terms()
+        self.assert_found(result, [f"demo/i18n/fr/***.ftl: {SECOND_LINE} in the path"])
+        self.assertEqual(result.stderr.splitlines(), [catalogs_not_read(1)])
+
+    def test_a_part_that_is_no_language_tag_and_a_file_named_by_a_tag_are_read(self):
+        # FR is not lower case, french is too long, and the third file is named by
+        # the tag fr itself, so none of them is in a catalog: each term is found.
+        self.commit("Add files", {"i18n/FR/app.ftl": f"{FIRST}\n",
+                                  "i18n/french/app.ftl": f"{SECOND}\n",
+                                  "po/i18n/fr": f"{FIRST}\n"})
+        result = self.terms()
+        self.assert_found(result, [f"demo/i18n/FR/app.ftl:1: {FIRST_LINE}",
+                                   f"demo/i18n/french/app.ftl:1: {SECOND_LINE}",
+                                   f"demo/po/i18n/fr:1: {FIRST_LINE}"])
+        self.assertEqual(result.stderr, "")
+
+    def unpacked(self, tag):
+        """A folder of unpacked archives, as a release unpacks its tar archive.
+
+        The term stands in a catalog of a vendored library, deep in the archive.
+        """
+        folder = self.tmp / "unpacked"
+        self.write(folder, {
+            f"demo-0.4.1.tar.gz/demo-0.4.1/vendor/lib/i18n/{tag}/lib.ftl": f"mon = {FIRST}\n",
+            "demo-0.4.1.tar.gz/demo-0.4.1/README.md": "A tool.\n"})
+        return folder
+
+    def test_a_french_catalog_deep_in_an_unpacked_archive_is_not_read(self):
+        self.assert_not_read(self.terms("check", "demo", str(self.unpacked("fr"))), 1)
+
+    def test_an_english_catalog_deep_in_an_unpacked_archive_is_read(self):
+        folder = self.unpacked("en")
+        result = self.terms("check", "demo", str(folder))
+        self.assert_found(result, [f"{folder}/demo-0.4.1.tar.gz/demo-0.4.1/vendor/lib/i18n/"
+                                   f"en/lib.ftl:1: {FIRST_LINE}"])
+
+    def test_help_tells_how_translation_catalogs_are_read(self):
+        # The help text gives the rule in words, with the line it prints.
+        result = self.terms("--help")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("Translation catalogs in languages other than English are read by "
+                      "path only", result.stdout)
+        self.assertIn(catalogs_not_read("<n>"), result.stdout)
+
+    def test_a_line_that_a_commit_adds_to_a_french_catalog_is_not_read(self):
+        # The staged commit adds a French catalog file with a term in a line, and
+        # the term is not in its path: no match, exit 0, and the line on stderr.
+        self.write(self.product, {"i18n/fr/app.ftl": f"titre = {FIRST}\n"})
+        self.git("add", "-A")
+        self.assert_not_read(run([TERMS, "check", "demo", "--staged", self.product],
+                                 env=self.env()), 1)
+
+
 class TermsUsageTest(TermsCase):
     def test_usage_errors_exit_two(self):
         for args in ([], ["check"], ["scan", "demo"], ["check", "Bad/Name"],

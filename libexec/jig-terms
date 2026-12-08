@@ -89,6 +89,38 @@ USAGE_ERROR = 2
 # The options of the two hooks: what a commit stages, and its message.
 STAGED = "--staged"
 MESSAGE = "--message"
+# The name of the directory that holds translation catalogs, one directory below
+# it for each language. Comments here call it the catalog directory, because lint
+# A reads its name, a word with digits in it, as a unit ID in a comment or a
+# docstring.
+CATALOG_DIRECTORY = "i18n"
+# A language tag, the part of a catalog path just below the catalog directory:
+# two or three lower-case letters, then subtags of "-" or "_" and one to eight
+# letters or digits, as in fr, pt-BR, zh_CN or sr-Latn. FR or french is no tag.
+LANGUAGE_TAG = re.compile(r"[a-z]{2,3}(?:[-_][A-Za-z0-9]{1,8})*")
+CATALOGS_NOT_READ = ("jig terms check: {} files of translation catalogs not read "
+                     "(i18n/<tag>/, tag not en)")
+# The part of the help text on translation catalogs, printed after the docstring.
+# It is a string of its own because it must name the catalog directory, which
+# lint A would refuse in the docstring.
+CATALOG_HELP = """\
+Translation catalogs in languages other than English are read by path only, because
+everyday words of other languages match private terms by chance. A file whose path
+has a part i18n, in lower case and at any depth, then a part that is a language tag
+other than en, then at least one more part, as i18n/fr/main.ftl or
+vendor/lib/i18n/pt-BR/strings.po, has its path read and its contents not read. A
+language tag is two or three lower-case letters, then any number of subtags, each a
+"-" or "_" and one to eight letters or digits; en, en-US and en_GB all count as en,
+and FR or french is no tag. A file named by the tag itself, as i18n/fr, is read.
+The path the rule looks at starts at the root of the product clone, at <directory>
+(so <archive>/<path in the archive> in a folder of unpacked archives), or at the
+root of the work tree with --staged, where a new path in a catalog still counts
+but the lines and binary files that the commit adds there do not. The rule has no
+setting, and --message is not affected. When it leaves files unread, one line on
+stderr at the end gives their number:
+  jig terms check: <n> files of translation catalogs not read (i18n/<tag>/, tag not en)
+It does not change the exit code. A private term in the contents of such a file is
+therefore not found."""
 
 
 class Failed(Exception):
@@ -233,6 +265,24 @@ def text_matches(shown, text, finders):
     return [f"{shown}:{line}: {label}" for line, _, label in sorted(found)]
 
 
+def in_foreign_catalog(name):
+    """Return whether the file at path name is in a translation catalog not in English.
+
+    Such a file lies below the catalog directory and then a language tag, at any
+    depth, with at least one more part after the tag, for a tag whose language is
+    not en; en-US and en_GB count as en. Everyday words of other languages match
+    private terms by chance, so the check reads the path of such a file but not
+    its contents. A file named by the tag itself is no catalog and is read.
+    """
+    parts = name.split("/")
+    for index in range(len(parts) - 2):
+        tag = parts[index + 1]
+        if parts[index] == CATALOG_DIRECTORY and LANGUAGE_TAG.fullmatch(tag) \
+                and re.split(r"[-_]", tag)[0] != "en":
+            return True
+    return False
+
+
 def read_bytes(path, shown):
     try:
         return pathlib.Path(path).read_bytes()
@@ -240,15 +290,22 @@ def read_bytes(path, shown):
         raise Failed(f"cannot read {shown}: {error.strerror}") from None
 
 
-def scan_file(path, name, finders, shown_root=None):
+def scan_file(path, name, finders, shown_root=None, not_read=None, place=None):
     """Print and return the matches of one file, searched by name and by its bytes.
 
     The printed path is name, or shown_root/name with shown_root given; shown_root is
-    not searched, but a term in it is masked all the same.
+    not searched, but a term in it is masked all the same. With a list not_read,
+    the bytes of a file in a translation catalog not in English are not read, and
+    its printed path is added to that list instead. That rule reads place, the path
+    from the root of the tree the file is in, which defaults to name. Without the
+    list every file is read whole, as the privacy scan needs.
     """
     shown = masked(name if shown_root is None else f"{shown_root}/{name}", finders)
     lines = path_matches(shown, name, finders)
-    lines += text_matches(shown, decode(read_bytes(path, shown)), finders)
+    if not_read is not None and in_foreign_catalog(name if place is None else place):
+        not_read.append(shown)
+    else:
+        lines += text_matches(shown, decode(read_bytes(path, shown)), finders)
     for line in lines:
         print(line, flush=True)
     return len(lines)
@@ -277,11 +334,17 @@ def regular_files(directory):
     return sorted(names)
 
 
-def scan_directory(directory, shown_root, finders):
-    """Scan every regular file under directory; paths print under shown_root."""
+def scan_directory(directory, shown_root, finders, not_read=None):
+    """Scan every regular file under directory; paths print under shown_root.
+
+    With a list not_read, the catalog rule of scan_file reads the path below
+    directory, so in a folder of unpacked archives it also finds a catalog deep
+    inside an archive.
+    """
     count = 0
     for name in regular_files(directory):
-        count += scan_file(pathlib.Path(directory) / name, name, finders, shown_root)
+        count += scan_file(pathlib.Path(directory) / name, name, finders, shown_root,
+                           not_read)
     return count
 
 
@@ -313,10 +376,11 @@ def listed_files(product):
         raise Failed(f"git cannot list the files of {product}") from None
 
 
-def scan_product(product, project, finders):
+def scan_product(product, project, finders, not_read):
     count = 0
     for name in listed_files(product):
-        count += scan_file(product / name, f"{project}/{name}", finders)
+        count += scan_file(product / name, f"{project}/{name}", finders,
+                           not_read=not_read, place=name)
     return count
 
 
@@ -546,8 +610,13 @@ def held_length(name, directories):
     return held
 
 
-def staged(project, work_tree, finders):
-    """Print and count the matches that the next commit of the work tree adds."""
+def staged(project, work_tree, finders, not_read):
+    """Print and count the matches that the next commit of the work tree adds.
+
+    In a translation catalog not in English, a new path still counts, but the
+    lines that the commit adds there, and a binary file that it adds or changes
+    there, are not read; the printed path goes to the list not_read.
+    """
     root = work_tree_root(work_tree)
     base = staged_base(root)
     entries = staged_entries(root, base)
@@ -563,7 +632,9 @@ def staged(project, work_tree, finders):
             if directories is None:
                 directories = head_directories(root) if base == "HEAD" else set()
             lines += path_matches(shown, name, finders, held_length(name, directories))
-        if mode != GITLINK:
+        if mode != GITLINK and in_foreign_catalog(name):
+            not_read.append(shown)
+        elif mode != GITLINK:
             binary, added = added_lines(section)
             if binary:
                 lines += text_matches(shown, staged_blob(root, shown, obj), finders)
@@ -590,11 +661,24 @@ def check_added(project, option, place):
     """Run the check of one hook: --staged on a work tree, or --message on a file."""
     conf = jig_units.read_conf(project)
     finders = [term_finder(pathlib.Path(conf["REPO"]) / TERMS_FILE)]
+    not_read = []
     if option == STAGED:
-        count = staged(project, place, finders)
+        count = staged(project, place, finders, not_read)
     else:
+        # A message has no path, so no catalog rule applies to it.
         count = message(place, finders)
+    report_not_read(not_read)
     return 1 if count else 0
+
+
+def report_not_read(not_read):
+    """Print the count of catalog files whose contents were not read, if any.
+
+    One line in all, at the end, and none for each file: the count shows that the
+    rule was used, without a long list in the output of every run.
+    """
+    if not_read:
+        print(CATALOGS_NOT_READ.format(len(not_read)), file=sys.stderr, flush=True)
 
 
 def check(project, directory=None):
@@ -604,16 +688,21 @@ def check(project, directory=None):
     product = product_clone(repo, project)
     if directory is not None and not pathlib.Path(directory).is_dir():
         raise Failed(f"{directory} is not a directory")
-    count = scan_product(product, project, finders)
+    not_read = []
+    count = scan_product(product, project, finders, not_read)
     count += scan_messages(product, conf["BRANCH"], finders)
     if directory is not None:
-        count += scan_directory(directory, str(directory).rstrip("/") or "/", finders)
+        count += scan_directory(directory, str(directory).rstrip("/") or "/", finders,
+                                not_read)
+    report_not_read(not_read)
     return 1 if count else 0
 
 
 def main(argv):
     if argv[:1] in (["-h"], ["--help"]):
         print(__doc__.strip())
+        print()
+        print(CATALOG_HELP)
         return 0
     hook_form = len(argv) == 4 and argv[2] in (STAGED, MESSAGE)
     if len(argv) not in (2, 3) and not hook_form or argv[0] != "check" \
