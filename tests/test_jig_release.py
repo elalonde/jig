@@ -122,6 +122,9 @@ class ReleaseCase(TempTestCase):
     master, from before the line, and three on the line.
     """
 
+    # The name of the fixture project; a case that needs another name sets its own.
+    project = PROJECT
+
     def setUp(self):
         super().setUp()
         self.genv = self.env()
@@ -132,7 +135,7 @@ class ReleaseCase(TempTestCase):
         (self.bin / "sccache").symlink_to(FIXTURE_SCCACHE)
         self.sccache_log = self.tmp / "sccache.log"
         self.srv = self.tmp / "srv"
-        (self.srv / "checks" / PROJECT).mkdir(parents=True)
+        (self.srv / "checks" / self.project).mkdir(parents=True)
         (self.srv / "hosts.toml").write_text(HOSTS, encoding="utf-8")
         # The socket of the private tmux server is a Unix socket path, which holds at
         # most 107 bytes. Under a deep TMPDIR, as in the clean clone of a release, the
@@ -146,9 +149,9 @@ class ReleaseCase(TempTestCase):
         self.make_product()
         config = self.home / ".config" / "jig"
         config.mkdir(parents=True)
-        (config / f"{PROJECT}.conf").write_text(
+        (config / f"{self.project}.conf").write_text(
             f"REPO={self.dev}\nBRANCH={LINE}\nIMPL_ACCOUNT={ACCOUNT}\n", encoding="utf-8")
-        (config / f"{PROJECT}-token").write_text(TOKEN + "\n", encoding="utf-8")
+        (config / f"{self.project}-token").write_text(TOKEN + "\n", encoding="utf-8")
         self.entry = self.tmp / "entry.md"
         self.entry.write_text(ENTRY, encoding="utf-8")
         self.write_copy("recompute", "0", self.dev_head())
@@ -170,7 +173,7 @@ class ReleaseCase(TempTestCase):
         # the product.
         self.own_tmpdir = self.tmp / "tmpdir"
         self.own_tmpdir.mkdir()
-        self.staging = self.home / "ws" / "reviews" / PROJECT / "release" / f"{LINE}.0"
+        self.staging = self.home / "ws" / "reviews" / self.project / "release" / f"{LINE}.0"
 
     def git(self, *args):
         return git_ok(self.genv, *args)
@@ -181,12 +184,12 @@ class ReleaseCase(TempTestCase):
 
     def make_dev(self):
         self.dev_origin = self.tmp / "dev-origin.git"
-        self.dev = self.tmp / f"{PROJECT}-dev"
+        self.dev = self.tmp / f"{self.project}-dev"
         self.git("init", "-q", "--bare", "-b", "master", self.dev_origin)
         self.git("init", "-q", "-b", "master", self.dev)
         self.git("-C", self.dev, "remote", "add", "origin", self.dev_origin)
         rows = ["name\tcommand\taccount\tcap_seconds", f"passes\techo fine\t{ACCOUNT}\t60",
-                f"recompute\tjig recompute {PROJECT} testdata\t{OTHER_ACCOUNT}\t600"]
+                f"recompute\tjig recompute {self.project} testdata\t{OTHER_ACCOUNT}\t600"]
         self.write(self.dev, {"checks.tsv": "\n".join(rows) + "\n",
                               "terms.txt": f"# private terms\n{TERM}\n",
                               "impl/log/old1-report.md": report("old1", "minor")})
@@ -209,7 +212,7 @@ class ReleaseCase(TempTestCase):
                           ".gitignore": "dist/\n"})
         self.commit(seed)
         self.git("-C", seed, "push", "-q", self.origin, LINE)
-        self.product = self.tmp / PROJECT
+        self.product = self.tmp / self.project
         self.git("clone", "-q", "-b", LINE, self.origin, self.product)
         self.git("-C", self.product, "config", "remote.origin.pushurl", str(self.origin))
 
@@ -244,7 +247,7 @@ class ReleaseCase(TempTestCase):
         self.write_copy("recompute", "0", self.dev_head())
 
     def write_copy(self, name, *lines):
-        path = self.srv / "checks" / PROJECT / f"{name}.exit"
+        path = self.srv / "checks" / self.project / f"{name}.exit"
         path.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
         return path
 
@@ -272,7 +275,7 @@ class ReleaseCase(TempTestCase):
         out = self.tmp / f"run{self.runs}"
         environment = " ".join(f"{key}={shlex.quote(value)}"
                                for key, value in self.tmux_env().items() if key.isidentifier())
-        command = [str(RELEASE), PROJECT, "prepare", "--entry", str(entry or self.entry),
+        command = [str(RELEASE), self.project, "prepare", "--entry", str(entry or self.entry),
                    "--trailer", TRAILER, *options]
         script = self.tmp / f"run{self.runs}.sh"
         script.write_text(
@@ -280,7 +283,7 @@ class ReleaseCase(TempTestCase):
             f"{shlex.join(command)} > {out}.out 2> {out}.err\n"
             f"echo $? > {out}.part && mv {out}.part {out}.code\n", encoding="utf-8")
         script.chmod(0o755)
-        started = run(["tmux", "new-session", "-d", "-s", f"{PROJECT}-impl-r{self.runs}",
+        started = run(["tmux", "new-session", "-d", "-s", f"{self.project}-impl-r{self.runs}",
                        str(script)], env=self.tmux_env())
         self.assertEqual(started.returncode, 0, started.stderr)
         code = pathlib.Path(f"{out}.code")
@@ -1697,6 +1700,97 @@ class PrepareCoveredRowTest(ReleaseCase):
         self.assertEqual(code, 0, result)
         self.assertIn("jig release: skipped the row covered (--skip-check)\n", out)
         self.assertNotIn("covered by the clean-clone proof", out)
+
+
+# A make that notes the folder and the words of each call, one call a line, with a tab
+# before each word. A call with -C stands for a row of checks.tsv: it makes nothing and
+# exits 0. Any other call is the version bump, the clean-clone proof or the offline
+# build, which go on to the real make, so that prepare can pass and reach the rows.
+NOTING_MAKE = """\
+#!/bin/sh
+{{ printf '%s' "$(pwd)"; for word in "$@"; do printf '\\t%s' "$word"; done; \
+printf '\\n'; }} >> {notes}
+if [ "$1" = -C ]; then exit 0; fi
+exec {make} "$@"
+"""
+
+
+class PrepareProofTargetRowsTest(ReleaseCase):
+    """Rows that only make targets of the clean-clone proof are covered by the proof.
+
+    The fixture project is named p, so the rows name the product clone ../p, and the
+    make on the PATH is the one that NOTING_MAKE holds.
+    """
+
+    project = "p"
+
+    def setUp(self):
+        super().setUp()
+        self.notes = self.tmp / "make-notes"
+        noting = self.bin / "make"
+        noting.write_text(NOTING_MAKE.format(notes=shlex.quote(str(self.notes)),
+                                             make=shlex.quote(shutil.which("make"))),
+                          encoding="utf-8")
+        noting.chmod(0o755)
+        self.add_rows(f"check-row\tmake -C ../p check\t{ACCOUNT}\t60",
+                      f"package-row\tmake -C ../p package package-check\t{ACCOUNT}\t60",
+                      f"flatpak-row\tmake -C ../p flatpak\t{ACCOUNT}\t60",
+                      f"version-row\tmake -C ../p package VERSION=1\t{ACCOUNT}\t60",
+                      f"sway-row\tmake -C ../p sway-check\t{ACCOUNT}\t60")
+        self.reviews = self.home / "ws" / "reviews" / self.project
+
+    def calls(self):
+        """Return the noted calls of make, each as its folder and then its words."""
+        return [line.split("\t") for line in
+                self.notes.read_text(encoding="utf-8").splitlines()]
+
+    def test_rows_of_proof_targets_are_covered_and_rows_of_other_words_run_once(self):
+        # Five rows of the implementer account: make check and make package
+        # package-check get the covered line, no exit file and no call of make. A
+        # target the proof does not make, a variable, and another target each run once
+        # through jig run-check, with an exit file. The proof makes its three calls in
+        # the clone in the order check, package package-check, source-archive.
+        code, out, _ = result = self.prepare()
+        self.assertEqual(code, 0, result)
+        for name in ("check-row", "package-row"):
+            self.assertIn(f"jig release: the row {name}: covered by the clean-clone proof "
+                          f"of {self.origin_head()}\n", out)
+            self.assertFalse((self.reviews / f"r{self.runs}-{name}.exit").exists())
+        for name in ("flatpak-row", "version-row", "sway-row"):
+            self.assertNotIn(f"the row {name}: covered", out)
+            self.assertEqual((self.reviews / f"r{self.runs}-{name}.exit")
+                             .read_text(encoding="utf-8"), "0\n")
+        rows = [words[1:] for words in self.calls() if words[1:2] == ["-C"]]
+        self.assertEqual(rows, [["-C", "../p", "flatpak"],
+                                ["-C", "../p", "package", "VERSION=1"],
+                                ["-C", "../p", "sway-check"]])
+        proof = [words[1:] for words in self.calls() if pathlib.Path(words[0]).name == "clone"]
+        self.assertEqual(proof, [["check"], ["package", "package-check"], ["source-archive"]])
+
+
+class CoveredByProofTest(unittest.TestCase):
+    """How the step of the rows reads the command of a row as words, for the project p."""
+
+    def test_spaces_a_repeat_and_another_order_are_covered_but_other_words_are_not(self):
+        # Two spaces, a target named twice and the targets in another order are still
+        # make -C ../p with targets of the proof. No target, an option, the folder with
+        # a slash and a quoted target are other words, which the proof did not run.
+        for command in ("make -C ../p  check", "make -C ../p check check",
+                        "make -C ../p package-check package"):
+            with self.subTest(command=command):
+                self.assertTrue(release.covered_by_proof(command, "p"))
+        for command in ("make -C ../p", "make -k -C ../p check", "make -C ../p/ check",
+                        "make -C ../p 'check'"):
+            with self.subTest(command=command):
+                self.assertFalse(release.covered_by_proof(command, "p"))
+
+    def test_the_targets_come_from_the_make_calls_of_the_proof(self):
+        # With a proof that makes check and flatpak only, make -C ../p flatpak is
+        # covered and make -C ../p package is not, so no second list of targets can
+        # drift apart from the calls of the proof.
+        with mock.patch.object(release, "PROOF_MAKE_CALLS", (("check",), ("flatpak",))):
+            self.assertTrue(release.covered_by_proof("make -C ../p flatpak", "p"))
+            self.assertFalse(release.covered_by_proof("make -C ../p package", "p"))
 
 
 # The line of the time and the load in the log of prepare, as date -Iseconds writes the

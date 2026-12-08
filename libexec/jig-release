@@ -126,12 +126,18 @@ lets a release pass with CI not green, and it covers the row too.
     its cap and weight included, also a row of another account. A row of the
     implementer account runs through jig run-check and must exit 0; a heavy row may
     first wait there for a heavy slot of the host, and jig run-check's lines about
-    the wait are printed as they come. A row of the implementer account whose
-    command is exactly "make -C ../<project> check" does not run and gets no exit
-    file: the clean-clone proof ran that make check on the release commit in a new
-    clone, and passed, so prepare prints "jig release: the row <name>: covered by
-    the clean-clone proof of <commit>" in its place. A row with another target or
-    other arguments runs. For a row of another account, the copy of its exit
+    the wait are printed as they come. A row of the implementer account that only
+    makes targets of the clean-clone proof does not run and gets no exit file. Its
+    command, split into words at each run of spaces with no shell quoting and no
+    expansion, is make, -C, ../<project> and one or more targets that the proof
+    makes in the clone (today check, package, package-check and source-archive), in
+    any order: the proof made each of them on the release commit in a new clone, and
+    passed, so prepare prints "jig release: the row <name>: covered by the
+    clean-clone proof of <commit>" in its place. A covered row runs nothing in the
+    product clone, so a later row that needs a file that it would have written
+    there, such as a package in dist/, must make that file itself. A row with
+    another target, an option, a variable, another folder, no target or any other
+    word runs. For a row of another account, the copy of its exit
     file, <JIG_SRV>/checks/<project>/<name>.exit with JIG_SRV /srv/jig unless set,
     must hold 0 on its first line, and on its second a -dev commit that is
     origin/<line> after a fetch, or an ancestor of it, with no change outside impl/
@@ -396,6 +402,11 @@ BUILD_LOCK = "jig-build-{project}.lock"
 CACHE_START_SECONDS = 10
 CACHE_IDLE_SECONDS = 60
 NO_SERVER = "no server: "
+# The make calls of the clean-clone proof in the clone of the release commit, in the
+# order it runs them. The step of the rows reads the targets of the proof from here
+# too, so that a target added to the proof, or taken from it, changes which rows the
+# proof covers, with no second list that could drift apart from this one.
+PROOF_MAKE_CALLS = (("check",), ("package", "package-check"), ("source-archive",))
 # The cached offline build, run by sh inside unshare -rn with the arguments: the sccache
 # program, the socket, the status file and the seconds to wait for the socket. The
 # environment already holds the socket, the idle time and SCCACHE_NO_DAEMON=1 for the
@@ -821,6 +832,22 @@ def read_rows(dev):
             raise StepFailed(f"the row {name} of {path} {problem}") from None
         rows.append((name, account, command))
     return rows
+
+
+def covered_by_proof(command, project):
+    """Return whether the command of a row only makes targets that the clean-clone proof made.
+
+    The command is split into words at each run of spaces, with no shell quoting and no
+    expansion, so a quote, a backslash or a $ stays part of its word, and that word is
+    then no target. The words must be make, -C, ../<project> and one or more targets of
+    the proof, in any order and with any repeat. An option, a variable, another folder
+    or no target at all may make the row check something that the proof did not, so
+    such a row is not covered.
+    """
+    words = [word for word in command.split(" ") if word]
+    targets = {target for call in PROOF_MAKE_CALLS for target in call}
+    return (words[:3] == ["make", "-C", f"../{project}"] and len(words) > 3
+            and all(word in targets for word in words[3:]))
 
 
 def sums_text(directory):
@@ -1426,11 +1453,14 @@ class Prepare:
             # it, and fails without them; this clone stands alone in the build folder.
             terms = dict(os.environ, LINT_TERMS=str(self.dev / "terms.txt"),
                          TMPDIR=str(temporary))
-            self.make(clone, "check", env=terms)
-            self.make(clone, "package", "package-check", env=terms)
             dist = clone / "dist"
-            packaged = set(dist.iterdir()) if dist.is_dir() else set()
-            self.make(clone, "source-archive", env=terms)
+            packaged = set()
+            for targets in PROOF_MAKE_CALLS:
+                if "source-archive" in targets:
+                    # What the calls before it left in dist/, so that the source archive
+                    # is told apart from the package.
+                    packaged = set(dist.iterdir()) if dist.is_dir() else set()
+                self.make(clone, *targets, env=terms)
             archives = [path for path in (set(dist.iterdir()) if dist.is_dir() else set())
                         - packaged if path.is_file()]
             if len(archives) != 1:
@@ -1553,15 +1583,13 @@ class Prepare:
                                        self.dev, self.line)
                 if problem:
                     raise StepFailed(f"the row {name} of the account {account}: {problem}")
-        # The clean-clone proof of this run has already passed make check of the product
-        # on the release commit, in a new clone, so the same command in the product
-        # clone would only take its long time again. Only this exact command counts as
-        # covered; another target or other arguments may check something else.
-        covered = f"make -C ../{self.project} check"
+        # The clean-clone proof of this run has already made its targets of the product
+        # on the release commit, in a new clone, and passed, so a row that only makes
+        # those targets in the product clone would take its long time again for nothing.
         for name, account, command in rows:
             if name == self.skip_check and account == self.impl_account:
                 self.say_skipped()
-            elif account == self.impl_account and command == covered:
+            elif account == self.impl_account and covered_by_proof(command, self.project):
                 print(f"jig release: the row {name}: covered by the clean-clone proof of "
                       f"{self.commit}", flush=True)
             elif account == self.impl_account:
