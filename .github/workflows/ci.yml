@@ -1,6 +1,10 @@
 name: ci
 
-on: push
+# Branches only: the push of a release tag would run the whole suite again on a
+# commit whose run of its line is already green.
+on:
+  push:
+    branches: ['**']
 
 # actions: read lets the run of master read the earlier runs of its commit.
 permissions:

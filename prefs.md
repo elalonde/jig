@@ -57,6 +57,14 @@ Releases:
   the option, on the same release commit. A skip commit of the failing tests,
   with a second release commit, is only for a check that is not a row: CI on
   the release commit, or the clean-clone proof.
+- Only a release prompt that names Eric's word for that release gives the
+  option `--no-ci-block` of `prepare`, which lets that one release go on with
+  CI of the release commit not green. Eric gives the word in the console, for
+  one release; the orchestrator records it, with its time, in `state.md`
+  Decisions, and names it in the release prompt. The release unit uses the
+  option only when its prompt names that word, and its report names the
+  word, the line of each run and the last line of `prepare`. The rule of a
+  fault of a test does not give this option.
 - Each release plan, a patch too, ends with a cleanup task after the release
   task, in each account that builds.
 

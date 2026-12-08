@@ -883,6 +883,9 @@ class JigNewTest(JigNewCase):
                      "says that the release unit uses the option only under this rule, and "
                      "says that the report names the skipped row.",
                      "A fault in the product still stops the release",
+                     "Only a release prompt that names Eric's word for that release gives "
+                     "the option `--no-ci-block` of `prepare`",
+                     "The rule of a fault of a test does not give this option",
                      "The fix of the test, and the end of its skip, go to the backlog.",
                      "Each release plan, a patch too, ends with a cleanup task after the "
                      "release task, in each account that builds.",

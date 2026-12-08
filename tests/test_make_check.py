@@ -108,7 +108,8 @@ class CheckWorkflowTest(unittest.TestCase):
         self.assertEqual(self.text.splitlines()[0], "name: ci")
 
     def test_make_check_workflow_runs_on_every_push(self):
-        self.assertIn("\non: push\n", self.text)
+        # Every push of a branch, of any name; a push of a tag starts no run.
+        self.assertIn("\non:\n  push:\n    branches: ['**']\n", self.text)
 
     def test_make_check_workflow_runs_in_debian_13(self):
         self.assertIn("container: debian:13\n", self.text)

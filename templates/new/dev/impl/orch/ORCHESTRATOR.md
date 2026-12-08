@@ -582,6 +582,16 @@ Stop the item and ask Eric for:
   and the end of its skip, go to the backlog. The release prompt names this
   rule and the option, says that the release unit uses the option only under
   this rule, and says that the report names the skipped row.
+- Only a release prompt that names Eric's word for that release gives the
+  option `--no-ci-block` of `prepare`, which lets that one release go on with
+  CI of the release commit not green. Eric gives the word in the console, for
+  one release. The orchestrator records the word, with its time, in
+  `state.md` Decisions, and names it in the release prompt. The release unit
+  uses the option only when its prompt names that word, and its report names
+  the word, the line of each run and the last line of `prepare`. The rule of
+  a fault of a test does not give this option: a failure of CI on a fault of
+  a test still takes the way of that rule, and a fault in the product still
+  stops a release that has no word of Eric.
 - Each release plan, a patch too, ends with a cleanup task after the release
   task, in each account that builds. The task deletes scratch builds, the
   build output of scratch copies, mutant and probe trees, temporary folders,

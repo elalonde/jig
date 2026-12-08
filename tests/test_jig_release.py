@@ -637,17 +637,20 @@ class PrepareScratchTest(ReleaseCase):
         self.assertEqual(err, "")
 
     def test_a_second_run_builds_at_the_same_paths_and_finds_nothing_of_an_old_build(self):
-        # A first run passes. Then a file stands in the build folder and one in
-        # clone/target/, as a run that SIGKILL ended leaves them. A second run on the
-        # same release commit clones and builds at the same paths as the first, the
-        # first make of its step sees neither file, and the build folder was made again
+        # A first run passes. Then a file stands in the build folder, one in
+        # clone/target/, and the mount folder that flatpak-builder keeps in its state
+        # folder under TMPDIR, as a run that SIGKILL ended leaves them. A second run on
+        # the same release commit clones and builds at the same paths as the first, the
+        # first make of its step sees none of them, and the build folder was made again
         # with mode 700.
         root = self.tmp / "scratch-from-tmpdir"
         self.extra_env = {"TMPDIR": str(root)}
         build = root / f"jig-build-{PROJECT}"
         stale, old_output = build / "left-by-a-killed-run", build / "clone" / "target" / "old"
+        mount = build / "tmp" / "flatpak-builder" / "rofiles" / "rofiles-test"
         planted = self.tmp / "planted"
-        self.record_check(f"if [ -e {stale} ] || [ -e {old_output} ]; then echo present; "
+        self.record_check(f"if [ -e {stale} ] || [ -e {old_output} ] || [ -e {mount} ]; "
+                          f"then echo present; "
                           f"else echo absent; fi > {planted}; "
                           f"stat -c %a {build} >> {planted}")
         first = self.prepare()
@@ -656,6 +659,7 @@ class PrepareScratchTest(ReleaseCase):
         old_output.parent.mkdir(parents=True)
         stale.write_text("old\n", encoding="utf-8")
         old_output.write_text("old\n", encoding="utf-8")
+        mount.mkdir(parents=True)
         second = self.prepare()
         self.assertEqual(second[0], 0, second)
         self.assertEqual((self.seen_lines(), self.seen_offline.read_text(encoding="utf-8")),

@@ -528,6 +528,14 @@ def lookup_step(steps):
 
 
 class WorkflowTest(TempTestCase):
+    def test_the_workflow_runs_on_a_push_of_a_branch_and_not_of_a_tag(self):
+        # With only branches under push, GitHub starts no run for the tag that
+        # publish pushes, which would test the release commit a second time.
+        text = WORKFLOW.read_text()
+        block = text.split("\non:\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(block.split("\n"), ["  push:", "    branches: ['**']"])
+        self.assertNotIn("tags", block)
+
     def test_the_workflow_may_read_both_the_repo_and_the_runs_of_actions(self):
         # Without actions: read the token of the run cannot list the runs of its
         # commit, and the lookup would always fall back to the whole suite.
