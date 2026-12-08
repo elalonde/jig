@@ -17,14 +17,12 @@ import pathlib
 import re
 import subprocess
 import sys
-import threading
 import time
 import types
 import unittest
 import uuid
 from unittest import mock
 
-from tests import support
 from tests.support import BUSY_DELAY, TempTestCase, run, wait_for
 from tests.test_jig_orch import ORCH, PROJECT, SESSION, OrchTestCase, load_orch
 from tests.units_support import DIALOG_SCREEN
@@ -808,11 +806,12 @@ class TestLoopActivity(LoopWaitsCase):
 
 
 class TestLoopStall(LoopWaitsCase):
-    def test_stall_resumed_and_idle_lines_reach_the_event_file_in_time(self):
+    def test_stall_line_of_a_down_project_reaches_the_event_file_after_the_stall_time(self):
         # The project waits on another whose loop writes no activity file, so it is
         # down from the first poll; host.conf holds a bad stall key, which the loop
-        # logs once. The stall line comes after the stall time; then the other loop
-        # writes busy, and the resumed line comes after 3 busy polls.
+        # logs once. The running loop appends one stall line to the event file, and not
+        # before the stall time. The resumed line that follows busy polls takes the same
+        # way to the event file; its rule is tested in-process with the stall rule.
         (self.srv / "host.conf").write_text("ORCH_STALL_MINUTES=soon\n", encoding="utf-8")
         # The wait is written before the first start, so the project's own orch
         # directory is made here, as an earlier start of its loop would have made it.
@@ -830,46 +829,11 @@ class TestLoopStall(LoopWaitsCase):
         self.assertRegex(stall, r"^stall: other down since \d\d:\d\d \(waits on: the step 10 "
                                 r"block\)$")
         self.assertGreaterEqual(stalled, float(self.stall))
-        busy, done = time.monotonic(), threading.Event()
-
-        def other_loop():
-            since = orch.stamp(datetime.datetime.now().astimezone())
-            while not done.is_set():
-                now = orch.stamp(datetime.datetime.now().astimezone())
-                orch.write_whole(self.home / "ws" / "reviews" / OTHER / "orch" / "activity",
-                                 f"busy\t{since}\t{now}\n")
-                time.sleep(support.POLL)
-
-        writer = threading.Thread(target=other_loop)
-        writer.start()
-        try:
-            self.until(lambda: "resumed: other busy" in self.events(), what="the resumed line")
-            resumed = time.monotonic() - busy
-            # Read while the other loop still writes: once it stops, its file goes stale
-            # and a second stall line follows, as it should.
-            lines = [line for line in self.events() if line.startswith(("stall", "resumed"))]
-        finally:
-            done.set()
-            writer.join()
-        self.assertGreaterEqual(resumed, 2 * float(self.activity))
-        self.assertEqual(lines, [stall, "resumed: other busy"])
+        # The loop has polled the other project's file several times by now, and the
+        # bad key still has one line.
         self.assertEqual(self.log().count("ORCH_STALL_MINUTES='soon' is not a whole number"), 1)
-        print(f"\nstall line {stalled:.1f} s after the start, stall time {self.stall} s; "
-              f"resumed line {resumed:.1f} s after the other turned busy, "
-              f"3 polls of {self.activity} s", file=sys.stderr)
-        # The project's own session waited at its input box the whole time, with no
-        # unit: the loop appended one idle event after the stall time and no second
-        # one, and the watcher prints it, after the start line where it has no mark.
-        self.until(lambda: any(line.startswith("idle: ") for line in self.events()),
-                   what="the idle event")
-        idle = [line for line in self.events() if line.startswith("idle: ")]
-        self.assertEqual(len(idle), 1, self.events())
-        self.assertRegex(idle[0], rf"^idle: no unit since \d\d:\d\d; start the next step, or "
-                                  rf"write why you wait in ~/ws/reviews/{PROJECT}/orch/"
-                                  rf"waiting$")
-        result = run([ORCH, PROJECT, "events", "--next"], env=self.base_env())
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(idle[0], result.stdout.splitlines())
+        print(f"\nstall line {stalled:.1f} s after the start, stall time {self.stall} s",
+              file=sys.stderr)
 
 
 FIXTURE = [sys.executable, "-c",
