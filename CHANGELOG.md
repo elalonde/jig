@@ -5,6 +5,146 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.21
+
+What changed: `jig release <project> prepare` takes the new option
+`--no-ci-block`. With it, a result of the wait for CI that is not green
+does not stop that one release. The option is only for a release that
+Eric names in the console: the orchestrator records his word, with its
+time, in the Decisions of `state.md` and names it in the release prompt,
+and the release unit gives the option only when its prompt names that
+word. No conf key and no environment variable gives it, and the rule of
+a test that fails on a fault of the test never gives it. Without the
+option, `prepare` works as in 0.10.20: CI that is not green on the
+release commit fails the release.
+
+What the option changes: only the result "not green" of the wait, that
+is exit 1 of `ci-green --wait`: a job with a conclusion other than
+`success`, a run that cannot turn green, a commit with no job, or the
+end of the limit. Exit 2, an answer that could not be read, still fails
+the step of CI. The wait keeps its limit and its early end, and a wait
+that ends not green does not end the clean-clone proof: `prepare` waits
+for the proof and goes on when it passes. Then `prepare` reads the runs
+of the release commit once and prints one line for each run, `jig
+release: CI run <run ID> of <commit>: <status>, conclusion
+<conclusion>`, or `jig release: CI of <commit>: no run`, then `jig
+release: CI not green on the release commit; the release goes on
+(--no-ci-block)`. When that read fails, the step of CI fails, because
+such a release must name its runs. The same lines go into the record
+`~/ws/reviews/<project>/release/<X.Y.Z>-ci.txt`, which each run of
+`prepare` removes before its first step. The last line of such a run
+ends `with CI not green (--no-ci-block)`. With the option, an exit 1 of
+the row `ci-green` does not fail the step of the rows. `prepare`
+refuses a second `--no-ci-block`, and refuses it together with
+`--skip-check ci-green`, because the option already covers that row,
+while `--skip-check ci-green` never lets CI that is not green pass.
+When the record exists, `publish` adds its lines to the end of the
+notes of the GitHub release, after the line `CI of the release commit
+was not green (prepare --no-ci-block):`, and `verify` does not fail on
+its step of CI: it prints the line of that result and then `verify: CI
+of master not green, as prepare recorded with --no-ci-block (<path>)`.
+Each other step of `publish` and `verify` holds.
+
+The state folders of the build tools: each folder that a build tool
+keeps from one run to the next, and that a target of the clean-clone
+proof uses, now belongs inside the build folder of `prepare`: in the
+clone, or under the `TMPDIR` that `prepare` sets. The removal before
+each run then gives the folder new to each run, under the lock of the
+project. The reason: in a release of another project, `prepare` ended
+the proof during `make package` after the step of CI failed, and
+`flatpak-builder` left a folder `rofiles/rofiles-<random>` in its state
+folder at a fixed path outside the build folder. The next run failed in
+`make package` on that folder with `fusermount3 ... Permission denied`,
+with no mount and no process left, and lost about 25 minutes.
+`jig-release` does not change for this, because it cannot know a path
+that a `Makefile` names, and a removal there could hit a run of another
+project of the account. For `flatpak-builder`, the step is a
+`--state-dir` under `$TMPDIR`, or no `--state-dir` when it runs in the
+clone. A cache whose key holds the content of each input, such as the
+compile cache, can stay outside the build folder. When a killed run
+leaves a mount under the build folder, the next run fails with `jig
+release: build folder <path> not removed`; the release unit ends the
+processes of the killed run, unmounts each mount with `fusermount3 -u
+<path>`, and runs `prepare` again. A new test proves that a build
+folder that a killed run left, with a `rofiles` folder in its `tmp/`,
+is gone before the first `make` of the next run, and that run passes.
+
+The rows of the targets of the proof: `prepare` now covers each row of
+`checks.tsv` of the implementer account whose command is `make -C
+../<project>` followed only by targets that the clean-clone proof ran
+in the clone (`check`, `package`, `package-check`, `source-archive`),
+in any order, such as `make -C ../<project> package package-check`. Up
+to 0.10.20, only `make -C ../<project> check` was covered. A covered
+row does not run: `prepare` prints `jig release: the row <name>:
+covered by the clean-clone proof of <commit>` and writes no exit file
+for it, because the proof of the same run already ran those targets on
+the release commit, and the release ships the files of the clone, not
+of the product clone. The command is split at runs of spaces, with no
+shell quoting; any other word, such as `VERSION=1` or another target,
+makes the row run as before. A covered row makes no file in the product
+clone, so a row that needs such a file must make it itself.
+`--skip-check` works as before, also on a covered row. The make calls
+of the proof now come from one list in `libexec/jig-release`, so the
+proof and the covered rows cannot drift apart.
+
+No CI run of a tag: `.github/workflows/ci.yml` of jig itself now runs
+on `push` with `branches: ['**']`, so the push of the tag `v<X.Y.Z>` by
+`publish` starts no run. Up to 0.10.20 that push started one more whole
+`make check` on the release commit, about 18 minutes, and a wait for
+CI after `publish` waited for it. The release commit still gets its run
+on the line, which `prepare` requires green, and its run on master,
+which `verify` reads. `ci-green` still reads each run of a commit. The
+CI skeleton that `jig new` writes does not change.
+
+The faster test suite: tests that covered the same code twice were
+merged or cut. The starts of `jig start`
+and `jig close` that do not test the watch of the start use a short
+settle, the forms of a spec tag and the choice of a model are each one
+test with a case for each form, two slow tests of the delivery and the
+forks of `jig orch` are folded into faster ones, the stall test of the
+loop ends at its stall line, four process-left tests of `jig wait` run
+on the fixture clock, and the findings count of `jig batch` is one
+in-process test with a case for each findings text; that count is now
+its own function in `libexec/jig-batch`, with no change of behavior.
+Summed by module, these tests went from 497.0 s to 396.9 s. The whole
+suite, 1948 tests, passed in about 709 s on the head before this
+release, against 841.6 s for the `make check` of the clean-clone proof
+of 0.10.20.
+
+Files and formats: changed files: `libexec/jig-release`,
+`libexec/jig-batch`, `.github/workflows/ci.yml`, `prefs.md`,
+`templates/new/dev/impl/orch/ORCHESTRATOR.md` (its part "Release
+policy" names who gives `--no-ci-block`), and the tests
+`tests/support.py`, `tests/test_ci_green.py`, `tests/test_jig_batch.py`,
+`tests/test_jig_close.py`, `tests/test_jig_new.py`,
+`tests/test_jig_orch.py`, `tests/test_jig_orch_waits.py`,
+`tests/test_jig_release.py`, `tests/test_jig_wait.py`,
+`tests/test_make_check.py` and `tests/test_start.py`. New: the option
+`--no-ci-block` of `prepare`, its output lines, and the record
+`<X.Y.Z>-ci.txt` beside the logs of `prepare`. No path, state file or
+ledger format changes otherwise.
+
+Migration: the host and its projects move to 0.10.21 with `jig
+upgrade`, as for 0.10.20: at a batch boundary, as the orchestrator
+account, `jig upgrade 0.10.21` once for the host, then `jig upgrade
+<project> 0.10.21`, and the orchestrator of each other running project
+runs `jig upgrade <project> 0.10.21` at a batch boundary of its own
+project. No loop of `jig orch` restarts. A project whose targets of the
+clean-clone proof keep a state folder of a build tool at a fixed path
+outside the build folder moves it into the clone or under `TMPDIR`, in
+a unit of its own (for `flatpak-builder`, its `--state-dir`). Other
+projects change no file. A project that Eric paused gets no step.
+
+Requested by: the releases of other projects, through the inbox of
+jig: the option to release once with CI not green, with Eric's rule of
+2026-12-07 ("default is fail release"); the state folders of the build
+tools of the clean-clone proof; and the cover of a row of `make`
+targets that the proof ran. No CI run of a tag and the faster test
+suite come from jig's own reviews, after the run of the tag cost the
+release of 0.10.20 about 18 minutes.
+
+Units: 0 minor, 5 patch, 8 none
+
 ## 0.10.20
 
 What changed: the wait for CI of each project's `jig release prepare`,
