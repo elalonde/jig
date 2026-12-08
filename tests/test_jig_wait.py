@@ -86,6 +86,13 @@ SESSION_CHILD = ('echo "100 1 5000 claude"; echo "200 100 4999 node"; '
                  'echo "201 200 4999 sh"\n')
 
 
+def first_polls(row):
+    """Return a line of processes.sh that lists the row at the first 3 polls of a wait
+    only, as a process that ends after them; on the fixture clock those polls come at 0,
+    32 and 64 s."""
+    return f'if [ "$1" -le 3 ]; then echo "{row}"; fi\n'
+
+
 # Counts its own captures: at the first the session is not there yet, as just after jig
 # start took the lock; at the second it shows the normal screen; after that it is gone.
 SESSION_LATE_THEN_GONE = """c=$(( $(cat "$HOME/captures" 2>/dev/null || echo 0) + 1 ))
@@ -534,13 +541,22 @@ class WaitStateTest(WaitCase):
                 self.ok(["git", "-C", self.clones[name], "reset", "-q", "--hard",
                          "origin/master"])
 
+    def assert_held_back(self, code, out, clock):
+        """Assert that a process seen only at the first 3 polls of the fixture clock held
+        the end back. With no process left the wait would end at the poll at 128 s; a
+        process seen at 0, 32 and 64 s moves the end to 192 s, the first poll a full quiet
+        time after the last sight. A wait that ignored the process ends too early, and one
+        that never ends reaches the clock's last poll; either fails here."""
+        self.assertEqual(code, STOPPED, out)
+        self.assertEqual(clock.wall - self.start, 192, out)
+
     def test_idle_with_a_process_left_under_claude_code_gives_no_end(self):
-        # A check runs in the background, so a new turn comes when it ends.
+        # A check runs in the background at the first 3 polls, so a new turn comes when
+        # it ends: the wait does not end while it shows, and ends only a full quiet time
+        # after it is gone.
         self.state(f"idle {stamp(180)}")
-        self.processes(WITH_CHILD)
-        self.end_session_after("implementer", 30)
-        result = self.wait()
-        self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
+        self.processes('echo "100 1 5000 claude"\n' + first_polls("200 100 10 bash"))
+        self.assert_held_back(*self.wait_on_clock())
 
     def test_a_process_that_ended_inside_the_quiet_time_holds_the_end_back(self):
         # A background command shows at the first 3 polls, at 0, 32 and 64 s of the
@@ -584,13 +600,13 @@ class WaitStateTest(WaitCase):
         self.assertEqual(code, STOPPED, out)
 
     def test_a_child_that_started_after_the_first_tool_call_gives_no_end(self):
-        # Beside the tool server of the session, a tool call started a command in the
-        # background 10 s ago, after the first tool call: a new turn comes at its end.
+        # Beside the tool server of the session, which stays and does not count, a tool
+        # call started a command in the background 10 s ago, after the first tool call,
+        # and the command shows at the first 3 polls: a new turn comes at its end, so the
+        # wait ends only a full quiet time after it is gone.
         self.state(f"idle {stamp(180)}")
-        self.processes(SESSION_CHILD + 'echo "300 100 10 bash"\n')
-        self.end_session_after("implementer", 30)
-        result = self.wait()
-        self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
+        self.processes(SESSION_CHILD + first_polls("300 100 10 bash"))
+        self.assert_held_back(*self.wait_on_clock())
 
     def test_a_child_that_started_within_a_second_of_the_first_tool_call_counts(self):
         # The two times are rounded to whole seconds, so a child 1 s older than the
@@ -625,27 +641,29 @@ class WaitStateTest(WaitCase):
 
     def test_with_no_first_tool_file_a_process_beside_claude_code_still_counts(self):
         # The pane's process is a wrapper that started Claude Code and also a command of
-        # its own; that command is no child of Claude Code, so it still counts.
+        # its own, which shows at the first 3 polls; that command is no child of Claude
+        # Code, so it still counts and holds the end back until a quiet time after it.
         self.state(f"idle {stamp(180)}")
         self.first_tool_file().unlink()
-        self.processes('echo "100 1 5000 sg"; echo "101 100 5000 claude"; '
-                       'echo "102 100 5000 sleep"\n')
-        self.end_session_after("implementer", 30)
-        result = self.wait()
-        self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
+        self.processes('echo "100 1 5000 sg"; echo "101 100 5000 claude"\n'
+                       + first_polls("102 100 5000 sleep"))
+        self.assert_held_back(*self.wait_on_clock())
 
     def test_a_first_tool_file_that_does_not_parse_counts_as_a_process_left(self):
         # A file with no time cannot tell the children apart, so none is left out and
-        # the wait runs on, as at a read of the processes that fails.
+        # the wait runs on, as at a read of the processes that fails. The tool server of
+        # the session runs at every poll; with a first tool file that parses it would be
+        # left out and the wait would end at 128 s. Here the wait never ends, and the
+        # fixture clock stops it at its last poll.
         self.state(f"idle {stamp(180)}")
         self.processes(SESSION_CHILD)
-        self.end_session_after("implementer", 30)
         for text in ("", "yesterday", stamp(60)[:19]):
             with self.subTest(text):
-                (self.account("implementer") / "tmux-calls").unlink(missing_ok=True)
                 self.first_tool(text)
-                result = self.wait()
-                self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
+                code, out, clock = self.wait_on_clock()
+                self.assertIsNone(code, out)
+                self.assertEqual(clock.wall - self.start,
+                                 (FIXTURE_POLLS - 1) * (FIXTURE_POLL + BUSY_DELAY), out)
 
     def test_a_starting_line_two_minutes_old_is_a_fault_of_the_hooks(self):
         self.state(f"starting {stamp(130)}")
