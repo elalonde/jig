@@ -5,7 +5,7 @@ import os
 import sys
 import unittest.mock
 
-from tests.support import CO_AUTHOR_ADDRESS, ROOT, run
+from tests.support import CO_AUTHOR_ADDRESS, LIMIT, ROOT, run
 from tests.test_start import DIALOG, JIG, SESSION, StartCase
 
 CLOSE_WORKER = ROOT / "libexec" / "jig-close-worker"
@@ -208,8 +208,9 @@ class CloseDeadTest(CloseCase):
 
     def test_close_dead_ends_a_session_that_a_refused_start_left_at_the_dialog(self):
         # jig start refused at the trust dialog and kept the session and the lock for this.
+        # Its watch runs up to LIMIT, so that a slow fixture still draws the dialog in it.
         (self.worker_home / "claude-dialog").write_text(DIALOG, encoding="utf-8")
-        self.assertEqual(self.start().returncode, 1)
+        self.assertEqual(self.start(settle=LIMIT).returncode, 1)
         self.assertTrue(self.alive(SESSION))
         result = self.close("--dead")
         self.assertEqual(result.returncode, 0, result.stderr)

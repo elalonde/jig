@@ -39,10 +39,16 @@ SHORT_CAP = 2 * BUSY_DELAY + 1
 # sets on the real clock.
 QUIET = 0.3
 # How long jig start watches the new session for a dialog or an early end, in a test
-# that expects the start to pass: short, because such a start always waits it out. A
-# test that expects a refusal inside that time sets LIMIT instead, so that a slow
-# fixture still draws its dialog, or ends, before the watch is over; the refusal comes
-# as soon as the worker sees it, so the long time costs nothing in a test that passes.
+# that expects the start to pass. Such a start always waits the whole time out, so a
+# test that does not test that watch uses SHORT_SETTLE and stays quick. Its start can
+# then return before the fixture Claude Code has run, so the test waits, up to LIMIT,
+# for each file of that fixture that it reads. The test that a pane without a dialog
+# passes uses START_SETTLE, so that the fixture draws its screen while the watch still
+# reads it. A test that expects a refusal inside the watch sets LIMIT instead, so that
+# a slow fixture still draws its dialog, or ends, before the watch is over; the refusal
+# comes as soon as the worker sees it, so the long time costs nothing in a test that
+# passes.
+SHORT_SETTLE = 0.2
 START_SETTLE = 0.8
 # The poll that a tool uses in use, every 30 s, for a tool that a test runs on a fixture
 # clock, and the count of those polls after which the fixture clock stops the tool. That

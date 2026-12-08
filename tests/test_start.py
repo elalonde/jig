@@ -14,8 +14,8 @@ import sys
 import unittest
 from unittest import mock
 
-from tests.support import (BUSY_DELAY, CO_AUTHOR_ADDRESS, LIMIT, ROOT, START_SETTLE, TempTestCase,
-                           run, wait_for)
+from tests.support import (BUSY_DELAY, CO_AUTHOR_ADDRESS, LIMIT, ROOT, SHORT_SETTLE, START_SETTLE,
+                           TempTestCase, run, wait_for)
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -156,7 +156,7 @@ class StartCase(TempTestCase):
         env = self.env(JIG_ROOT=str(self.tmp / "no-install"),
                        PATH=f"{self.bin_dir}:{os.environ['PATH']}", JIG_SSH=str(self.ssh),
                        WORKER_HOME=str(self.worker_home), JIG_LOCK_DIR=str(self.lock_dir),
-                       TMUX_TMPDIR=str(self.tmux_dir), JIG_START_SETTLE=str(START_SETTLE))
+                       TMUX_TMPDIR=str(self.tmux_dir), JIG_START_SETTLE=str(SHORT_SETTLE))
         env.update(extra)
         return env
 
@@ -188,13 +188,14 @@ class StartCase(TempTestCase):
     def tmux(self, *args):
         return run(["tmux", *args], env=self.base_env())
 
-    # A test that expects a refusal while the worker watches the new session passes
-    # settle=LIMIT, so that the watch outlasts a slow fixture.
-    def start(self, *extra, unit="demo", role="impl", prompt=None, settle=START_SETTLE):
+    # A start that passes waits out the whole watch of the new session, so the watch is
+    # short unless the test passes settle. A test that expects a refusal while the
+    # worker watches passes settle=LIMIT, so that the watch outlasts a slow fixture.
+    def start(self, *extra, unit="demo", role="impl", prompt=None, settle=SHORT_SETTLE):
         return run([JIG, "start", "jig", role, unit, prompt or self.prompt, "--expected", "45",
                     *extra], env=self.base_env(JIG_START_SETTLE=str(settle)))
 
-    def worker_alone(self, *extra, unit="demo", role="impl", prompt=None, settle=START_SETTLE):
+    def worker_alone(self, *extra, unit="demo", role="impl", prompt=None, settle=SHORT_SETTLE):
         return run([WORKER, "jig", role, unit, prompt or self.prompt, "--account", "implementer",
                     "--expected", "45", "--model", "claude-haiku-5-5", *extra],
                    env=self.base_env(HOME=str(self.worker_home),
@@ -989,8 +990,7 @@ git push -q origin master
     def test_start_passes_a_named_model_through(self):
         self.replace_in_prompt("this unit needs Opus.", "this unit needs claude-opus-5-1.")
         self.assertEqual(self.start().returncode, 0)
-        self.wait_for(self.worker_file("claude-args"))
-        self.assertIn("claude-opus-5-1", self.worker_file("claude-args").read_text(encoding="utf-8"))
+        self.assertIn("claude-opus-5-1", self.claude_args())
 
     def test_start_accepts_the_family_name_of_the_prompt_as_model(self):
         # The prompt names Opus, and --model gives the same family by its name: the
@@ -1061,8 +1061,10 @@ git push -q origin master
         self.assertFalse(self.worker_file("claude-answered").exists())
 
     def test_start_passes_a_pane_without_the_dialog(self):
+        # The pane shows text that only starts like the trust dialog. The watch runs
+        # long enough for the fixture to draw it, and the start still passes.
         (self.worker_home / "claude-dialog").write_text("Quick safety first\n", encoding="utf-8")
-        self.assertEqual(self.start().returncode, 0)
+        self.assertEqual(self.start(settle=START_SETTLE).returncode, 0)
 
     def test_start_keeps_the_lock_for_close_dead_when_the_session_ends_at_once(self):
         (self.worker_home / "claude-exits").touch()
@@ -1484,7 +1486,7 @@ class StartGroupTest(StartCase):
                 return group.gr_name
         return self.skipTest("this account is a member of every group")
 
-    def start_with_group(self, group, *extra, settle=START_SETTLE):
+    def start_with_group(self, group, *extra, settle=SHORT_SETTLE):
         return run([sys.executable, "-c", WORKER_WITH_GROUP, WORKER, group, "jig", "impl", "demo",
                     self.tricky, "--account", "implementer", "--expected", "45",
                     "--model", "claude-haiku-5-5", "--approved-tag", "spec-p0", *extra],
@@ -1561,8 +1563,7 @@ class StartWorkerAloneTest(StartCase):
         result = self.worker_alone("--approved-tag", "spec-p0", prompt=prompt)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.worker_file("ssh-targets").exists())
-        self.wait_for(self.worker_file("claude-args"))
-        args = self.worker_file("claude-args").read_text(encoding="utf-8").split("\0")[:-1]
+        args = self.claude_args()
         self.assertEqual(args, ["--model", "claude-haiku-5-5", "--name", SESSION,
                                 "say OK, then stop"])
         self.assertEqual((self.worker_home / "ws" / "prompts" / "jig" / "demo.md")
