@@ -458,22 +458,6 @@ class BatchCloseTest(BatchCase):
         self.assertLess(stop, lines.index(next(line for line in lines
                                                if "closed u1 in implementer" in line)))
 
-    def test_a_worker_with_no_next_start_in_its_account_is_closed_after_the_delay(self):
-        # u1 runs as specwriter, u2 as implementer, so no start follows u1 in its
-        # account. While the batch waits on u2, u1's worker is closed the close delay
-        # after its report, before u2 reports. The wait on u2 is ended at the report of
-        # u1 and again at the close, and only its third wait sees the report. The first
-        # two waits would each sleep for the time limit of a test.
-        self.control("sleep/wait-u2", f"{LIMIT} {LIMIT} 0")
-        result = self.batch(self.row("u1", account="specwriter", role="spec"),
-                            self.row("u2"), delay=str(CLOSE_DELAY))
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        reported = said_at(result.stdout, "report u1: ")
-        closed = said_at(result.stdout, "closed u1 in specwriter")
-        self.assertGreaterEqual((closed - reported).total_seconds(), CLOSE_DELAY,
-                                result.stdout)
-        self.assertLess(self.calls().index("close u1"), self.calls().index("report u2"))
-
     def test_the_delay_is_60_seconds_by_default_and_a_whole_number(self):
         # With no value, the delay is 60 seconds. A value that is not a whole number
         # of seconds refuses the batch before any start.
@@ -505,7 +489,9 @@ class BatchCloseTest(BatchCase):
         # close falls due during the second's wait: that wait is ended, the close
         # runs, and a new wait sees the report. The first wait would sleep for the time
         # limit of a test, so a batch that ends within that limit cannot have waited it
-        # out.
+        # out. The close comes no sooner than the close delay after the first report,
+        # although no start follows in the first unit's account; the output gives whole
+        # seconds, so two lines that many seconds apart differ by at least that many.
         self.control("sleep/wait-u2", f"{LIMIT} 0")
         began = time.monotonic()
         result = self.batch(self.row("u1", account="specwriter", role="spec"),
@@ -515,6 +501,10 @@ class BatchCloseTest(BatchCase):
                                         "start u2", "wait u2", "ended wait u2", "close u1",
                                         "wait u2", "report u2", "close u2"])
         self.assertLess(time.monotonic() - began, LIMIT)
+        reported = said_at(result.stdout, "report u1: ")
+        closed = said_at(result.stdout, "closed u1 in specwriter")
+        self.assertGreaterEqual((closed - reported).total_seconds(), CLOSE_DELAY,
+                                result.stdout)
         self.assertIn("ended jig wait on u2 for a close that fell due", result.stdout)
         start_u2 = self.start_lines()[1]
         self.assertIn("role=impl", start_u2)
@@ -808,31 +798,6 @@ class BatchFindingsTest(BatchCase):
         self.assert_stopped(result, 15, "pre-check row c1: 0 must-fix and 2 should-fix")
         self.assertEqual(self.calls(), self.one_unit("c1"))
 
-    def test_a_pre_check_with_only_info_findings_lets_its_unit_start(self):
-        # Info findings, and a heading quoted in the middle of a line, do not count:
-        # the checked unit starts and the batch ends OK.
-        self.control("findings-c1", INFO_ONLY)
-        result = self.batch(*self.checked_unit())
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.calls(), self.one_unit("c1") + self.one_unit("u1"))
-        self.assertIn("findings of pre-check row c1: 0 must-fix and 0 should-fix",
-                      result.stdout)
-
-    def test_a_pre_check_whose_file_says_there_is_no_finding_lets_its_unit_start(self):
-        # A findings file of one line that says there is none lets the unit start.
-        self.control("findings-c1", NO_FINDING)
-        result = self.batch(*self.checked_unit())
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.calls(), self.one_unit("c1") + self.one_unit("u1"))
-
-    def test_a_review_with_a_must_fix_finding_stops_the_batch(self):
-        # The review of the first unit has a must-fix finding: the batch stops with the
-        # findings code, and the unit after the review does not start.
-        self.control("findings-r1", MUST_FIX)
-        result = self.batch(*self.reviewed_unit())
-        self.assert_stopped(result, 15, "review row r1: 1 must-fix and 0 should-fix")
-        self.assertEqual(self.calls(), self.one_unit("u1") + self.one_unit("r1"))
-
     def test_a_review_with_only_should_fix_findings_lets_the_batch_go_on(self):
         # A review stops the batch on must-fix findings only, so the next unit starts.
         self.control("findings-r1", SHOULD_FIX)
@@ -852,26 +817,6 @@ class BatchFindingsTest(BatchCase):
         self.assert_stopped(result, 15, "review row r1: line 3 of impl/log/r1-findings.md "
                                         "holds a finding that jig cannot count")
         self.assertEqual(self.calls(), self.one_unit("u1") + self.one_unit("r1"))
-
-    def test_a_review_with_a_heading_of_another_form_stops_the_batch_at_its_line(self):
-        # The heading "## F1: must-fix" is not counted, so it stops the batch the same
-        # way, with its line number.
-        self.control("findings-r1", OTHER_HEADING)
-        result = self.batch(*self.reviewed_unit())
-        self.assert_stopped(result, 15, "review row r1: line 3 of impl/log/r1-findings.md "
-                                        "holds a finding that jig cannot count")
-        self.assertEqual(self.calls(), self.one_unit("u1") + self.one_unit("r1"))
-
-    def test_a_review_with_info_and_prose_that_names_the_classes_goes_on(self):
-        # An info finding and a line of prose that names both classes: nothing counts,
-        # nothing stops, and the next unit starts.
-        self.control("findings-r1", INFO_AND_PROSE)
-        result = self.batch(*self.reviewed_unit())
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.calls(), self.one_unit("u1") + self.one_unit("r1") +
-                         self.one_unit("u2"))
-        self.assertIn("findings of review row r1: 0 must-fix and 0 should-fix",
-                      result.stdout)
 
     def test_a_pre_check_without_a_findings_file_stops_the_batch(self):
         # The pre-check reports OK but commits no findings file: the batch stops with
@@ -943,6 +888,27 @@ class BatchFindingsTest(BatchCase):
         self.assertIn("role=rev", starts[2])
         self.assertIn("started pre-check c1 (1/3) in implementer", result.stdout)
         self.assertIn("started review r1 (3/3) in implementer", result.stdout)
+
+
+class FindingsCountTest(unittest.TestCase):
+    """The count of a findings file, taken in this process from the file's lines. The
+    tests of BatchFindingsTest show how a pre-check and a review act on such a count."""
+
+    def test_each_findings_text_gives_the_count_that_decides_its_stop(self):
+        # Each text gives its must-fix count, its should-fix count and the line of the
+        # first finding that cannot be counted. Info findings with a heading quoted in
+        # the middle of a line, a file that says there is no finding, and an info
+        # finding with prose that names the classes count nothing, so the row goes on.
+        # A heading of another form is a finding that cannot be counted, on line 3, and
+        # stops the batch there. A must-fix finding stops the batch after a review.
+        batch = load_batch()
+        for name, text, count in (("only info findings", INFO_ONLY, (0, 0, None)),
+                                  ("no finding", NO_FINDING, (0, 0, None)),
+                                  ("a heading of another form", OTHER_HEADING, (0, 0, 3)),
+                                  ("info and prose", INFO_AND_PROSE, (0, 0, None)),
+                                  ("a must-fix finding", MUST_FIX, (1, 0, None))):
+            with self.subTest(name):
+                self.assertEqual(batch.count_findings(text.splitlines()), count)
 
 
 class BatchFileTest(BatchCase):

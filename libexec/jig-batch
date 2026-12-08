@@ -215,6 +215,23 @@ def uncounted_finding(line):
         counted = MUST_FIX.match(line) or SHOULD_FIX.match(line)
         return not counted and any(word in text for word in CLASS_WORDS)
     return False
+
+
+def count_findings(lines):
+    """Count the findings in the lines of a findings file.
+
+    Return the number of must-fix headings, the number of should-fix headings, and the
+    number of the first line that holds a finding in a form that is not counted, or
+    None when every finding is counted. The caller decides from these whether its row
+    stops the batch.
+    """
+    must = sum(1 for line in lines if MUST_FIX.match(line))
+    should = sum(1 for line in lines if SHOULD_FIX.match(line))
+    uncounted = next((number for number, line in enumerate(lines, 1)
+                      if uncounted_finding(line)), None)
+    return must, should, uncounted
+
+
 CLOSE_DELAY_SECONDS = 60
 # A jig wait that is ended for a close gets this long to exit with its git and ssh
 # children before they are killed outright.
@@ -579,14 +596,10 @@ class Batch:
         if shown.returncode != 0:
             raise Stop(NO_FINDINGS, f"stop: {row.kind} row {row.unit}: no {path} on "
                                     f"origin/{self.branch}")
-        lines = shown.stdout.splitlines()
-        must = sum(1 for line in lines if MUST_FIX.match(line))
-        should = sum(1 for line in lines if SHOULD_FIX.match(line))
+        must, should, uncounted = count_findings(shown.stdout.splitlines())
         counts = f"{must} must-fix and {should} should-fix findings in {path}"
-        uncounted = [number for number, line in enumerate(lines, 1)
-                     if uncounted_finding(line)]
-        if uncounted:
-            raise Stop(FINDINGS, f"stop: {row.kind} row {row.unit}: line {uncounted[0]} "
+        if uncounted is not None:
+            raise Stop(FINDINGS, f"stop: {row.kind} row {row.unit}: line {uncounted} "
                                  f"of {path} holds a finding that jig cannot count; "
                                  f"{counts}")
         if must or (row.kind == "pre-check" and should):
