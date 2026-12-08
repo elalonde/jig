@@ -518,15 +518,24 @@ class StartPreconditionTest(StartCase):
 
     def test_start_accepts_each_tag_form_on_the_role_line(self):
         # Every phase form stands beside the spec tag on the ROLE line, and every spec
-        # form after "Spec tag:" in turn, each tag on origin. Each start goes ahead.
+        # form after "Spec tag:" in turn, each tag on origin. Each spec tag after the
+        # first is on a commit of its own that adds a file named after it. Each start
+        # goes ahead and puts the approved worktree at the commit of its spec tag, the
+        # revision, letter phase and version line forms included. The conf file's line
+        # is master, not 1.2: jig start takes the tag as it is and leaves the comparison
+        # of X.Y with the line to jig tag.
         phase_tags = ("spec-p0r1", "impl-p0", "spec-p0b", "spec-p0br1", "impl-p0b")
         spec_tags = ("spec-p0", "spec-p0r1", "spec-p0b", "spec-p0br1", "spec-1.2",
                      "spec-1.2r1")
-        for tag in dict.fromkeys(phase_tags + spec_tags):
-            if tag != "spec-p0":
-                self.ok(["git", "-C", self.seed, "tag", tag])
-                self.ok(["git", "-C", self.seed, "push", "-q", "origin", tag])
+        tagged = {"spec-p0": "specs/spec.md"}
+        for tag in ("impl-p0", "impl-p0b", *spec_tags[1:]):
+            if tag in spec_tags:
+                self.push_from_seed(f"{tag}.md")
+                tagged[tag] = f"{tag}.md"
+            self.ok(["git", "-C", self.seed, "tag", tag])
+            self.ok(["git", "-C", self.seed, "push", "-q", "origin", tag])
         original = self.prompt.read_text(encoding="utf-8")
+        worktree = self.worker_home / "ws" / "src" / "jig-dev-approved"
         for tag in spec_tags:
             with self.subTest(tag=tag):
                 self.prompt.write_text(original.replace(
@@ -534,6 +543,10 @@ class StartPreconditionTest(StartCase):
                     encoding="utf-8")
                 result = self.start()
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.ok(["git", "-C", worktree, "rev-parse", "HEAD"]),
+                                 self.ok(["git", "-C", self.origin, "rev-parse",
+                                          f"{tag}^{{commit}}"]))
+                self.assertTrue((worktree / tagged[tag]).is_file())
                 self.assertEqual(self.tmux("kill-session", "-t", f"={SESSION}").returncode, 0)
                 self.lock().unlink()
 
@@ -848,62 +861,6 @@ git push -q origin master
         self.assertEqual(spec.read_text(encoding="utf-8"), "the next spec\n")
         self.assertEqual(stat.S_IMODE(spec.stat().st_mode) & 0o222, 0)
 
-    def test_start_puts_the_approved_worktree_at_a_spec_revision_tag(self):
-        self.push_from_seed()
-        self.ok(["git", "-C", self.seed, "tag", "spec-p0r2"])
-        self.ok(["git", "-C", self.seed, "push", "-q", "origin", "spec-p0r2"])
-        self.replace_in_prompt("Spec tag: spec-p0.", "Spec tag: spec-p0r2.")
-        result = self.start()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        worktree = self.worker_home / "ws" / "src" / "jig-dev-approved"
-        self.assertEqual(self.ok(["git", "-C", worktree, "rev-parse", "HEAD"]),
-                         self.ok(["git", "-C", self.origin, "rev-parse", "spec-p0r2^{commit}"]))
-        self.assertTrue((worktree / "more.md").is_file())
-
-    def test_start_puts_the_approved_worktree_at_a_spec_tag_of_a_letter_phase(self):
-        # The spec tag of the phase 0b, between phases 0 and 1, and its revision are
-        # each the approved tag of the worktree.
-        for tag in ("spec-p0b", "spec-p0br1"):
-            with self.subTest(tag=tag):
-                # The first start put its status commit on origin, so the seed catches up.
-                self.ok(["git", "-C", self.seed, "pull", "-q", "origin", "master"])
-                self.push_from_seed(f"{tag}.md")
-                self.ok(["git", "-C", self.seed, "tag", tag])
-                self.ok(["git", "-C", self.seed, "push", "-q", "origin", tag])
-                self.prompt.write_text(GOOD_PROMPT.read_text(encoding="utf-8").replace(
-                    "Spec tag: spec-p0.", f"Spec tag: {tag}."), encoding="utf-8")
-                result = self.start()
-                self.assertEqual(result.returncode, 0, result.stderr)
-                worktree = self.worker_home / "ws" / "src" / "jig-dev-approved"
-                self.assertEqual(self.ok(["git", "-C", worktree, "rev-parse", "HEAD"]),
-                                 self.ok(["git", "-C", self.origin, "rev-parse",
-                                          f"{tag}^{{commit}}"]))
-                self.assertTrue((worktree / f"{tag}.md").is_file())
-                self.assertEqual(self.tmux("kill-session", "-t", f"={SESSION}").returncode, 0)
-                self.lock().unlink()
-
-    def test_start_puts_the_approved_worktree_at_a_version_line_tag(self):
-        # The conf file's line is master, not 1.2: jig start takes the tag as it is and
-        # leaves the comparison of X.Y with the line to jig tag.
-        for tag in ("spec-1.2", "spec-1.2r1"):
-            with self.subTest(tag=tag):
-                # The first start put its status commit on origin, so the seed catches up.
-                self.ok(["git", "-C", self.seed, "pull", "-q", "origin", "master"])
-                self.push_from_seed(f"{tag}.md")
-                self.ok(["git", "-C", self.seed, "tag", tag])
-                self.ok(["git", "-C", self.seed, "push", "-q", "origin", tag])
-                self.prompt.write_text(GOOD_PROMPT.read_text(encoding="utf-8").replace(
-                    "Spec tag: spec-p0.", f"Spec tag: {tag}."), encoding="utf-8")
-                result = self.start()
-                self.assertEqual(result.returncode, 0, result.stderr)
-                worktree = self.worker_home / "ws" / "src" / "jig-dev-approved"
-                self.assertEqual(self.ok(["git", "-C", worktree, "rev-parse", "HEAD"]),
-                                 self.ok(["git", "-C", self.origin, "rev-parse",
-                                          f"{tag}^{{commit}}"]))
-                self.assertTrue((worktree / f"{tag}.md").is_file())
-                self.assertEqual(self.tmux("kill-session", "-t", f"={SESSION}").returncode, 0)
-                self.lock().unlink()
-
     def test_start_puts_the_approved_worktree_at_a_kickoff_tag_before_any_spec_tag(self):
         # Origin holds the kickoff record's tag and no spec tag, so the implementer unit
         # starts with the read-only worktree at the kickoff tag.
@@ -992,29 +949,30 @@ git push -q origin master
         self.assertEqual(self.start().returncode, 0)
         self.assertIn("claude-opus-5-1", self.claude_args())
 
-    def test_start_accepts_the_family_name_of_the_prompt_as_model(self):
-        # The prompt names Opus, and --model gives the same family by its name: the
-        # start goes on and runs the newest Opus model.
-        result = self.start("--model", "Opus")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        args = self.claude_args()
-        self.assertEqual(args[args.index("--model") + 1], "claude-opus-5-5")
-
-    def test_start_accepts_a_model_id_of_the_prompts_family_as_model(self):
-        # The prompt names Opus, and --model gives a model ID of that family: the start
-        # goes on and runs that exact model.
-        result = self.start("--model", "claude-opus-5-1")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        args = self.claude_args()
-        self.assertEqual(args[args.index("--model") + 1], "claude-opus-5-1")
-
-    def test_start_runs_the_newest_fable_for_the_family_name(self):
-        # A review prompt names only the family, so the start must pick the
-        # newest Fable model and not an older one.
-        self.replace_in_prompt("this unit needs Opus.", "this unit needs Fable.")
-        self.assertEqual(self.start().returncode, 0)
-        args = self.claude_args()
-        self.assertEqual(args[args.index("--model") + 1], "claude-fable-5-2")
+    def test_start_selects_the_model_from_the_prompt_and_the_model_option(self):
+        # Each case gives the family or model that the prompt names, and the value of
+        # --model or none. jig start picks the model that it passes to Claude Code with
+        # the same function, so these cases run it in process, and
+        # test_start_passes_a_named_model_through proves that the pick reaches Claude Code.
+        opus = GOOD_PROMPT.read_text(encoding="utf-8")
+        self.assertIn("this unit needs Opus.", opus)
+        fable = opus.replace("this unit needs Opus.", "this unit needs Fable.")
+        start = load_start()
+        cases = (
+            # The prompt names Opus, and --model gives the same family by its name: the
+            # start runs the newest Opus model.
+            ("the family name of the prompt as model", opus, "Opus", "claude-opus-5-5"),
+            # The prompt names Opus, and --model gives a model ID of that family: the
+            # start runs that exact model.
+            ("a model ID of the prompt's family as model", opus, "claude-opus-5-1",
+             "claude-opus-5-1"),
+            # A review prompt names only the family, so the start must pick the newest
+            # Fable model and not an older one.
+            ("the newest Fable for the family name", fable, None, "claude-fable-5-2"),
+        )
+        for name, text, given, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(start.select_model(text, given), expected)
 
     def test_start_takes_the_lock_and_writes_the_expected_minutes_beside_it(self):
         self.assertEqual(self.start().returncode, 0)
