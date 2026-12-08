@@ -305,7 +305,15 @@ pass:
     that fails counts as one with no completed run. After 20 minutes it fails with
     "no completed CI run of <commit> after 20 minutes". On a public repo the status
     badge of ci.yml on master, read with no login, must then also read passing; a
-    private repo shows its badge to no reader without a login.
+    private repo shows its badge to no reader without a login. When the record
+    <version>-ci.txt of prepare --no-ci-block exists, a result of this step that is
+    not a pass does not fail verify: it prints the line of that result and "verify: CI
+    of master not green, as prepare recorded with --no-ci-block (<path>)".
+
+When that record exists, publish adds its lines at the end of the notes of a GitHub
+release that it makes, after an empty line and "CI of the release commit was not green
+(prepare --no-ci-block):", and --dry-run prints "would add the CI result of
+<X.Y.Z>-ci.txt to the notes". A release that exists is kept as it is.
 
 Every command exits 0 when every step passes, 1 when one fails, 2 on a usage error.
 """
@@ -2063,6 +2071,7 @@ class Publish(Published):
         self.dry_run = dry_run
         self.dev_commit = None
         self.notes = None
+        self.ci_record = None
 
     def steps(self):
         return (("the staged release", self.staged_release),
@@ -2117,6 +2126,15 @@ class Publish(Published):
         self.dev_commit = git_out(self.dev, "rev-parse", "--verify",
                                   f"refs/remotes/origin/{self.line}^{{commit}}")
         self.notes = top_entry(self.product, self.commit)
+        # A prepare with --no-ci-block recorded the runs of CI that were not green; the
+        # release names them, because its change log entry, in the commit that CI
+        # tested, cannot.
+        self.ci_record = self.releases / CI_RECORD.format(version=self.version)
+        if self.ci_record.is_file():
+            self.notes += (f"\nCI of the release commit was not green (prepare "
+                           f"{NO_CI_BLOCK}):\n" + self.ci_record.read_text(encoding="utf-8"))
+        else:
+            self.ci_record = None
         self.say(f"release commit {self.commit}, -dev commit {self.dev_commit}")
 
     def merge_possible(self):
@@ -2196,6 +2214,8 @@ class Publish(Published):
         if self.dry_run:
             if release is None:
                 self.say(f"would make the release {self.tag} of {slug}")
+                if self.ci_record is not None:
+                    self.say(f"would add the CI result of {self.ci_record.name} to the notes")
             for item in starters:
                 self.say(f"would remove {item.name}")
             for name in missing:
@@ -2327,9 +2347,27 @@ class Verify(Published):
             raise StepFailed(f"{self.tag} does not point at the release commit: {problem}")
         self.commit = target
 
+    # The clock and the sleep of the wait for the run of master, which a test replaces.
+    clock = staticmethod(time.monotonic)
+    sleep = staticmethod(time.sleep)
+
     def ci_state(self):
+        """Check CI of master; with the record of prepare --no-ci-block, a result that is
+        not a pass is printed and does not fail verify, because Eric let that release
+        go on with CI not green."""
+        try:
+            self.ci_pass()
+        except StepFailed as error:
+            record = self.releases / CI_RECORD.format(version=self.version)
+            if not record.is_file():
+                raise
+            self.say(str(error))
+            self.say(f"verify: CI of master not green, as prepare recorded with "
+                     f"{NO_CI_BLOCK} ({record})")
+
+    def ci_pass(self):
         self.say(wait_for_release_run(self.api, self.slug, self.token, self.commit,
-                                      self.say))
+                                      self.say, clock=self.clock, sleep=self.sleep))
         if self.private:
             # A private repo shows its badge to no reader without a login.
             return

@@ -2326,8 +2326,8 @@ class PublishPassTest(PublishCase):
         self.assertEqual(self.master(self.origin), self.release_commit)
         self.assertEqual(self.master(self.dev_origin), self.dev_line)
         self.assertEqual(self.hub_files(), self.staged_bytes())
-        self.assertEqual(self.hub.releases[TAG]["body"].splitlines()[0],
-                         "What changed: a new command.")
+        # With no record of a CI result, the notes are the change log entry alone.
+        self.assertEqual(self.hub.releases[TAG]["body"], "What changed: a new command.\n")
         readback = [login for method, path, login in self.hub.requests
                     if method == "GET" and (path.endswith(f"/tags/{TAG}") or "/download/" in path)]
         self.assertIn(None, readback)
@@ -2460,6 +2460,24 @@ class PublishPassTest(PublishCase):
                      "would read the release", "would push"):
             self.assertIn(text, result[1])
         self.assertEqual(result[1].count("would push "), 2)
+
+    def test_the_record_of_ci_not_green_goes_into_the_notes(self):
+        # prepare --no-ci-block left its record of 0.7.0: --dry-run says that it would
+        # add it, and publish makes the release with the entry, an empty line, the
+        # heading of the record and its lines as its notes.
+        record = self.staging.parent / f"{LINE}.0-ci.txt"
+        lines = ("jig release: CI run 11 of abc: completed, conclusion failure\n"
+                 "jig release: CI not green on the release commit; the release goes on "
+                 "(--no-ci-block)\n")
+        record.write_text(lines, encoding="utf-8")
+        dry = self.release("publish", "--dry-run")
+        self.assertEqual(dry[0], 0, dry)
+        self.assertIn(f"would add the CI result of {LINE}.0-ci.txt to the notes\n", dry[1])
+        result = self.release("publish")
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(self.hub.releases[TAG]["body"],
+                         "What changed: a new command.\n\nCI of the release commit was not "
+                         "green (prepare --no-ci-block):\n" + lines)
 
     def test_publish_and_verify_run_while_a_prepare_holds_the_build_lock(self):
         # A prepare of the project holds the lock of its build folder: a dry run of
@@ -2917,6 +2935,21 @@ class VerifyTest(PublishCase):
                  f"{self.release_commit}^")
         self.assert_verify_failed_at("the tag", "does not point at the release commit")
 
+    def test_a_failed_run_of_master_passes_only_with_the_record_of_prepare(self):
+        # The run of master at the release commit failed. Without the record of
+        # prepare --no-ci-block verify fails at the CI state of master; with it, verify
+        # exits 0, with the line of the run and the line that names the record.
+        self.hub.runs[1]["conclusion"] = "failure"
+        run_line = (f"run 51 of ci.yml on master, at the commit {self.release_commit}, "
+                    f"has the conclusion failure")
+        self.assert_verify_failed_at("the CI state of master", run_line)
+        record = self.staging.parent / f"{LINE}.0-ci.txt"
+        record.write_text("jig release: CI of abc: no run\n", encoding="utf-8")
+        result = self.release("verify", "0.7.0")
+        self.assertEqual(result[0], 0, result)
+        self.assertIn(f"jig release:   {run_line}\njig release:   verify: CI of master not "
+                      f"green, as prepare recorded with --no-ci-block ({record})\n", result[1])
+
     def test_a_badge_that_does_not_read_passing_fails_verify(self):
         # On a public repo the badge of ci.yml on master reads failing.
         self.hub.badge = BADGE_FAILING
@@ -2992,6 +3025,25 @@ class ReleaseRunWaitTest(unittest.TestCase):
                                                         f"{self.COMMIT} after 20 minutes")
                 self.assertEqual(self.sleeps, [30] * 40)
                 self.assertEqual(self.said, [f"waiting for the CI run of {self.COMMIT}"])
+
+    def test_no_completed_run_for_20_minutes_passes_verify_with_the_record(self):
+        # verify of a private repo whose prepare recorded CI not green: no run of the
+        # release commit comes in 20 minutes, and the step of CI ends with the line of
+        # that result and the line that names the record, and does not fail.
+        releases = pathlib.Path(tempfile.mkdtemp(prefix="jig-test."))
+        self.addCleanup(shutil.rmtree, releases, ignore_errors=True)
+        record = releases / "0.7.0-ci.txt"
+        record.write_text("jig release: CI of abc: no run\n", encoding="utf-8")
+        verify = object.__new__(release.Verify)
+        verify.__dict__.update(api=self.hub.url, slug=SLUG, token=TOKEN, commit=self.COMMIT,
+                               version="0.7.0", releases=releases, private=True,
+                               clock=lambda: self.now, sleep=self.sleep, say=self.said.append)
+        verify.ci_state()
+        self.assertEqual(self.said, [
+            f"waiting for the CI run of {self.COMMIT}",
+            f"no completed CI run of {self.COMMIT} after 20 minutes",
+            f"verify: CI of master not green, as prepare recorded with --no-ci-block "
+            f"({record})"])
 
     def test_a_completed_run_with_failure_fails_at_once(self):
         self.hub.runs = [self.run_of(6, self.COMMIT, "completed", "failure")]
