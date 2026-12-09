@@ -5,6 +5,70 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.22
+
+What changed: `jig trace form` no longer stops on a commit that holds a
+file that is not UTF-8. It now reads the output of `git show` of the
+commit with each byte that is not UTF-8 replaced by the replacement
+character, so a binary file, or a text file in another encoding such as
+Latin-1, no longer ends the command with a decode error. The skeleton
+of the ledger entry then has the row of each file of the commit, so a
+unit no longer writes such a ledger entry by hand. The other reads of
+git in `jig trace` stay strict.
+
+The term check, `jig terms check`, no longer reads the contents of a
+file in a translation catalog of a language other than English. Such a
+catalog is a folder whose name is the usual short form of
+"internationalization" (the letter i, the number 18 and the letter n),
+in lower case, called the catalog folder here. A file is left out when
+its path has the catalog folder, then a folder named by a language tag
+other than English, then at least one more part, as in
+`<catalog folder>/fr/messages.po`. The rule holds at any depth of the
+path, also in a vendored library, in the product tree, in a
+`<directory>` such as the unpacked archives of `prepare`, and with
+`--staged`. A language tag is two or three ASCII letters in lower case,
+then zero or more subtags, each a `-` or `_` and one to eight letters
+or digits (`fr`, `pt-BR`, `zh_CN`, `sr-Latn`). A tag that starts with
+`en` before its first subtag (`en`, `en-US`, `en_GB`) reads as English,
+so the check still reads the English catalog. The check still reads the
+path of each file of such a catalog, so a private term in a file name
+is still found; the rule does not apply to `--message` or to commit
+messages, which have no path. When the check leaves out the contents of
+one or more files, it prints one line on stderr at its end with the
+count of those files, and its exit code does not change. The rule is
+fixed in jig and has no config key; `jig terms --help` gives the exact
+form of the catalog and of the line. The reason: everyday words of
+other languages match private terms, so a release of a product with
+translations stopped on false matches. The risk: a private term in the
+contents of such a file is not found, not before a commit, not before a
+push and not at a release. The same holds for a folder right under the
+catalog folder whose name has the form of a language tag, such as
+`src`. The project's own text belongs in the English catalog, which the
+check reads. Lint A and `jig privacy scan` do not change.
+
+Files and formats: changed files: `lib/jig_trace.py`,
+`libexec/jig-trace`, `libexec/jig-terms`, and the tests
+`tests/test_jig_trace.py` and `tests/test_jig_terms.py`. New: the
+stderr line of `jig terms check` with the count of the catalog files
+not read. No path, state file, ledger format or config key changes.
+
+Migration: the host and its projects move to 0.10.22 with `jig
+upgrade`, as for 0.10.21: at a batch boundary, as the orchestrator
+account, `jig upgrade 0.10.22` once for the host, then `jig upgrade
+<project> 0.10.22`, and the orchestrator of each other running project
+runs `jig upgrade <project> 0.10.22` at a batch boundary of its own
+project. No loop of `jig orch` restarts. No project changes a file. A
+project that keeps its own copy of a rule that leaves out translation
+catalogs in its term check can drop it. A project that Eric paused gets
+no step.
+
+Requested by: another project, through the inbox of jig: `jig trace
+form` that does not stop on a file that is not UTF-8, and a term check
+that does not read the contents of a translation catalog of a language
+other than English.
+
+Units: 0 minor, 1 patch, 5 none
+
 ## 0.10.21
 
 What changed: `jig release <project> prepare` takes the new option
