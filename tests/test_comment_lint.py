@@ -118,7 +118,7 @@ class LintATest(TempTestCase):
 
     def test_comment_lint_refuses_a_unit_id(self):
         self.write("notes.md", "Fixed by zq7ab in the last batch.\n")
-        self.assert_refused("zq7ab")
+        self.assert_refused("comment-lint: notes.md:1: internal name: zq7ab")
 
     def test_comment_lint_refuses_a_record_id(self):
         self.write("notes.md", "Required by R-12 of the register.\n")
@@ -528,7 +528,7 @@ class LintATest(TempTestCase):
             self.write(f"tests/{path.name}", path.read_text(encoding="utf-8"))
         result = self.lint(CI="true", LINT_TERMS=str(self.tmp / "absent"))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("lint-a: clean", result.stdout)
+        self.assertIn("comment-lint: clean", result.stdout)
         self.write("tools/comment-lint-patterns.txt",
                    text.replace("allow process IDs in test strings\n", ""))
         result = self.lint(CI="true", LINT_TERMS=str(self.tmp / "absent"))
@@ -551,8 +551,8 @@ class LintATest(TempTestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         found = [line for line in result.stderr.splitlines() if "control ID" in line]
         self.assertEqual(found, [
-            "lint-a: tests/test_reads.py:5: control ID in a test name: CTL4",
-            "lint-a: tests/test_reads.sh:2: control ID in a test name: CTL4",
+            "comment-lint: tests/test_reads.py:5: control ID in a test name: CTL4",
+            "comment-lint: tests/test_reads.sh:2: control ID in a test name: CTL4",
         ])
 
     def test_comment_lint_missing_terms_file_fails(self):
@@ -628,7 +628,7 @@ class LintATest(TempTestCase):
         result = run([LINT, tree], env=self.env(LINT_TERMS=str(self.terms)))
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         found = [line for line in result.stderr.splitlines() if "e-mail" in line]
-        self.assertEqual(found, ["lint-a: notes.md:1: e-mail address: someone@example.org"])
+        self.assertEqual(found, ["comment-lint: notes.md:1: e-mail address: someone@example.org"])
 
     def test_comment_lint_outside_a_clone_without_terms_runs_generic_only_and_says_so(self):
         tree = self.unpacked()

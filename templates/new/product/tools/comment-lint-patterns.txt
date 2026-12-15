@@ -1,4 +1,5 @@
-# Patterns that lint A reads to check the tests of this product.
+# Patterns that the comment lint, tools/comment-lint.sh, reads to check the tests
+# of this product.
 #
 # A line that starts with a hash sign is a note, and blank lines are skipped.
 # Every pattern is a Python regular expression. Each part starts with its
@@ -7,22 +8,23 @@
 # a mistyped heading and refused. Write a pattern that starts with a class in a
 # group instead, as (?:[A-Z]+)-[0-9]+.
 #
-# Under the heading of process IDs, one pattern per line: the IDs of the
-# process records and the approval tags. Lint A refuses one in a test string.
-# A match counts only when no letter, digit or hyphen stands directly before
+# Under the heading of process IDs, one pattern per line: the IDs of the records
+# of the project, such as a decision, a question, a requirement or a finding, and
+# the tags that mark a version of its specs. These records live outside the
+# product, so the comment lint refuses such an ID in a test string. A match counts only when no letter, digit or hyphen stands directly before
 # it and no letter or digit directly after it, and only in the letter case
 # written here.
 #
-# Under the heading of control IDs, one line per ID class of the project: the
-# class name, a space and the class pattern. Lint A refuses a match in a test
-# name.
+# Under the heading of control IDs, the IDs that tie a test to the rule it
+# proves, one line per ID class of the project: the class name, a space and the
+# class pattern. The comment lint refuses a match in a test name.
 #
 # For each product language, a heading in the form "[language NAME]" and three
 # lines: "files" with the pattern of the paths of its test files, matched in
 # full against the path from the top of the product; "names" with the pattern
 # of a test name; and "strings" with the pattern of a string. Names and strings
 # are matched across a whole test file, with the caret and the dollar sign
-# matching at each line. With no language, lint A finds no test file.
+# matching at each line. With no language, no file is read as a test file.
 #
 # The line "allow process IDs in test strings", anywhere in the file, turns off
 # the refusal in test strings. The refusal in test names stays.

@@ -1,13 +1,19 @@
-"""The ID forms jig uses, defined once so every tool agrees on them."""
+"""The forms of the IDs in a project's private records, defined once for every tool.
+
+The records, such as decisions, questions, requirements and findings, live outside
+the product. The comment lint finds their IDs by these forms, to keep them out of
+the comments, docs and commit messages of the product.
+"""
 
 import re
 
-# A prompt or block name: at most six lower-case letters and digits.
+# An internal name: a short word of at most six lower-case letters and digits that
+# names a piece of work in the private records.
 UNIT_ID = re.compile(r"[a-z0-9]{1,6}")
 
-# A word in running text that looks like a prompt or block name. Plain words
-# have no digit and very short ones are mostly version tags, so this asks for
-# a leading letter, a digit somewhere, and three to six characters.
+# A word in running text that looks like an internal name. Plain words have no
+# digit and very short ones are mostly version tags, so this asks for a leading
+# letter, a digit somewhere, and three to six characters.
 UNIT_ID_MENTION = re.compile(
     r"(?<![A-Za-z0-9_])(?=[a-z0-9]*[0-9])[a-z][a-z0-9]{2,5}(?![A-Za-z0-9_])"
 )
@@ -50,18 +56,19 @@ def fixed_bounded(text):
     return re.compile(ID_BEFORE + re.escape(text) + ID_AFTER)
 
 
-# The IDs of the process records and the approval tags, one regular expression
-# each: decisions, phase decisions, questions, implementer questions,
-# requirements, open items, findings, then the spec, spec revision,
-# implementation and kickoff tags, and last the spec, spec revision and
-# implementation tags of a phase whose number has one lower-case letter after
-# it, for a phase between two numbered ones. Lint A keeps these out of test
-# strings. A unit name alone is not among them, because its form also fits
-# ordinary short words. Each pattern fits the general form above, except the
-# spec and implementation tags of a lettered phase, which end with the letter;
-# lint A searches for them with its own bounds, and record IDs never take that
-# form, so the general form stays as it is. The template of the lint A pattern
-# file holds these lines as they are, and the test of jig new compares the two.
+# The IDs of the project's records and the tags that mark a version of its specs,
+# one regular expression each: decisions, decisions of one phase, questions,
+# questions about the code, requirements, open items, findings, then the tags of
+# the specs, of a revision of them, of the implementation plan and of the start of
+# the project, and last the tags of the specs, of a revision and of the plan for a
+# phase whose number has one lower-case letter after it, a phase between two
+# numbered ones. The comment lint keeps these out of test strings. An internal name
+# alone is not among them, because its form also fits ordinary short words. Each
+# pattern fits GENERAL_ID, except the tags of the specs and of the plan of a
+# lettered phase, which end with the letter; the comment lint searches for them
+# with its own bounds, and record IDs never take that form, so GENERAL_ID does not
+# cover it. The pattern file of a new product, tools/comment-lint-patterns.txt,
+# starts with these same patterns.
 PROCESS_ID_PATTERNS = (
     r"D-[0-9]+",
     r"P[0-9]+-D[0-9]+",
@@ -81,5 +88,5 @@ PROCESS_ID_PATTERNS = (
 
 
 def is_unit_id(text):
-    """Say whether text is a valid name for a prompt or a block."""
+    """Say whether text has the form of an internal name, as UNIT_ID describes it."""
     return UNIT_ID.fullmatch(text) is not None

@@ -55,7 +55,7 @@ class CommitMsgTest(TempTestCase):
         self.assert_allowed("Add the dispatcher\n\nhttps://example.invalid/doc\n")
 
     def test_commit_msg_refuses_a_unit_id_in_the_subject(self):
-        self.assert_refused("zq7ab: add the dispatcher\n", "unit ID: zq7ab")
+        self.assert_refused("zq7ab: add the dispatcher\n", "internal name: zq7ab")
 
     def test_commit_msg_refuses_a_record_id_in_the_body(self):
         self.assert_refused("Add the dispatcher\n\nThis closes R-12.\n", "record ID: R-12")

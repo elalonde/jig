@@ -1,23 +1,19 @@
-"""Find the other clone of a project: the product clone of a -dev clone, and back.
+"""Find the other clone of a project: the product clone of a records clone, and back.
 
-A project has two clones in an account, side by side in one directory: the product
-clone, named after the project, and the -dev clone, the same name with -dev added,
-which holds the records about the product (specs, trace, reports, checks.tsv). So
-the product clone of ~/ws/src/demo-dev is ~/ws/src/demo, and the -dev clone of
-~/ws/src/demo is ~/ws/src/demo-dev.
+A project can keep two clones side by side in one folder. The product clone holds
+the code and is named after the project. The records clone holds the private
+records about the product, such as its specs, its trace and its reports, which
+never go into the product. The records clone has the name of the product clone
+with the suffix that SUFFIX holds. So each clone finds the other by its name
+alone, in the same folder.
 
 A product clone can have linked work trees (git worktree add) in any folder. Such a
-work tree has the -dev clone of its main work tree: the folder that holds the .git
-directory that all work trees of the repository share. git names that directory
-with rev-parse --git-common-dir. When its name is not .git, as in a bare repository
-or one whose git directory was moved elsewhere, the repository has no main work tree
-and so no -dev clone. Outside any git repository, the rule by the path above holds.
-
-jig's two term hooks and the dispatcher bin/jig apply the same rule in their own
-code, because the hooks are copied into clones of accounts that cannot read jig's
-tree, and the dispatcher must find the project before it knows which installed tree
-to load. The dispatcher keeps only the rule by the path. tests/test_clones.py runs
-one table of layouts on all three, so that the copies stay equal.
+work tree has the records clone of its main work tree: the folder that holds the
+.git directory that all work trees of the repository share. git names that
+directory with rev-parse --git-common-dir. When its name is not .git, as in a bare
+repository or one whose git directory was moved elsewhere, the repository has no
+main work tree and so no records clone. Outside any git repository, only the name
+of the folder counts.
 """
 
 import os
@@ -57,9 +53,10 @@ def git_common_dir(path):
 def other_clone(clone):
     """Return the other clone of the clone at path clone, or None when there is none.
 
-    A clone whose directory name ends in -dev is a -dev clone, and the result is its
-    product clone; any other clone is a product clone, and the result is its -dev
-    clone. A project name never ends in -dev, so the name alone tells the two apart.
+    A clone whose folder name ends in SUFFIX is a records clone, and the result is
+    its product clone; any other clone is a product clone, and the result is its
+    records clone. A project name never ends in SUFFIX, so the name alone tells the
+    two apart.
     """
     path = pathlib.Path(clone).resolve()
     name = path.name

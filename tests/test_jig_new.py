@@ -315,7 +315,7 @@ class JigNewTest(JigNewCase):
         self.assertEqual(command, "make -C ../demo check")
         result = run(["sh", "-c", command], env=self.env(), cwd=dev)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("lint-a: clean", result.stdout)
+        self.assertIn("comment-lint: clean", result.stdout)
 
     def test_made_claude_md_ties_the_clean_room_rules_to_the_profile(self):
         # The tools read the clean room from the project profile, and the default is off,
@@ -1360,7 +1360,7 @@ class JigNewTest(JigNewCase):
             if repo == dev:
                 self.assertIn("jig trace check\n", result.stdout)
             else:
-                self.assertIn("lint-a: clean", result.stdout)
+                self.assertIn("comment-lint: clean", result.stdout)
         hooks = run(["git", "-C", product, "config", "core.hooksPath"], env=self.env())
         self.assertEqual(hooks.stdout.strip(), "hooks")
         # The hooks are live. The term check of the pre-commit hook finds nothing in the
