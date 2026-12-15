@@ -1,6 +1,8 @@
 """jig new: a test project in a temporary root, with doubles for ssh and the other accounts."""
 
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -27,7 +29,31 @@ PROJECT = "demo"
 # The statusLine command that every account gets: jig's own status line.
 JIG_STATUS_LINE = "/opt/jig/current/libexec/jig-statusline"
 PLACEHOLDER = re.compile(r"@[A-Z_]+@|<[a-z][a-z0-9 ]*>")
-PATTERN_TEMPLATE = ROOT / "templates" / "new" / "product" / "tools" / "comment-lint-patterns.txt"
+PRODUCT_TEMPLATE = ROOT / "templates" / "new" / "product"
+PATTERN_TEMPLATE = PRODUCT_TEMPLATE / "tools" / "comment-lint-patterns.txt"
+# The names that the files of the comment lint had before they got neutral ones.
+OLD_LINT_NAME = re.compile(r"lint-a|lint_a|jig_ids|jig_clones")
+# Words that only a reader who knows jig and its process understands. The names in
+# the second part count inside a longer word too.
+PROCESS_WORD = re.compile(
+    r"\b(?:jig|prompt|unit|account|approval|implementer|orchestrator|specwriter|lint\s+A)\b"
+    rf"|-dev clone|ws/src|block name|{OLD_LINT_NAME.pattern}", re.IGNORECASE)
+
+
+def lint_files():
+    """Return LINT_FILES of jig new, the files of jig that it copies into a product."""
+    loader = importlib.machinery.SourceFileLoader("jig_new_under_test", str(TOOL))
+    module = importlib.util.module_from_spec(
+        importlib.util.spec_from_loader("jig_new_under_test", loader))
+    loader.exec_module(module)
+    return module.LINT_FILES
+
+
+def lines_with(regex, path):
+    """List each match of regex in the file at path as path:line: match."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [f"{path}:{number}: {match.group()}" for number, line in enumerate(lines, 1)
+            for match in regex.finditer(line)]
 
 
 def pattern_file_differences(path):
@@ -1370,6 +1396,58 @@ class JigNewTest(JigNewCase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertNotIn("jig pre-commit hook", bad.stderr)
         self.assertIn(HOST, bad.stderr)
+
+    def test_new_product_holds_the_comment_lint_under_its_neutral_names_only(self):
+        # The product of a new project tracks each file of the comment lint under its
+        # neutral name, and no tracked file has an old name in its path or its text. Its
+        # Makefile runs the lint with the target comment-lint, and the target of the old
+        # name is gone.
+        self.made()
+        product = self.home / "ws/src/demo"
+        tracked = run(["git", "-C", product, "ls-files"], env=self.env()).stdout.split()
+        for name in ("tools/comment-lint.sh", "lib/comment_lint.py", "lib/record_ids.py",
+                     "lib/sibling_clones.py", "hooks/commit-msg",
+                     "tools/comment-lint-patterns.txt", "Makefile"):
+            self.assertIn(name, tracked)
+        self.assertEqual([name for name in tracked if OLD_LINT_NAME.search(name)], [])
+        self.assertEqual([found for name in tracked
+                          for found in lines_with(OLD_LINT_NAME, product / name)], [])
+        makefile = (product / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("\ncheck: deps hook test comment-lint\n", makefile)
+        self.assertIn("\ncomment-lint:\n\ttools/comment-lint.sh\n", makefile)
+        new = run(["make", "-C", product, "comment-lint"], env=self.env())
+        self.assertEqual(new.returncode, 0, new.stdout + new.stderr)
+        self.assertIn("comment-lint: clean", new.stdout)
+        old = run(["make", "-C", product, "lint-a"], env=self.env())
+        self.assertEqual(old.returncode, 2, old.stdout + old.stderr)
+        self.assertIn("No rule to make target", old.stderr)
+
+    def test_files_that_every_product_gets_hold_no_word_of_the_process(self):
+        # A product can become public, so the files that jig new copies into it, and the
+        # pattern file of jig in the same form, must make sense to a reader who knows
+        # neither jig nor its process.
+        paths = [ROOT / name for name in lint_files()]
+        self.assertIn(ROOT / "lib" / "comment_lint.py", paths)
+        template = sorted(path for path in PRODUCT_TEMPLATE.rglob("*") if path.is_file())
+        self.assertIn(PATTERN_TEMPLATE, template)
+        paths += template + [ROOT / "tools" / "comment-lint-patterns.txt"]
+        self.assertEqual([found for path in paths
+                          for found in lines_with(PROCESS_WORD, path)], [])
+
+    def test_search_for_process_words_finds_each_word_and_no_code_name(self):
+        # Each line below holds one word that the search must find, so that an empty
+        # result on the real files means that the word is not there. A name in the code
+        # that only contains such a word passes.
+        sample = self.tmp / "sample.txt"
+        for word in ("Jig", "prompt", "Unit", "account", "approval", "implementer",
+                     "Orchestrator", "specwriter", "Lint a", "-dev clone", "~/ws/src/demo",
+                     "block name", "tools/lint-a.sh", "import lint_a", "jig_ids.py",
+                     "jig_clones.py"):
+            sample.write_text(f"# see the {word} here\n", encoding="utf-8")
+            self.assertEqual(len(lines_with(PROCESS_WORD, sample)), 1, word)
+        sample.write_text("UNIT_ID.fullmatch(text)  # comment_lint, accounting, promptly\n",
+                          encoding="utf-8")
+        self.assertEqual(lines_with(PROCESS_WORD, sample), [])
 
     def test_new_installs_the_pre_commit_hook_after_the_first_commit(self):
         # The seed product clone gets jig's pre-commit hook at the hooks path in its work
