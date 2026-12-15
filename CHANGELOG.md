@@ -5,6 +5,179 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.23
+
+What changed: the files that jig puts into a product now have neutral
+names, and their text is for a public reader, because a product can
+become public and `make check` and CI need these files in its tree. The
+new names are `tools/comment-lint.sh` (was `tools/lint-a.sh`),
+`lib/comment_lint.py` (was `lib/lint_a.py`), `lib/record_ids.py` (was
+`lib/jig_ids.py`), `lib/sibling_clones.py` (was `lib/jig_clones.py`),
+`tools/comment-lint-patterns.txt` (was `tools/lint-a-patterns.txt`) and
+the target `comment-lint` of the `Makefile` (was `lint-a`).
+`hooks/commit-msg` keeps its name, because git runs a hook only by that
+name. The checks do not change: the same patterns, in the same files,
+with the same exit codes. Two things change in the output lines: they
+start with `comment-lint:` in place of `lint-a:`, and they name an
+`internal name` where they named a `unit ID`. The headings of the
+pattern file and its line `allow process IDs in test strings` keep
+their words. The `CLAUDE.md` that `jig new` writes names the new files.
+`jig privacy scan` reads `tools/comment-lint-patterns.txt`, and reads
+`tools/lint-a-patterns.txt` in a product that has only the old file, so
+a product that did not migrate yet keeps the scan of its tests.
+
+The release notes hold no process line any more, in every project.
+`jig release <project> prepare` writes no line `Units:` and no part
+`Requested by:` into the entry of `CHANGELOG.md`, and the notes of the
+GitHub release are that entry. The entry file that `--entry` names has
+three parts: `What changed:`, `Files and formats:` and `Migration:`.
+`prepare` refuses an entry file without one of them before its first
+step. When an entry file still has the part `Requested by:`, `prepare`
+leaves it out of the entry, says so in one line, and goes on. A release
+with `--no-ci-block` whose CI was not green ends its notes with the line
+`CI did not pass on this commit.`, in place of lines that named jig, the
+runs of CI, the commit and the option. Releases that exist keep their
+notes. This entry is the last one of jig with the line and the part,
+because jig 0.10.22 prepared this release.
+
+jig's own test suite runs its test modules in parallel. `make test` of
+jig runs the new tool `tools/run-tests`, which starts each module in a
+process of its own, at most 4 at one time, and fewer when the host is
+busy. It prints the output of each module in one piece, then one table
+of the time of each test and one result for the suite. In a measure on
+one commit, the suite took 14.5 minutes with one module at a time and
+5.1 minutes with 4 workers, a saving of 9.4 minutes (65 %). On a busy
+host it gets fewer workers and saves less, down to nothing.
+`JIG_TEST_WORKERS=<n>` sets the number of workers. This changes no other
+project.
+
+Files and formats: renamed in jig, and in each product at its
+migration: `tools/lint-a.sh` to `tools/comment-lint.sh`,
+`lib/lint_a.py` to `lib/comment_lint.py`, `lib/jig_ids.py` to
+`lib/record_ids.py`, `lib/jig_clones.py` to `lib/sibling_clones.py`,
+`tools/lint-a-patterns.txt` to `tools/comment-lint-patterns.txt`, and
+the `Makefile` target `lint-a` to `comment-lint`. New text:
+`hooks/commit-msg`. In the templates of `jig new`:
+`templates/new/product/Makefile`,
+`templates/new/product/tools/comment-lint-patterns.txt`,
+`templates/new/dev/CLAUDE.md` and `templates/new/README.md`. Changed
+formats: the entry file of `jig release <project> prepare`, which has
+three parts, the entry of `CHANGELOG.md` with no line `Units:` and no
+part `Requested by:`, and the last line of the notes of a release with
+`--no-ci-block`. Changed commands: `libexec/jig-release`,
+`libexec/jig-privacy` and `libexec/jig-new`; the other commands of jig
+that changed only import a module or name a file by its new name. New:
+`tools/run-tests`, the variable `JIG_TEST_WORKERS` and
+`tests/test_run_tests.py`; the target `test` of jig's `Makefile` runs
+the new tool. No state file, ledger format or config key changes.
+
+Migration: the host and its projects move to 0.10.23 with `jig
+upgrade`, as for 0.10.22: at a batch boundary, as the orchestrator
+account, `jig upgrade 0.10.23` once for the host, then `jig upgrade
+<project> 0.10.23`, and the orchestrator of each other running project
+runs `jig upgrade <project> 0.10.23` at a batch boundary of its own
+project. No loop of `jig orch` restarts. `jig upgrade` changes no file
+of a product and no file of its `-dev` repo, so each project then makes
+the two changes that follow, the first at the upgrade and the second
+before its next release. Until the second is done, the old names keep
+working in that product. jig's own product already has the new names.
+
+First, the orchestrator changes the common part of the `CLAUDE.md` of
+the project. The new text is in the installed jig, in
+`/opt/jig/0.10.23/templates/new/dev/CLAUDE.md`:
+
+- In the section "Product repo rules", the orchestrator replaces the
+  whole bullet that starts with "Lint A" with the bullet of the template
+  that starts with "Lint A, the comment lint of the product".
+- In the section "Tool list", it replaces the first bullet, the one on
+  `make check` in the product, with the first bullet of that section of
+  the template.
+- It keeps the project part of the file as it is. A project that holds
+  its own product rules in place of the section "Product repo rules"
+  changes there only each old name to its new name.
+- It names the second change, the product commit, in the prompt of the
+  first implementer unit of the project after the upgrade, or makes a
+  unit of its own for it. Either runs before the next release of the
+  project.
+
+Second, that implementer unit makes one product commit, which holds only
+the changes of this list. It compares the files of the product with
+those of the installed jig 0.10.22, under `/opt/jig/0.10.22/`, and takes
+the new files from `/opt/jig/0.10.23/`. The files are the four files
+`tools/lint-a.sh`, `lib/lint_a.py`, `lib/jig_ids.py` and
+`lib/jig_clones.py`, the hook `hooks/commit-msg`, the pattern file
+`tools/lint-a-patterns.txt` and the target `lint-a` of the `Makefile`.
+A product that does not have one of them has nothing to do for it.
+
+- One of the four files or the hook, when it is byte for byte the file
+  of jig 0.10.22 at the same path (`cmp` says nothing): the unit removes
+  it with `git rm` and copies the file of jig 0.10.23 to the new path,
+  with its mode (`cp -p`). The hook stays at its path.
+- One of the four files or the hook, when it differs, because it is an
+  older copy or the project changed it: the unit renames it with `git
+  mv` (the hook stays at its path), changes each old name in it to the
+  new name, and writes its comments and docstrings again for a reader
+  who does not know jig or its process. In its output lines, the prefix
+  `lint-a:` becomes `comment-lint:` and the kind `unit ID` becomes
+  `internal name`. No other code line changes, so the check of the
+  project stays its own.
+- The pattern file: the unit renames it with `git mv` to
+  `tools/comment-lint-patterns.txt`. It replaces the notes before the
+  first heading line (`[process IDs]` in the template) with the notes
+  before the first heading line of
+  `/opt/jig/0.10.23/templates/new/product/tools/comment-lint-patterns.txt`.
+  Each line of the project stays: a line before the first heading that
+  `/opt/jig/0.10.22/templates/new/product/tools/lint-a-patterns.txt`
+  does not hold goes after the new notes, and each line from the first
+  heading on stays as it is.
+- The `Makefile`: the target `lint-a` becomes `comment-lint`, in
+  `.PHONY`, in the line of `check` and in its own line, and its command
+  becomes `tools/comment-lint.sh`.
+- Each other line that still names an old name gets the new name, for
+  example in a CI workflow or a doc. This command finds them in the
+  product: `git grep -n -E 'lint-a|lint_a|jig_ids|jig_clones'`. The old
+  entries of the `CHANGELOG.md` of the product stay as they are.
+- In the `-dev` repo, in a commit of its own there, each line that the
+  same command finds in `checks.tsv` and in `mutants/` gets the new
+  name, and a trace file `trace/<old path>.json` moves to
+  `trace/<new path>.json`.
+
+The unit ends with these checks. `make check` of the product passes. The
+unit writes the ledger entry of the product commit, as for each product
+commit. Then it looks for words of the process in the files that it
+renamed or wrote again, with this command in the product clone:
+
+```
+git grep -n -i -E \
+  -e '\b(jig|prompt|unit|account|approval)\b' \
+  -e '\b(implementer|orchestrator|specwriter|lint +A)\b' \
+  -e '-dev clone|ws/src|block name' \
+  -e 'lint-a|lint_a|jig_ids|jig_clones' \
+  -- tools/comment-lint.sh lib/comment_lint.py lib/record_ids.py \
+  lib/sibling_clones.py tools/comment-lint-patterns.txt \
+  hooks/commit-msg
+```
+
+It must print no line, and its result goes into the report of the unit.
+A name in the code such as `UNIT_ID` is no match. When the command still
+finds a line that the unit must keep, or when a file cannot change with
+its check kept, the unit asks in `QUESTIONS.md` and does not decide it.
+
+A project that Eric paused gets no step while the pause holds. Its
+product keeps the old names, and they keep working: its `make check`
+runs its own copies, and `jig privacy scan` reads the old pattern file.
+It makes both changes at its first upgrade after the pause.
+
+From 0.10.23 on, the entry file that a project gives to `jig release
+<project> prepare` has three parts, with no `Requested by:`. Who
+requested a change stays in the records of the `-dev` repo.
+
+Requested by: Eric: neutral names and text for a public reader in the
+files that jig puts into a product, release notes with no process line,
+and a test suite of jig that runs its modules in parallel.
+
+Units: 0 minor, 4 patch, 5 none
+
 ## 0.10.22
 
 What changed: `jig trace form` no longer stops on a commit that holds a
