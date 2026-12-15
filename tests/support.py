@@ -324,10 +324,20 @@ class TempTestCase(unittest.TestCase):
         self.home = self.tmp / "home"
         self.home.mkdir()
 
+    # The folders that jig's commands share through /run/jig, each by the variable that
+    # moves it, with its name in the private directory of a test.
+    RUN_FOLDERS = {"JIG_HEAVY_DIR": "heavy", "JIG_LOCK_DIR": "lock", "JIG_HOLD_DIR": "hold",
+                   "JIG_BATCH_DIR": "batch", "JIG_CTX_DIR": "ctx"}
+
     def env(self, **extra):
-        # A heavy row in a test takes its slots here, never in the slot directory of
-        # the host.
-        extra.setdefault("JIG_HEAVY_DIR", str(self.tmp / "heavy"))
+        # Test modules run side by side, next to real sessions of the same account. So a
+        # test never takes a slot or a lock of the host, never reads the state of a real
+        # unit, and never talks to the tmux server of the account or of another test.
+        for variable, name in self.RUN_FOLDERS.items():
+            extra.setdefault(variable, str(self.tmp / name))
+        # tmux falls back to the shared folder when this one does not exist, so it gets
+        # the one folder that is always there.
+        extra.setdefault("TMUX_TMPDIR", str(self.tmp))
         return clean_env(HOME=str(self.home), **extra)
 
     def git_init(self, path):

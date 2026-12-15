@@ -441,11 +441,13 @@ class CiGreenTest(TempTestCase):
     def test_line_exits_2_when_the_api_does_not_answer(self):
         # Nothing listens on the port the tool is sent to: the answer cannot be
         # read, so the exit is 2 with the error on stderr and no verdict on stdout.
-        with socket.socket() as closed:
-            closed.bind(("127.0.0.1", 0))
-            port = closed.getsockname()[1]
-        result = run([CI_GREEN, "--line", self.clone, self.token],
-                     env=self.env(JIG_GITHUB_API=f"http://127.0.0.1:{port}"))
+        # The socket keeps its port while the tool runs, because the system could give a
+        # free port to the fake server of a test that runs at the same time.
+        with socket.socket() as silent:
+            silent.bind(("127.0.0.1", 0))
+            port = silent.getsockname()[1]
+            result = run([CI_GREEN, "--line", self.clone, self.token],
+                         env=self.env(JIG_GITHUB_API=f"http://127.0.0.1:{port}"))
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertTrue(result.stderr.startswith("ci-green: "), result.stderr)

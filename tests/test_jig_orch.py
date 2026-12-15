@@ -1,13 +1,13 @@
 """jig orch: the supervisor loop, its event file and the watcher that reads it, the
 announcements, the report lines, the delivery of jig send and the dialog report.
 
-Each test runs a private tmux server (tmux -L with a name of its own, through a tmux
-first on PATH) and a double for claude. The tmux on PATH notes each send-keys call, so
-that a test can show that no event was typed into the session, and keeps a copy of the
-event file as it was when each session was made. The tests of the report lines add an origin repo
-that the project's clone was cloned from, and a second clone that pushes the commits a
-unit would push. The double for claude is CLAUDE_DOUBLE from tests/support.py, which
-jig send's tests share.
+Each test runs a private tmux server (TMUX_TMPDIR is the test's own folder, and a tmux
+first on PATH names the server) and a double for claude. The tmux on PATH notes each
+send-keys call, so that a test can show that no event was typed into the session, and
+keeps a copy of the event file as it was when each session was made. The tests of the
+report lines add an origin repo that the project's clone was cloned from, and a second
+clone that pushes the commits a unit would push. The double for claude is CLAUDE_DOUBLE
+from tests/support.py, which jig send's tests share.
 """
 
 import datetime
@@ -15,7 +15,6 @@ import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
-import itertools
 import json
 import os
 import pathlib
@@ -64,7 +63,6 @@ TMUX_LIMIT = BUSY_DELAY + 1
 LATE_REPLY = TMUX_LIMIT + 2 * BUSY_DELAY
 BRANCH = "master"
 STANDING = "You are the orchestrator of demo.\nRead state.md first.\n"
-SOCKETS = itertools.count(1)
 
 # A tmux that runs the real one on the test's own server. It notes each send-keys call,
 # and, as a session is made, copies the event file as it is at that moment. While the
@@ -136,7 +134,9 @@ class OrchTestCase(TempTestCase):
         super().setUp()
         self.bin_dir = self.tmp / "bin"
         self.bin_dir.mkdir()
-        self.socket = f"jig-orch-test-{os.getpid()}-{next(SOCKETS)}"
+        # A short name: the path of a Unix socket holds at most 107 bytes, and the test's
+        # own folder can already be deep.
+        self.socket = "orch"
         self.script("tmux", TMUX_DOUBLE.replace("@TMUX@", shutil.which("tmux"))
                     .replace("@SOCKET@", self.socket).replace("@LATE@", str(LATE_REPLY)))
         self.script("claude", CLAUDE_DOUBLE)
@@ -198,10 +198,6 @@ class OrchTestCase(TempTestCase):
             except OSError:
                 pass
         self.tmux("kill-server")
-        # tmux can leave the socket file of a server that has ended.
-        socket = pathlib.Path(f"/tmp/tmux-{os.getuid()}") / self.socket
-        if socket.is_socket():
-            socket.unlink()
 
     def loop_runs(self):
         """Say whether a loop holds the lock, as jig orch tells it."""
