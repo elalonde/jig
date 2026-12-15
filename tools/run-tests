@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Run the test modules of the suite side by side and print one result for all of them.
+
+usage: run-tests [--root <folder>] [--alone <module>] [--limit <seconds>]
+                 [--grace <seconds>] [--load-file <file>] [--cpus <count>]
+
+Each module tests/test_*.py runs in a process of its own, python3 -m unittest
+<module>. The number of modules that run at one time is the CPU count minus the load
+of the host, at most 4 and at least 1. JIG_TEST_WORKERS=<n> sets the number instead,
+and JIG_TEST_WORKERS=1 runs one module after the other, to look for a fault or to
+measure. The output of a module is printed in one piece when it ends; the time of
+each test, the tests that failed and the result of the suite come last.
+
+Exit 0 when every module passes, 1 when a test or a module fails, 2 for a wrong
+JIG_TEST_WORKERS or no module to run, and 128 plus the signal number when SIGTERM,
+SIGINT or SIGHUP stops the run. The options exist for the runner's own tests, which
+point it at fixture modules; make test uses none of them.
+"""
+
+import argparse
+import collections
+import math
+import os
+import pathlib
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+# Modules that share something with another module that neither can have for itself.
+# They run after all the others, one at a time, so that they never meet. Give a test a
+# resource of its own before you add its module here: each entry makes the suite longer.
+ALONE = ()
+
+# More workers than this would leave no CPU for the other work of the host.
+MOST_WORKERS = 4
+WORKERS_VARIABLE = "JIG_TEST_WORKERS"
+
+# The time that a module gets. It runs on the plain clock, also while the host is
+# frozen: a module that it ends by mistake only costs another run of the suite.
+LIMIT_SECONDS = 900
+# The time between SIGTERM and SIGKILL, in which a process can clean up.
+GRACE_SECONDS = 30
+POLL_SECONDS = 0.05
+
+# The processes of a module carry this variable with a value of their own, so that a
+# stop also finds those that left the module's process group, as a tmux server does.
+MARK_VARIABLE = "JIG_TEST_MARK"
+
+# unittest can time each test from Python 3.12 on.
+CAN_TIME = sys.version_info >= (3, 12)
+
+# What unittest prints at the end of a run. The runner reads the results of a module
+# from this text, because python3 -m unittest has no other form of output.
+RULE = "-" * 70
+TABLE_HEAD = f"Slowest test durations\n{RULE}\n"
+TABLE_LINE = re.compile(r"^(\d+\.\d+)s +(.+)$", re.MULTILINE)
+HIDDEN = "(durations < 0.001s were hidden"
+HIDDEN_LINE = f"\n{HIDDEN}; use -v to show these durations)"
+RESULT = re.compile(rf"^{RULE}\nRan (\d+) tests? in .*\n\n(.*)$", re.MULTILINE)
+RESULT_COUNT = re.compile(r"([a-z][a-z ]*)=(\d+)")
+FAILED_TEST = re.compile(r"^={70}\n((?:FAIL|ERROR): .*)$", re.MULTILINE)
+COUNTS = ("failures", "errors", "skipped", "expected failures", "unexpected successes")
+
+
+class UsageError(Exception):
+    """The run cannot start as it was asked for."""
+
+
+class Module:
+    """One test module that runs, and what its output says once it has ended."""
+
+    def __init__(self, name, root, limit, grace):
+        self.name = name
+        self.grace = grace
+        self.limit = limit
+        self.mark = f"{MARK_VARIABLE}={uuid.uuid4()}"
+        self.timed_out = False
+        self.kill_at = None
+        # A file and not a pipe: a process that outlives the module cannot hold up the
+        # runner with it. It has no name, so nothing stays behind, and every process
+        # appends to it, so that none writes over the output of another.
+        self.output = tempfile.TemporaryFile(mode="a+b")
+        command = [sys.executable, "-m", "unittest", name]
+        if CAN_TIME:
+            command.append("--durations=0")
+        variable, value = self.mark.split("=")
+        self.started = time.monotonic()
+        # The new session gives the module a process group of its own. The terminal
+        # would stop such a group at a read, so the module gets no terminal to read.
+        self.process = subprocess.Popen(
+            command, cwd=root, env={**os.environ, variable: value}, start_new_session=True,
+            stdin=subprocess.DEVNULL, stdout=self.output, stderr=subprocess.STDOUT)
+
+    def live_processes(self):
+        """Return the processes of the module that still run, also outside its group.
+
+        A zombie counts as gone: where the first process of a container reaps nothing,
+        an orphan that ended stays one for good.
+        """
+        found = []
+        mark = os.fsencode(self.mark)
+        for entry in pathlib.Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+                state, _, group = stat.rsplit(")", 1)[1].split()[:3]
+                if state == "Z":
+                    continue
+                if (int(group) == self.process.pid
+                        or mark in (entry / "environ").read_bytes().split(b"\0")):
+                    found.append(int(entry.name))
+            except OSError:
+                # The process ended during the look, or belongs to another account.
+                continue
+        return found
+
+    def signal_all(self, number):
+        for pid in self.live_processes():
+            try:
+                os.kill(pid, number)
+            except ProcessLookupError:
+                pass
+
+    def stop(self):
+        """Ask every process of the module to end; has_ended then sees to the rest."""
+        if self.kill_at is None:
+            self.kill_at = time.monotonic() + self.grace
+            self.signal_all(signal.SIGTERM)
+
+    def has_ended(self):
+        """Tell whether the module is over, and stop it when its time is up."""
+        ended = self.process.poll() is not None
+        if self.kill_at is None:
+            if not ended and time.monotonic() - self.started >= self.limit:
+                self.timed_out = True
+                self.stop()
+            return ended
+        if ended and not self.live_processes():
+            return True
+        if time.monotonic() >= self.kill_at:
+            self.signal_all(signal.SIGKILL)
+        return False
+
+    def read_result(self):
+        """Read the output: the block to print, the times, the counts and the failures."""
+        self.output.seek(0)
+        text = self.output.read().decode("utf-8", errors="replace")
+        self.output.close()
+        self.block, self.times, self.hidden = text, [], False
+        self.tests, self.counts, self.failed = 0, collections.Counter(), []
+
+        # A test may print the output of another unittest run, so the last result counts.
+        result = None
+        for result in RESULT.finditer(text):
+            pass
+        cannot_load = result is None and "in loadTestsFromName" in text
+        if result is not None:
+            before = text[:result.start()]
+            table = before.rfind(TABLE_HEAD) if CAN_TIME else -1
+            if table >= 0:
+                self.times = [(float(seconds), test) for seconds, test
+                              in TABLE_LINE.findall(before[table:])]
+                self.hidden = HIDDEN in before[table:]
+                before = before[:table]
+                self.block = before + text[result.start():]
+            self.failed = FAILED_TEST.findall(before)
+            # unittest reports a module that it cannot import as one failed test of
+            # this class.
+            cannot_load = any("(unittest.loader._FailedTest" in line for line in self.failed)
+            if cannot_load:
+                self.failed = []
+            else:
+                self.tests = int(result[1])
+                self.counts.update({name: int(count) for name, count
+                                    in RESULT_COUNT.findall(result[2])})
+
+        code = self.process.returncode
+        reason = None
+        if self.timed_out:
+            reason = f"time limit {self.limit:g} s"
+        elif cannot_load:
+            reason = "cannot load"
+        elif code != (1 if self.failed else 0) or result is None:
+            # Exit 0 with no result is a failure too: the module ended early, and the
+            # tests that it left out would go unseen.
+            reason = f"exit {code if code >= 0 else 128 - code}"
+        if reason:
+            self.failed.append(f"ERROR: {self.name}: {reason}")
+            self.counts["errors"] += 1
+
+
+def stop_all(running):
+    """Stop these modules together, and return when no process of them is left."""
+    for module in running:
+        module.stop()
+    while running:
+        running = [module for module in running if not module.has_ended()]
+        if running:
+            time.sleep(POLL_SECONDS)
+
+
+def run_modules(names, workers, start, signals):
+    """Run the modules, at most workers at one time, and print each one as it ends.
+
+    Return the modules that ended. A signal in signals ends the run early, and the
+    modules that still ran are stopped first, as they are after any error here: they
+    are in process groups of their own, so nobody else would stop them.
+    """
+    waiting, running, ended = collections.deque(names), [], []
+    try:
+        while (waiting or running) and not signals:
+            while waiting and len(running) < workers and not signals:
+                running.append(start(waiting.popleft()))
+            time.sleep(POLL_SECONDS)
+            for module in [module for module in running if module.has_ended()]:
+                running.remove(module)
+                module.read_result()
+                ended.append(module)
+                print(f"run-tests: {module.name}")
+                print(module.block, end="" if module.block.endswith("\n") else "\n",
+                      flush=True)
+    finally:
+        stop_all(running)
+    return ended
+
+
+def count_workers(cpus, load_file):
+    """Return the number of workers and the line that says where it comes from."""
+    wanted = os.environ.get(WORKERS_VARIABLE)
+    if wanted is not None:
+        if not re.fullmatch(r"[0-9]+", wanted) or int(wanted) < 1:
+            raise UsageError(f"{WORKERS_VARIABLE} is {wanted!r}, and it must be a whole "
+                             "number of 1 or more")
+        workers, load = int(wanted), "not read"
+    else:
+        try:
+            load = load_file.read_text(encoding="utf-8").split()[0]
+            busy = math.ceil(float(load))
+        except (OSError, ValueError, IndexError):
+            load, busy = "unknown", 0
+        workers = max(1, min(MOST_WORKERS, cpus - busy))
+    return workers, f"run-tests: {workers} workers, {cpus} CPUs, load {load}"
+
+
+def print_table(modules):
+    """Print the time of each test of the suite in the form that unittest uses."""
+    if not CAN_TIME:
+        print("make: this Python cannot time each test, so the table of test times is missing")
+        return
+    print(TABLE_HEAD, end="")
+    times = [line for module in modules for line in module.times]
+    for seconds, test in sorted(times, key=lambda line: line[0], reverse=True):
+        print("%-10s %s" % (f"{seconds:.3f}s", test))
+    print(HIDDEN_LINE if any(module.hidden for module in modules) else "")
+
+
+def print_result(modules, seconds):
+    """Print the result of the suite and return the exit code."""
+    modules = sorted(modules, key=lambda module: module.name)
+    print_table(modules)
+    print(RULE)
+    print(f"Ran {sum(module.tests for module in modules)} tests in {seconds:.3f}s\n")
+    failed = [line for module in modules for line in module.failed]
+    for line in failed:
+        print(line)
+    counts = sum((module.counts for module in modules), collections.Counter())
+    shown = ", ".join(f"{name}={counts[name]}" for name in COUNTS if counts[name])
+    print(("FAILED" if failed else "OK") + (f" ({shown})" if shown else ""), flush=True)
+    return 1 if failed else 0
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("--root", type=pathlib.Path,
+                        default=pathlib.Path(__file__).resolve().parent.parent)
+    parser.add_argument("--alone", action="append", default=list(ALONE))
+    parser.add_argument("--limit", type=float, default=LIMIT_SECONDS)
+    parser.add_argument("--grace", type=float, default=GRACE_SECONDS)
+    parser.add_argument("--load-file", type=pathlib.Path, default="/proc/loadavg")
+    parser.add_argument("--cpus", type=int, default=len(os.sched_getaffinity(0)))
+    options = parser.parse_args(argv)
+
+    # The output of a test can hold a character that the terminal cannot show.
+    sys.stdout.reconfigure(errors="replace")
+    names = [f"tests.{path.stem}" for path in sorted(options.root.glob("tests/test_*.py"))]
+    try:
+        workers, first_line = count_workers(options.cpus, options.load_file)
+        if not names:
+            raise UsageError(f"no test module in {options.root / 'tests'}")
+    except UsageError as error:
+        print(f"run-tests: {error}", file=sys.stderr)
+        return 2
+    print(first_line, flush=True)
+
+    # The handler only takes a note. The loop stops the modules, so a signal never
+    # falls between the start of a module and the moment the runner knows of it.
+    signals = []
+    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(number, lambda received, _: signals.append(received))
+
+    def start(name):
+        return Module(name, options.root, options.limit, options.grace)
+
+    began = time.monotonic()
+    together = [name for name in names if name not in options.alone]
+    alone = [name for name in names if name in options.alone]
+    modules = run_modules(together, workers, start, signals)
+    modules += run_modules(alone, 1, start, signals)
+    if signals:
+        return 128 + signals[0]
+    return print_result(modules, time.monotonic() - began)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
