@@ -6,10 +6,10 @@ from tests.support import ROOT, TempTestCase, run
 
 sys.path.insert(0, str(ROOT / "lib"))
 
-import jig_clones  # noqa: E402
-import lint_a  # noqa: E402
+import sibling_clones  # noqa: E402
+import comment_lint  # noqa: E402
 
-LINT_A = ROOT / "lib" / "lint_a.py"
+LINT_A = ROOT / "lib" / "comment_lint.py"
 # A word that only this test plants as a private term.
 TERM = "plantedclonesterm"
 
@@ -21,7 +21,7 @@ class OtherCloneTest(TempTestCase):
         for number, case in enumerate(clone_cases.CASES):
             with self.subTest(case=case.name):
                 base = clone_cases.build(self.tmp / f"case{number}", case.layout)
-                found = jig_clones.other_clone(base / case.start)
+                found = sibling_clones.other_clone(base / case.start)
                 expected = None if case.expected is None else (base / case.expected).resolve()
                 self.assertEqual(found, expected)
 
@@ -33,7 +33,7 @@ class OtherCloneTest(TempTestCase):
             with self.subTest(case=case.name):
                 base = self.tmp / f"git{number}"
                 start = case.build(base, self.env())
-                found = jig_clones.other_clone(start)
+                found = sibling_clones.other_clone(start)
                 expected = None if case.expected is None else (base / case.expected).resolve()
                 self.assertEqual(found, expected)
 
@@ -44,13 +44,13 @@ class OtherCloneTest(TempTestCase):
         previous = os.getcwd()
         self.addCleanup(os.chdir, previous)
         os.chdir(base / clone_cases.DEV)
-        self.assertEqual(jig_clones.other_clone("."), (base / clone_cases.PROJECT).resolve())
+        self.assertEqual(sibling_clones.other_clone("."), (base / clone_cases.PROJECT).resolve())
 
     def test_a_directory_named_only_dev_has_no_product_clone(self):
         # "-dev" alone names no project, so nothing is looked for beside it.
         (self.tmp / "-dev").mkdir()
         (self.tmp / "-dev" / "x").mkdir()
-        self.assertIsNone(jig_clones.other_clone(self.tmp / "-dev"))
+        self.assertIsNone(sibling_clones.other_clone(self.tmp / "-dev"))
 
 
 class LintATermsTest(TempTestCase):
@@ -64,7 +64,7 @@ class LintATermsTest(TempTestCase):
         (product / "notes.txt").write_text(f"a note on {TERM}\n", encoding="utf-8")
         return product
 
-    def test_lint_a_reads_the_terms_of_the_dev_clone_of_each_shared_layout(self):
+    def test_comment_lint_reads_the_terms_of_the_dev_clone_of_each_shared_layout(self):
         # With no LINT_TERMS, lint A of a product clone reads terms.txt of the -dev
         # clone the rule finds, and refuses the planted term in the product. With no
         # -dev clone beside the product, it fails on the missing file at the place
@@ -78,7 +78,7 @@ class LintATermsTest(TempTestCase):
                 else:
                     dev = base / case.expected
                 place = dev.resolve() / "terms.txt"
-                self.assertEqual(lint_a.terms_place(product), place)
+                self.assertEqual(comment_lint.terms_place(product), place)
                 env = self.env()
                 self.assertNotIn("LINT_TERMS", env)
                 result = run(["python3", LINT_A, product], env=env)

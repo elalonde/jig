@@ -4,10 +4,10 @@ SHELL := /bin/bash
 
 .DEFAULT_GOAL := check
 .NOTPARALLEL:
-.PHONY: check deps hook test shellcheck lint-a real-start
+.PHONY: check deps hook test shellcheck comment-lint real-start
 .PHONY: version-bump package package-check source-archive
 
-check: deps hook test shellcheck lint-a
+check: deps hook test shellcheck comment-lint
 
 deps:
 	@for tool in git python3 shellcheck ssh-keygen tmux; do \
@@ -42,10 +42,10 @@ test:
 	fi
 
 shellcheck:
-	@files=$$(python3 lib/lint_a.py --shell-files) && test -n "$$files" && shellcheck $$files
+	@files=$$(python3 lib/comment_lint.py --shell-files) && test -n "$$files" && shellcheck $$files
 
-lint-a:
-	tools/lint-a.sh
+comment-lint:
+	tools/comment-lint.sh
 
 # Needs the real account, its tmux and its Claude Code login: a checks row, not in CI.
 real-start:

@@ -47,7 +47,7 @@ the two marker lines, so a project's own hook is never lost.
 
 The hook is a single file with no import from jig's tree, because jig start
 copies it into clones of accounts that cannot read that tree. So dev_clone below
-writes again the rule of lib/jig_clones.py, and tests/test_clones.py runs the same
+writes again the rule of lib/sibling_clones.py, and tests/test_clones.py runs the same
 layouts on both. In the same way parse_row and the slot code write again those of
 lib/jig_checks.py, which explains the slots, and tests/test_jig_checks.py runs the
 same rows on both parses.

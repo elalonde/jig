@@ -157,7 +157,7 @@ LIBEXEC = pathlib.Path(__file__).resolve().parent
 ROOT = LIBEXEC.parent
 sys.path.insert(0, str(ROOT / "lib"))
 
-import jig_ids  # noqa: E402
+import record_ids  # noqa: E402
 
 # jig close holds the prompt reader and the status.log and commit lookups, so the
 # batch reads a prompt and the origin history exactly as jig close does.
@@ -297,7 +297,7 @@ def parse_row(project, number, fields, seen):
     kind = fields[4].strip() if len(fields) == 5 else "unit"
     if kind not in KINDS:
         raise ValueError(f"unknown kind {kind!r}")
-    if not jig_ids.is_unit_id(unit):
+    if not record_ids.is_unit_id(unit):
         raise ValueError(f"bad ID {unit!r}")
     if unit in seen:
         raise ValueError(f"{unit} appears twice")
@@ -311,7 +311,7 @@ def parse_row(project, number, fields, seen):
     else:
         named = depends.split(",")
         for item in named:
-            if not jig_ids.is_unit_id(item):
+            if not record_ids.is_unit_id(item):
                 raise ValueError(f"bad depends-on ID {item!r}")
         if unit in named:
             raise ValueError(f"{unit} depends on itself")

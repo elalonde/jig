@@ -111,8 +111,8 @@ DEFAULTS = {
 }
 
 # Lint A and the hook of the product are jig's own, so a fix reaches every project.
-LINT_FILES = ("tools/lint-a.sh", "lib/lint_a.py", "lib/jig_ids.py", "lib/jig_clones.py",
-              "hooks/commit-msg")
+LINT_FILES = ("tools/comment-lint.sh", "lib/comment_lint.py", "lib/record_ids.py",
+              "lib/sibling_clones.py", "hooks/commit-msg")
 CO_AUTHOR = "Co-Authored-By: Claude <noreply@anthropic.com>"
 
 

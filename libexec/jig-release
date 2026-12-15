@@ -352,7 +352,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
 
 import jig_checks  # noqa: E402
-import jig_clones  # noqa: E402
+import sibling_clones  # noqa: E402
 import jig_units  # noqa: E402
 
 USAGE = ("usage: jig release <project> prepare --entry <file> --trailer <line> "
@@ -477,7 +477,7 @@ RUNS_PAGE = 100
 
 def product_clone(dev):
     """Return the product clone of the -dev clone dev, or refuse with one line."""
-    product = jig_clones.other_clone(dev)
+    product = sibling_clones.other_clone(dev)
     if product is None or not (product / ".git").exists():
         jig_units.refuse("product", f"no product clone beside {dev}")
     return product

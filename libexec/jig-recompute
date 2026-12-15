@@ -49,7 +49,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 
-import jig_clones  # noqa: E402
+import sibling_clones  # noqa: E402
 import jig_units  # noqa: E402
 
 USAGE = "usage: jig recompute <project> <product vector directory>"
@@ -210,7 +210,7 @@ def recompute(project, directory):
     repo, branch = conf["REPO"], conf["BRANCH"]
     if not (pathlib.Path(repo) / ".git").exists():
         jig_units.refuse("repo", f"no -dev clone at {repo}")
-    clone = jig_clones.other_clone(repo)
+    clone = sibling_clones.other_clone(repo)
     fetch_product(repo, clone)
     product = str(clone)
 

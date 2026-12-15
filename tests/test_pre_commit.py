@@ -462,7 +462,7 @@ def install_hooks(env, clone, pre_commit=True, commit_msg=True):
 
 
 class PreCommitSharedLayoutTest(TempTestCase):
-    """Both hooks find the -dev clone by the rule that lib/jig_clones.py holds."""
+    """Both hooks find the -dev clone by the rule that lib/sibling_clones.py holds."""
 
     def setUp(self):
         super().setUp()

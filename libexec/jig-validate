@@ -55,7 +55,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 
 import jig_dirs  # noqa: E402
-import jig_ids  # noqa: E402
+import record_ids  # noqa: E402
 import jig_profile  # noqa: E402
 import jig_spec_tag  # noqa: E402
 
@@ -113,7 +113,7 @@ def first_line_failures(line):
                 f"{line!r}"], None
     unit_id = match["id"]
     failures = []
-    if not jig_ids.is_unit_id(unit_id):
+    if not record_ids.is_unit_id(unit_id):
         failures.append(f"line 1: {unit_id!r} is not a valid ID")
     name = re.escape(match["project"]) + "-" + ROLE_IN_NAME + "-" + re.escape(unit_id)
     if not re.fullmatch(name, match["name"]):
@@ -125,7 +125,7 @@ def last_line_failures(number, line, first_id):
     match = LAST_LINE.fullmatch(line)
     if not match:
         return [f"line {number}: last line is not '# end <ID>': {line!r}"]
-    if not jig_ids.is_unit_id(match["id"]):
+    if not record_ids.is_unit_id(match["id"]):
         return [f"line {number}: last line: {match['id']!r} is not a valid ID"]
     if first_id is not None and match["id"] != first_id:
         return [f"line {number}: last line names {match['id']!r}, the first line {first_id!r}"]
@@ -375,7 +375,7 @@ def status_problem(line):
             return None
     if line.startswith("NEEDS SPEC: "):
         question = line[len("NEEDS SPEC: "):]
-        if question.startswith("IQ-") and jig_ids.RECORD_ID.fullmatch(question):
+        if question.startswith("IQ-") and record_ids.RECORD_ID.fullmatch(question):
             return None
     return (f"status is not OK[: note], STOPPED: reason, NEEDS ERIC: reason or "
             f"NEEDS SPEC: IQ-n: {line!r}")
@@ -386,7 +386,7 @@ def version_problem(value):
 
 
 def id_problem(value):
-    return None if jig_ids.is_unit_id(value) else f"{value!r} is not a valid ID"
+    return None if record_ids.is_unit_id(value) else f"{value!r} is not a valid ID"
 
 
 def class_problem(value):

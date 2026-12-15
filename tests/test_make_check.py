@@ -41,7 +41,7 @@ class MakeCheckTest(TempTestCase):
 
     def test_make_check_runs_every_stage_after_the_dependencies(self):
         text = (ROOT / "Makefile").read_text()
-        self.assertIn("\ncheck: deps hook test shellcheck lint-a\n", text)
+        self.assertIn("\ncheck: deps hook test shellcheck comment-lint\n", text)
 
 
 # Stands in for python3 in the test target. The version check, python3 -c, exits 1

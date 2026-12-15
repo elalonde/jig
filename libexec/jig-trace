@@ -126,10 +126,10 @@ import tokenize
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 
-import jig_clones  # noqa: E402
-import jig_ids  # noqa: E402
+import sibling_clones  # noqa: E402
+import record_ids  # noqa: E402
 import jig_trace  # noqa: E402
-import lint_a  # noqa: E402
+import comment_lint  # noqa: E402
 from jig_trace import FormError  # noqa: E402
 
 FILL = "<fill>"
@@ -239,7 +239,7 @@ def check_class_matches(classes, documents):
                 if not found or found in seen:
                     continue
                 seen.add(found)
-                if jig_ids.GENERAL_ID.fullmatch(found) is None:
+                if record_ids.GENERAL_ID.fullmatch(found) is None:
                     failures.append(f"specs/ids.tsv: class {item.name} matches {found!r} in "
                                     f"{document}, which is outside the general ID form")
     return failures
@@ -393,7 +393,7 @@ def id_searches(olds, searches):
     ID form for the comments that gen reads. An old ID need not have the general
     form, so it is searched as a fixed string, with the same guards.
     """
-    first = [jig_ids.fixed_bounded(old) for old in sorted(olds, key=len, reverse=True)]
+    first = [record_ids.fixed_bounded(old) for old in sorted(olds, key=len, reverse=True)]
     return first + list(searches)
 
 
@@ -593,7 +593,7 @@ def check_fixture(item, first, documents, entries):
     for document, text in documents.items():
         for number, line in enumerate(text.split("\n"), 1):
             seen = set()
-            for match in jig_ids.GENERAL_ID.finditer(line):
+            for match in record_ids.GENERAL_ID.finditer(line):
                 record = match.group(0)
                 if (item.regex.fullmatch(record) and record not in first
                         and record not in seen):
@@ -736,7 +736,7 @@ def shell_comments(text):
     for number, line in enumerate(found.lines, 1):
         if number == 1 and found.shebang:
             continue
-        comment = lint_a.hash_comment(line)
+        comment = comment_lint.hash_comment(line)
         if comment is not None:
             found.add_line(number, comment, not line.lstrip().startswith("#"))
     return found
@@ -753,9 +753,9 @@ def slash_comments(text, language):
     line above or on its own first line; a blank line that no comment covers
     ends a run. A run whose last comment ends on a code line, with code after
     its */, ends there, and that code line is then the next code line after the
-    run. Raise lint_a.UnreadableText when a comment or literal is not closed.
+    run. Raise comment_lint.UnreadableText when a comment or literal is not closed.
     """
-    read = lint_a.slash_comments(text, language)
+    read = comment_lint.slash_comments(text, language)
     found = Comments(read.lines, read.shebang)
     trailing = None
     run = None
@@ -780,7 +780,7 @@ def slash_comments(text, language):
 
 def comment_words(comment):
     """The words of one comment line, without its hash signs and outer white space."""
-    return lint_a.comment_start(comment).strip()
+    return comment_lint.comment_start(comment).strip()
 
 
 def cited_ids(words, searches, id_map):
@@ -883,21 +883,21 @@ def gen_one(dev, product, name, searches, id_map):
     if not path.is_file():
         return [f"{name}: the product has no file {relative}"]
     text = path.read_text(encoding="utf-8", errors="replace")
-    language = lint_a.slash_language(path)
+    language = comment_lint.slash_language(path)
     try:
         if language is not None:
             found = slash_comments(text, language)
-        elif lint_a.is_python(path, text):
+        elif comment_lint.is_python(path, text):
             found = python_comments(text)
-        elif lint_a.is_shell(path, text):
+        elif comment_lint.is_shell(path, text):
             found = shell_comments(text)
         else:
-            kinds = ["Python", "shell"] + [known.name for known in lint_a.SLASH_LANGUAGES]
+            kinds = ["Python", "shell"] + [known.name for known in comment_lint.SLASH_LANGUAGES]
             return [f"{relative}: is not {', '.join(kinds[:-1])} or {kinds[-1]}, so it has "
                     "no comment signs to read"]
     except SyntaxError as error:
         return [f"{relative}: cannot be read as Python ({error})"]
-    except lint_a.UnreadableText as error:
+    except comment_lint.UnreadableText as error:
         return [f"{relative}: cannot be read as {language.name} ({error})"]
     trace = dev / "trace" / f"{relative}.json"
     existing = []
@@ -920,13 +920,13 @@ def gen_one(dev, product, name, searches, id_map):
 def product_of(start):
     """Return (dev, product, failures) for the -dev clone around start.
 
-    product is None, with one failure line, when lib/jig_clones.py finds no product
+    product is None, with one failure line, when lib/sibling_clones.py finds no product
     clone for that -dev clone, or finds a directory that is not a git clone.
     """
     dev = jig_trace.dev_root(start)
     if dev is None:
         return None, None, [f"{start} is not inside a -dev clone"]
-    product = jig_clones.other_clone(dev)
+    product = sibling_clones.other_clone(dev)
     if product is None:
         return dev, None, [f"{dev.name}: no product clone at "
                            f"{dev.parent / dev.name[:-len('-dev')]}"]
@@ -944,7 +944,7 @@ def gen(start, names):
     id_map, failures = read_id_map(dev)
     if failures:
         return failures
-    searches = id_searches(list(id_map.rows) if id_map else [], [jig_ids.GENERAL_ID])
+    searches = id_searches(list(id_map.rows) if id_map else [], [record_ids.GENERAL_ID])
     for name in names:
         failures += gen_one(dev, product, name, searches, id_map)
     return failures

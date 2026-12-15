@@ -14,7 +14,7 @@ of these files:
     project without that row has no vector directory;
   the product's test files: the files git lists in the product whose path from the
     top of the product matches, as a whole, the files pattern of a language in the
-    product's tools/lint-a-patterns.txt, the file lint A reads. A product without
+    product's tools/comment-lint-patterns.txt, the file lint A reads. A product without
     that file has no test file.
 A directory that does not exist holds nothing to scan.
 
@@ -33,7 +33,7 @@ example.net, example.org, test, invalid, localhost, and every name under them), 
 address in the documentation ranges of RFC 7042 (00:00:5E:00:53:00 to
 00:00:5E:00:53:FF and 01:00:5E:90:10:00 to 01:00:5E:90:10:FF), and the nil UUID.
 The public address of the Co-Authored-By trailer that every commit carries does not
-match either: the scan reads it from CO_AUTHOR_EMAILS in lib/lint_a.py, the list lint
+match either: the scan reads it from CO_AUTHOR_EMAILS in lib/comment_lint.py, the list lint
 A allows in that trailer, and compares it as lint A does, in any letter case. Any other
 address in its domain is still a match.
 
@@ -70,7 +70,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import jig_hosts  # noqa: E402
 import jig_units  # noqa: E402
-import lint_a  # noqa: E402
+import comment_lint  # noqa: E402
 
 
 def load(path, name):
@@ -140,7 +140,7 @@ def public_email(value):
     tools on one address, so a change to the trailer cannot make the scan block a
     release.
     """
-    return (value.lower() in lint_a.CO_AUTHOR_EMAILS
+    return (value.lower() in comment_lint.CO_AUTHOR_EMAILS
             or reserved(value.rpartition("@")[2]))
 
 
@@ -223,8 +223,8 @@ def vector_directory(repo, branch):
 def test_files(product):
     """Return the product's test files, as lint A finds them from its pattern file."""
     try:
-        patterns = lint_a.read_patterns(product / lint_a.PATTERN_FILE)
-    except lint_a.PatternError as error:
+        patterns = comment_lint.read_patterns(product / comment_lint.PATTERN_FILE)
+    except comment_lint.PatternError as error:
         raise Failed(str(error)) from None
     if patterns is None:
         return []

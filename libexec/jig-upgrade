@@ -65,7 +65,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 INSTALL = ROOT / "tools" / "install.sh"
 sys.path.insert(0, str(ROOT / "lib"))
 
-import jig_clones  # noqa: E402
+import sibling_clones  # noqa: E402
 
 GITHUB_API = "https://api.github.com"
 INSTALL_ROOT = "/opt/jig"
@@ -190,7 +190,7 @@ def repository():
             raise Refusal(f"JIG_UPGRADE_REPO={named!r} is not <owner>/<repo>")
         return named
     dev = pathlib.Path.home() / "ws" / "src" / "jig-dev"
-    clone = jig_clones.other_clone(dev)
+    clone = sibling_clones.other_clone(dev)
     if clone is None:
         raise Refusal(f"no jig clone beside {dev}; set JIG_UPGRADE_REPO to <owner>/<repo>")
     try:

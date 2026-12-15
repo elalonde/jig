@@ -61,7 +61,7 @@ leaves out a directory that does not exist. For the same reason jig start passes
 text of jig's pre-commit hook, hooks/pre-commit of its own tree, as --hook; run
 alone from a jig tree, the script reads that file beside it.
 
-The product clone is the one lib/jig_clones.py finds for the -dev clone REPO: the
+The product clone is the one lib/sibling_clones.py finds for the -dev clone REPO: the
 clone beside it, ~/ws/src/<project>. For the same
 reason as the hook, jig start passes the text of that module as --clones, and the
 script runs it; run alone from a jig tree, the script reads the module beside it.
@@ -119,7 +119,7 @@ import sys
 import tempfile
 import time
 
-# Copied from lib/jig_ids.py, which this script cannot import; a test holds them equal.
+# Copied from lib/record_ids.py, which this script cannot import; a test holds them equal.
 UNIT_ID = re.compile(r"[a-z0-9]{1,6}")
 PROJECT = re.compile(r"[a-z0-9][a-z0-9._-]*")
 
@@ -474,23 +474,23 @@ def refresh_approved(clone, tag):
     set_writable(worktree, False)
 
 
-# The functions of lib/jig_clones.py, once they are loaded.
+# The functions of lib/sibling_clones.py, once they are loaded.
 _clones = {}
 
 
 def use_clones(text):
-    """Run the text of lib/jig_clones.py and keep its function that finds a clone."""
-    namespace = {"__name__": "jig_clones"}
-    exec(compile(text, "jig_clones.py", "exec"), namespace)
+    """Run the text of lib/sibling_clones.py and keep its function that finds a clone."""
+    namespace = {"__name__": "sibling_clones"}
+    exec(compile(text, "sibling_clones.py", "exec"), namespace)
     _clones["other_clone"] = namespace["other_clone"]
 
 
 def clones_beside_script():
-    """Return lib/jig_clones.py of the jig tree this script is in, or None from stdin."""
+    """Return lib/sibling_clones.py of the jig tree this script is in, or None from stdin."""
     for start in (globals().get("__file__"), sys.argv[0]):
         if not start or start in ("-", "<stdin>"):
             continue
-        path = pathlib.Path(start).resolve().parent.parent / "lib" / "jig_clones.py"
+        path = pathlib.Path(start).resolve().parent.parent / "lib" / "sibling_clones.py"
         try:
             return path.read_text(encoding="utf-8")
         except OSError:
@@ -623,7 +623,7 @@ def product_clone(conf):
         text = clones_beside_script()
         if text is None:
             refuse("clones", "no way to find the product clone: jig start passes "
-                   "lib/jig_clones.py as --clones")
+                   "lib/sibling_clones.py as --clones")
         use_clones(text)
     return _clones["other_clone"](conf["REPO"])
 

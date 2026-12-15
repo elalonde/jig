@@ -1,7 +1,7 @@
 """Readers of a project's trace records, shared by the jig trace commands.
 
 The trace lives in the -dev clone and describes the product clone, which
-lib/jig_clones.py finds beside it.
+lib/sibling_clones.py finds beside it.
 trace/<product path>.json holds the entries of one product file: each entry ties
 record IDs and comment text to a code line, found again by the line's text and by
 which occurrence of that text it is. specs/ids.tsv declares the project's ID
@@ -30,7 +30,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import jig_ids  # noqa: E402
+import record_ids  # noqa: E402
 
 ENTRY_KEYS = {"line", "text", "nth", "ids", "comments"}
 ID_CLASSES_HEADER = ["class", "regex", "defined", "coverage"]
@@ -160,7 +160,7 @@ def read_id_classes(path):
             raise FormError(f"line {number}: the regex of class {name} does not compile "
                             f"({error})") from None
         try:
-            search = jig_ids.bounded(regex)
+            search = record_ids.bounded(regex)
         except re.error:
             # The search puts the regex after its guards, where Python refuses a
             # flag that is meant for the whole regex, though the regex alone is
@@ -211,7 +211,7 @@ def spec_documents(dev):
 
 def ids_in(text):
     """The set of IDs a search with the general ID form finds in text."""
-    return {match.group(0) for match in jig_ids.GENERAL_ID.finditer(text)}
+    return {match.group(0) for match in record_ids.GENERAL_ID.finditer(text)}
 
 
 def class_of(classes, record):
@@ -229,7 +229,7 @@ def occurrences(text, record):
     with a two-digit number.
     """
     return [number for number, line in enumerate(text.split("\n"), 1)
-            if any(match.group(0) == record for match in jig_ids.GENERAL_ID.finditer(line))]
+            if any(match.group(0) == record for match in record_ids.GENERAL_ID.finditer(line))]
 
 
 def defined_files(dev, patterns):
@@ -286,7 +286,7 @@ def defined_on(line):
     for kind, sign in (("heading", HEADING), ("item", LIST_ITEM)):
         start = sign.match(line)
         if start:
-            found = jig_ids.GENERAL_ID.match(line, start.end())
+            found = record_ids.GENERAL_ID.match(line, start.end())
             return (found.group(0), kind) if found else None
     if line.startswith("|"):
         cells = table_cells(line)
@@ -517,7 +517,7 @@ class IdMap:
                 raise FormError(f"line {number} repeats the old ID {old}, of line {lines[old]}")
             news = new.split(",") if new else []
             for record in news:
-                if jig_ids.GENERAL_ID.fullmatch(record) is None:
+                if record_ids.GENERAL_ID.fullmatch(record) is None:
                     raise FormError(f"line {number}: the new ID {record!r} does not have the "
                                     "general ID form; new IDs are separated by commas, with "
                                     "no spaces")

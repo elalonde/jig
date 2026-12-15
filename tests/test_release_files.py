@@ -145,7 +145,7 @@ class ReleaseTargetsTest(unittest.TestCase):
         self.assertFalse((tree / ".git").exists())
         listed = {}
         for root in (self.product, tree):
-            result = subprocess.run(["python3", root / "lib" / "lint_a.py", "--shell-files", root],
+            result = subprocess.run(["python3", root / "lib" / "comment_lint.py", "--shell-files", root],
                                     capture_output=True, text=True, env=self.env(), check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
             listed[root] = sorted(pathlib.Path(line).relative_to(root)

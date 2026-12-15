@@ -392,7 +392,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 
 import jig_dirs  # noqa: E402
 import jig_freeze  # noqa: E402
-import jig_ids  # noqa: E402
+import record_ids  # noqa: E402
 import jig_profile  # noqa: E402
 import jig_tmux  # noqa: E402
 import jig_trust  # noqa: E402
@@ -617,7 +617,7 @@ def waited_for(status_text):
     lines = [line for line in (status_text or "").splitlines() if line.strip()]
     if lines:
         words = lines[-1].split()
-        if len(words) >= 4 and words[2] == "start" and jig_ids.is_unit_id(words[1]):
+        if len(words) >= 4 and words[2] == "start" and record_ids.is_unit_id(words[1]):
             return f"unit {words[1]}"
     return "the orchestrator"
 
@@ -2239,7 +2239,7 @@ class Orch:
             commit, _, rest = line.partition(" ")
             moment, _, subject = rest.partition(" ")
             unit = subject[len("log: "):] if subject.startswith("log: ") else ""
-            if jig_ids.is_unit_id(unit) and moment.isdigit():
+            if record_ids.is_unit_id(unit) and moment.isdigit():
                 commits.append((commit, int(moment), unit))
         if self.reported is None:
             # The record is made from origin as the first fetch that works finds it. A log

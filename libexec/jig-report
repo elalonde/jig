@@ -59,7 +59,7 @@ WORKER_SCRIPT = ROOT / "libexec" / "jig-report-worker"
 
 sys.path.insert(0, str(ROOT / "lib"))
 
-import jig_clones  # noqa: E402
+import sibling_clones  # noqa: E402
 import jig_context  # noqa: E402
 
 
@@ -501,7 +501,7 @@ def commit_report(clone, branch, unit, lines):
 def report(project, unit):
     conf = helpers.read_conf(project)
     clone, branch = conf["REPO"], conf["BRANCH"]
-    found = jig_clones.other_clone(clone)
+    found = sibling_clones.other_clone(clone)
     close.fetch(clone)
     fetch_product(clone, found)
     product = str(found)

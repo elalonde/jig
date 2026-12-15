@@ -47,7 +47,7 @@ project_from_dev() {
 # Print the project of the nearest product clone around the working directory:
 # the nearest directory that has a -dev clone. The product clone of demo has the
 # -dev clone demo-dev beside it, and no other place counts. This is the rule of
-# lib/jig_clones.py, written again here because this script picks the tree that
+# lib/sibling_clones.py, written again here because this script picks the tree that
 # holds that module.
 project_from_product() {
     local dir base parent

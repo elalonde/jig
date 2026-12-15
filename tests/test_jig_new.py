@@ -14,9 +14,9 @@ from tests.units_support import SSH_DOUBLE
 
 sys.path.insert(0, str(ROOT / "lib"))
 
-import jig_ids  # noqa: E402
+import record_ids  # noqa: E402
 import jig_unit_state  # noqa: E402
-import lint_a  # noqa: E402
+import comment_lint  # noqa: E402
 
 TOOL = ROOT / "libexec" / "jig-new"
 ORCH = "orchtest"
@@ -27,7 +27,7 @@ PROJECT = "demo"
 # The statusLine command that every account gets: jig's own status line.
 JIG_STATUS_LINE = "/opt/jig/current/libexec/jig-statusline"
 PLACEHOLDER = re.compile(r"@[A-Z_]+@|<[a-z][a-z0-9 ]*>")
-PATTERN_TEMPLATE = ROOT / "templates" / "new" / "product" / "tools" / "lint-a-patterns.txt"
+PATTERN_TEMPLATE = ROOT / "templates" / "new" / "product" / "tools" / "comment-lint-patterns.txt"
 
 
 def pattern_file_differences(path):
@@ -37,14 +37,14 @@ def pattern_file_differences(path):
     control ID class, no language and no allowance line. An empty list means
     the file is as it should be.
     """
-    patterns = lint_a.read_patterns(path)
+    patterns = comment_lint.read_patterns(path)
     if patterns is None:
         return [f"{path} is missing"]
     differences = []
     written = [pattern.pattern for pattern in patterns.process]
-    if written != list(jig_ids.PROCESS_ID_PATTERNS):
+    if written != list(record_ids.PROCESS_ID_PATTERNS):
         differences.append(f"process ID patterns {written} are not those of the module "
-                           f"{list(jig_ids.PROCESS_ID_PATTERNS)}")
+                           f"{list(record_ids.PROCESS_ID_PATTERNS)}")
     if patterns.controls:
         differences.append("the control ID part is not empty")
     if patterns.languages:
@@ -243,15 +243,15 @@ class JigNewTest(JigNewCase):
                      "demo-dev/impl/orch/state.md", "demo-dev/impl/orch/handoff.md",
                      "demo-dev/checks.tsv", "demo-dev/Makefile", "demo-dev/.gitignore",
                      "demo-dev/terms.txt",
-                     "demo/Makefile", "demo/tools/lint-a.sh", "demo/lib/lint_a.py",
-                     "demo/lib/jig_ids.py", "demo/lib/jig_clones.py", "demo/hooks/commit-msg",
-                     "demo/.gitignore", "demo/tools/lint-a-patterns.txt",
+                     "demo/Makefile", "demo/tools/comment-lint.sh", "demo/lib/comment_lint.py",
+                     "demo/lib/record_ids.py", "demo/lib/sibling_clones.py", "demo/hooks/commit-msg",
+                     "demo/.gitignore", "demo/tools/comment-lint-patterns.txt",
                      "demo/.github/workflows/ci.yml"):
             path = orch / "ws/src" / name
             self.assertTrue(path.is_file(), name)
             self.assertIsNone(re.search(r"@[A-Z_]+@", path.read_text(encoding="utf-8")), name)
         self.assertTrue(os.access(product / "hooks/commit-msg", os.X_OK))
-        self.assertEqual(pattern_file_differences(product / "tools/lint-a-patterns.txt"), [])
+        self.assertEqual(pattern_file_differences(product / "tools/comment-lint-patterns.txt"), [])
         terms = (dev / "terms.txt").read_text(encoding="utf-8").split()
         for term in (OWNER, HOST, GITHUB):
             self.assertIn(term, terms)
@@ -1413,11 +1413,11 @@ class JigNewTest(JigNewCase):
         # A copy of the template with one process ID pattern changed, and one with a
         # pattern left out, each differs from the module, and the comparison says so.
         text = PATTERN_TEMPLATE.read_text(encoding="utf-8")
-        first = jig_ids.PROCESS_ID_PATTERNS[0]
+        first = record_ids.PROCESS_ID_PATTERNS[0]
         for changed in (text.replace(f"\n{first}\n", "\nD-[0-9]\n", 1),
                         text.replace(f"\n{first}\n", "\n", 1)):
             self.assertNotEqual(changed, text)
-            copy = self.tmp / "lint-a-patterns.txt"
+            copy = self.tmp / "comment-lint-patterns.txt"
             copy.write_text(changed, encoding="utf-8")
             self.assertNotEqual(pattern_file_differences(copy), [])
 

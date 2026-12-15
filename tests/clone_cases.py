@@ -1,7 +1,7 @@
 """The layouts of a project's two clones that every copy of the clone rule must agree on.
 
 The rule says where the other clone of a project is: the product clone demo and the
--dev clone demo-dev sit side by side, and no other place counts. lib/jig_clones.py
+-dev clone demo-dev sit side by side, and no other place counts. lib/sibling_clones.py
 holds the rule, and the pre-commit hook and the dispatcher bin/jig each hold a copy,
 because neither can import from jig's tree. The function's test, the hook's test,
 the dispatcher's test and lint A's test all run the cases below, so that a change to

@@ -398,7 +398,7 @@ class UpgradeTest(TempTestCase):
         (clone / "tools").mkdir()
         (clone / "lib").mkdir()
         shutil.copy(UPGRADE, clone / "libexec" / "jig-upgrade")
-        shutil.copy(UPGRADE.parent.parent / "lib" / "jig_clones.py", clone / "lib")
+        shutil.copy(UPGRADE.parent.parent / "lib" / "sibling_clones.py", clone / "lib")
         script = INSTALL.read_text().replace(
             "set -euo pipefail\n", "set -euo pipefail\necho 'install: from the clone'\n", 1)
         (clone / "tools" / "install.sh").write_text(script)

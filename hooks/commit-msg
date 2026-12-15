@@ -7,6 +7,6 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
 
-import lint_a  # noqa: E402
+import comment_lint  # noqa: E402
 
-sys.exit(lint_a.commit_msg_main(sys.argv[1:], ROOT))
+sys.exit(comment_lint.commit_msg_main(sys.argv[1:], ROOT))

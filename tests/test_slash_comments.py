@@ -1,4 +1,4 @@
-"""The reader of // and /* */ comments in lib/lint_a.py, on Rust and C text."""
+"""The reader of // and /* */ comments in lib/comment_lint.py, on Rust and C text."""
 
 import pathlib
 import sys
@@ -8,21 +8,21 @@ from tests.support import ROOT
 
 sys.path.insert(0, str(ROOT / "lib"))
 
-import lint_a  # noqa: E402
+import comment_lint  # noqa: E402
 
-RUST = lint_a.slash_language(pathlib.Path("src/lib.rs"))
-C = lint_a.slash_language(pathlib.Path("src/sig.c"))
+RUST = comment_lint.slash_language(pathlib.Path("src/lib.rs"))
+C = comment_lint.slash_language(pathlib.Path("src/sig.c"))
 
 
 def comments(text, language=RUST):
     """The comments of a text as (first line, last line, [words of each line])."""
-    read = lint_a.slash_comments(text, language)
+    read = comment_lint.slash_comments(text, language)
     return [(found.first, found.last, [words for _number, words in found.pieces])
             for found in read.comments]
 
 
 def code(text, language=RUST):
-    return sorted(lint_a.slash_comments(text, language).code)
+    return sorted(comment_lint.slash_comments(text, language).code)
 
 
 class FileKindTest(unittest.TestCase):
@@ -32,19 +32,19 @@ class FileKindTest(unittest.TestCase):
         # neither Python nor shell: the name alone makes it Rust.
         path = pathlib.Path("src/lib.rs")
         text = '#![cfg(feature = "python")]\nfn main() {}\n'
-        self.assertEqual(lint_a.slash_language(path).name, "Rust")
-        self.assertFalse(lint_a.is_python(path, text))
-        self.assertFalse(lint_a.is_shell(pathlib.Path("src/run.rs"), "#!/bin/sh\n"))
+        self.assertEqual(comment_lint.slash_language(path).name, "Rust")
+        self.assertFalse(comment_lint.is_python(path, text))
+        self.assertFalse(comment_lint.is_shell(pathlib.Path("src/run.rs"), "#!/bin/sh\n"))
 
     def test_an_inner_attribute_names_no_interpreter(self):
         # A file of no known kind whose first line is an inner attribute that
         # names python is not taken for a Python script.
-        self.assertFalse(lint_a.is_python(pathlib.Path("tool"), '#![doc = "python"]\n'))
-        self.assertTrue(lint_a.is_python(pathlib.Path("tool"), "#!/usr/bin/env python3\n"))
+        self.assertFalse(comment_lint.is_python(pathlib.Path("tool"), '#![doc = "python"]\n'))
+        self.assertTrue(comment_lint.is_python(pathlib.Path("tool"), "#!/usr/bin/env python3\n"))
 
     def test_other_files_have_no_slash_language(self):
         for name in ("tool.py", "run.sh", "notes.md", "lib.rs.orig"):
-            self.assertIsNone(lint_a.slash_language(pathlib.Path(name)), name)
+            self.assertIsNone(comment_lint.slash_language(pathlib.Path(name)), name)
 
 
 class LineCommentTest(unittest.TestCase):
@@ -95,8 +95,8 @@ class BlockCommentTest(unittest.TestCase):
 
     def test_a_slash_star_slash_opens_a_comment_and_does_not_close_it(self):
         self.assertEqual(comments("/*/ still open */\n"), [(1, 1, ["/ still open"])])
-        with self.assertRaises(lint_a.UnreadableText):
-            lint_a.slash_comments("/*/\nfn main() {}\n", RUST)
+        with self.assertRaises(comment_lint.UnreadableText):
+            comment_lint.slash_comments("/*/\nfn main() {}\n", RUST)
 
     def test_a_line_sign_inside_a_block_comment_is_text(self):
         self.assertEqual(comments("/* a // b */ fn main() {}\n"), [(1, 1, ["a // b"])])
@@ -166,13 +166,13 @@ class LiteralTest(unittest.TestCase):
 class FirstLineTest(unittest.TestCase):
 
     def test_a_shebang_is_neither_comment_nor_code(self):
-        read = lint_a.slash_comments("#!/usr/bin/env run // x\n// header\nfn main() {}\n", RUST)
+        read = comment_lint.slash_comments("#!/usr/bin/env run // x\n// header\nfn main() {}\n", RUST)
         self.assertTrue(read.shebang)
         self.assertEqual([found.first for found in read.comments], [2])
         self.assertEqual(sorted(read.code), [3])
 
     def test_an_inner_attribute_on_the_first_line_is_code(self):
-        read = lint_a.slash_comments('#![cfg(feature = "python")] // x\n', RUST)
+        read = comment_lint.slash_comments('#![cfg(feature = "python")] // x\n', RUST)
         self.assertFalse(read.shebang)
         self.assertEqual(sorted(read.code), [1])
         self.assertEqual(comments('#![allow(dead_code)] // x\n'), [(1, 1, ["x"])])
@@ -186,8 +186,8 @@ class UnreadableTest(unittest.TestCase):
         for text, message in (("fn a() {}\n/* a /* b */\n", "line 2: a /* comment is not closed"),
                               ('let s = "open;\n', "line 1: a string is not closed"),
                               ('let s = r#"open"; "\n', "line 1: a raw string is not closed")):
-            with self.assertRaises(lint_a.UnreadableText) as caught:
-                lint_a.slash_comments(text, RUST)
+            with self.assertRaises(comment_lint.UnreadableText) as caught:
+                comment_lint.slash_comments(text, RUST)
             self.assertEqual(str(caught.exception), message)
 
 
@@ -205,13 +205,13 @@ class CFileKindTest(unittest.TestCase):
         # A source file and a header are both C, and a first line that names an
         # interpreter does not make either of them a script.
         for name in ("src/sig.c", "include/sig.h"):
-            self.assertEqual(lint_a.slash_language(pathlib.Path(name)).name, "C", name)
-        self.assertFalse(lint_a.is_shell(pathlib.Path("include/run.h"), "#!/bin/sh\n"))
-        self.assertFalse(lint_a.is_python(pathlib.Path("src/run.c"), "#!/usr/bin/python3\n"))
+            self.assertEqual(comment_lint.slash_language(pathlib.Path(name)).name, "C", name)
+        self.assertFalse(comment_lint.is_shell(pathlib.Path("include/run.h"), "#!/bin/sh\n"))
+        self.assertFalse(comment_lint.is_python(pathlib.Path("src/run.c"), "#!/usr/bin/python3\n"))
 
     def test_names_that_only_look_like_c_have_no_slash_language(self):
         for name in ("sig.cc", "sig.hpp", "sig.c.orig", "notes.ch"):
-            self.assertIsNone(lint_a.slash_language(pathlib.Path(name)), name)
+            self.assertIsNone(comment_lint.slash_language(pathlib.Path(name)), name)
 
 
 class CLineCommentTest(unittest.TestCase):
@@ -300,8 +300,8 @@ class CLiteralTest(unittest.TestCase):
 class CUnreadableTest(unittest.TestCase):
 
     def test_a_block_comment_left_open_at_the_end_cannot_be_read(self):
-        with self.assertRaises(lint_a.UnreadableText) as caught:
-            lint_a.slash_comments("int a;\n/* never closed\n", C)
+        with self.assertRaises(comment_lint.UnreadableText) as caught:
+            comment_lint.slash_comments("int a;\n/* never closed\n", C)
         self.assertEqual(str(caught.exception), "line 2: a /* comment is not closed")
 
 

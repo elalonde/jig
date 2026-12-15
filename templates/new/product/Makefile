@@ -4,9 +4,9 @@ SHELL := /bin/bash
 
 .DEFAULT_GOAL := check
 .NOTPARALLEL:
-.PHONY: check deps hook test lint-a
+.PHONY: check deps hook test comment-lint
 
-check: deps hook test lint-a
+check: deps hook test comment-lint
 
 deps:
 	@for tool in git python3; do \
@@ -21,5 +21,5 @@ hook:
 test:
 	@echo "make: no tests yet"
 
-lint-a:
-	tools/lint-a.sh
+comment-lint:
+	tools/comment-lint.sh

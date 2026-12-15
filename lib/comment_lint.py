@@ -8,7 +8,7 @@ without the specs: wording that sends the reader to another document is refused
 there, though not in commit messages.
 
 Tests are held to two more rules, by the patterns of the product's pattern file,
-tools/lint-a-patterns.txt: a test name carries no control ID, the ID that ties a
+tools/comment-lint-patterns.txt: a test name carries no control ID, the ID that ties a
 test to the rule it proves, and a test string carries no process ID, the ID of a
 record or an approval tag. read_patterns describes the file. A product without
 the file gets neither check.
@@ -26,8 +26,8 @@ import tokenize
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import jig_clones  # noqa: E402
-import jig_ids  # noqa: E402
+import sibling_clones  # noqa: E402
+import record_ids  # noqa: E402
 
 DEFAULT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -103,9 +103,9 @@ def terms_place(root):
     so that the message about the missing file names a real place to put it.
     """
     product = pathlib.Path(root).resolve()
-    dev = jig_clones.other_clone(product)
+    dev = sibling_clones.other_clone(product)
     if dev is None:
-        dev = product.parent / (product.name + jig_clones.SUFFIX)
+        dev = product.parent / (product.name + sibling_clones.SUFFIX)
     return dev / "terms.txt"
 
 
@@ -114,7 +114,7 @@ def load_terms(root, tree=False):
 
     tree is true when a whole tree is linted, which may be an unpacked source
     archive rather than a clone; a commit message is always checked in a clone.
-    The terms file is terms.txt of the project's -dev clone, which jig_clones finds
+    The terms file is terms.txt of the project's -dev clone, which sibling_clones finds
     for the product at root, unless LINT_TERMS names another file.
     """
     path = os.environ.get("LINT_TERMS") or str(terms_place(root))
@@ -143,11 +143,11 @@ def load_terms(root, tree=False):
 def generic_problems(text, extra_emails=frozenset(), skip_unit_ids=False):
     """Yield (kind, match) for each generic pattern found in text."""
     if not skip_unit_ids:
-        for match in jig_ids.UNIT_ID_MENTION.finditer(text):
+        for match in record_ids.UNIT_ID_MENTION.finditer(text):
             word = match.group()
             if word not in COMMON_WORDS and not VERSION_TAG.fullmatch(word):
                 yield "unit ID", word
-    for match in jig_ids.RECORD_ID.finditer(text):
+    for match in record_ids.RECORD_ID.finditer(text):
         yield "record ID", match.group()
     for match in IPV4.finditer(text):
         yield "IPv4 address", match.group()
@@ -560,7 +560,7 @@ def doc_lines(path, text):
     return [(number, line, doc_start(line)) for number, line in enumerate(text.splitlines(), 1)]
 
 
-PATTERN_FILE = pathlib.Path("tools") / "lint-a-patterns.txt"
+PATTERN_FILE = pathlib.Path("tools") / "comment-lint-patterns.txt"
 PROCESS_PART = "[process IDs]"
 CONTROL_PART = "[control IDs]"
 LANGUAGE_PART = re.compile(r"\[language ([^\]\s]+)\]")
@@ -889,7 +889,7 @@ def main(argv):
         return 0
 
     if len(argv) > 1:
-        print("usage: lint-a.sh [<root>]", file=sys.stderr)
+        print("usage: comment-lint.sh [<root>]", file=sys.stderr)
         return 2
     root = argv[0] if argv else DEFAULT_ROOT
     try:

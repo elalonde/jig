@@ -77,14 +77,14 @@ import time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 
 import jig_checks  # noqa: E402
-import jig_ids  # noqa: E402
+import record_ids  # noqa: E402
 import jig_units  # noqa: E402
 
 USAGE = "usage: jig run-check <project> <name> [<word> ...]"
 CHECK_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 ROLES = ("spec", "impl", "rev")
 SESSION_NAME = re.compile(
-    rf"(?P<project>.+)-(?:{'|'.join(ROLES)})-(?P<id>{jig_ids.UNIT_ID.pattern})")
+    rf"(?P<project>.+)-(?:{'|'.join(ROLES)})-(?P<id>{record_ids.UNIT_ID.pattern})")
 
 # The code that timeout(1) gives for a command it stopped, so a reader knows it.
 TIMED_OUT = 124

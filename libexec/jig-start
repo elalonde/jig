@@ -38,7 +38,7 @@ change in that clone, such as those idle lines, stays in place. Then the prompt
 and its inbox directory go to the worker account, and the worker part starts the
 session, with the text of jig's pre-commit hook from this tree, which the worker
 installs in its product clone or removes from it, as the pre-commit hook and as the
-commit-msg hook, and the text of lib/jig_clones.py,
+commit-msg hook, and the text of lib/sibling_clones.py,
 by which the worker finds that clone beside its -dev clone. The session gets the
 role's directories of lib/jig_dirs.py that exist in the worker account as --add-dir,
 the product clone among them, and the folders of that account in the section
@@ -75,7 +75,7 @@ VALIDATE = ROOT / "libexec" / "jig-validate"
 # The worker account cannot read this tree, so the hook's text travels with the command.
 HOOK = ROOT / "hooks" / "pre-commit"
 # The worker part cannot import from this tree, so it gets this module as text.
-CLONES = ROOT / "lib" / "jig_clones.py"
+CLONES = ROOT / "lib" / "sibling_clones.py"
 # The same for the step that marks a folder as trusted in Claude Code.
 TRUST = ROOT / "lib" / "jig_trust.py"
 # The same for the hooks that record the state of a unit, which the worker checks
@@ -84,7 +84,7 @@ UNIT_STATE = ROOT / "lib" / "jig_unit_state.py"
 sys.path.insert(0, str(ROOT / "lib"))
 
 import jig_dirs  # noqa: E402
-import jig_ids  # noqa: E402
+import record_ids  # noqa: E402
 import jig_profile  # noqa: E402
 import jig_push  # noqa: E402
 import jig_spec_tag  # noqa: E402
@@ -143,7 +143,7 @@ def role_section(text):
 
 def read_prompt(args):
     """Validate the prompt, and return the account its first line names and its text."""
-    if not jig_ids.is_unit_id(args.unit):
+    if not record_ids.is_unit_id(args.unit):
         refuse("validate", f"{args.unit!r} is not a valid ID")
     checked = subprocess.run([sys.executable, str(VALIDATE), "prompt", str(args.prompt)],
                              capture_output=True, text=True, check=False)

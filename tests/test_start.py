@@ -20,7 +20,7 @@ from tests.support import (BUSY_DELAY, CO_AUTHOR_ADDRESS, LIMIT, ROOT, SHORT_SET
 sys.path.insert(0, str(ROOT / "lib"))
 
 import jig_dirs  # noqa: E402
-import jig_ids  # noqa: E402
+import record_ids  # noqa: E402
 import jig_unit_state  # noqa: E402
 
 JIG = ROOT / "bin" / "jig"
@@ -1565,7 +1565,7 @@ class StartWorkerAloneTest(StartCase):
         for unit in ("demo", "p0st0", "abcdef", "abcdefg", "Demo", "a-b", "a/b", "../x", ""):
             result = run([WORKER, "jig", "impl", unit, "prompt", "--stage", "check"],
                          env=self.base_env(HOME=str(self.worker_home)))
-            self.assertEqual(result.returncode == 2, not jig_ids.is_unit_id(unit), unit)
+            self.assertEqual(result.returncode == 2, not record_ids.is_unit_id(unit), unit)
 
 
 STATE_TIME = r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}"

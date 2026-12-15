@@ -73,9 +73,9 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 
-import jig_clones  # noqa: E402
+import sibling_clones  # noqa: E402
 import jig_units  # noqa: E402
-import lint_a  # noqa: E402
+import comment_lint  # noqa: E402
 
 USAGE = ("usage: jig terms check <project> "
          "[<directory> | --staged <work tree> | --message <file>]")
@@ -349,8 +349,8 @@ def scan_directory(directory, shown_root, finders, not_read=None):
 
 
 def product_clone(repo, project):
-    """Return the product clone of the -dev clone repo, found by jig_clones."""
-    product = jig_clones.other_clone(repo)
+    """Return the product clone of the -dev clone repo, found by sibling_clones."""
+    product = sibling_clones.other_clone(repo)
     if product is None or not (product / ".git").exists():
         raise Failed(f"no product clone at {product or pathlib.Path(repo).parent / project}")
     return product
@@ -371,7 +371,7 @@ def git_lines(clone, *args):
 def listed_files(product):
     """Return the files git lists in the product, tracked or new and not ignored."""
     try:
-        return lint_a.listed_files(product)
+        return comment_lint.listed_files(product)
     except subprocess.CalledProcessError:
         raise Failed(f"git cannot list the files of {product}") from None
 

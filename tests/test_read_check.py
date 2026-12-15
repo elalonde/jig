@@ -60,9 +60,9 @@ class ReadPathTest(ReadCheckCase):
         # repo; it is in the list of every worker role, written from the home or from
         # the working directory, and the orchestrator, who reads no product, is refused.
         for role in ROLES:
-            for path in ("~/ws/src/jig", "~/ws/src/jig/lib/jig_clones.py", "../jig/lib/x"):
+            for path in ("~/ws/src/jig", "~/ws/src/jig/lib/sibling_clones.py", "../jig/lib/x"):
                 self.assert_passes(path, role)
-        self.assert_refused("~/ws/src/jig/lib/jig_clones.py", "orch", account="orchestrator")
+        self.assert_refused("~/ws/src/jig/lib/sibling_clones.py", "orch", account="orchestrator")
 
     def test_read_path_of_the_approved_worktree_fails_for_the_spec_writer(self):
         self.assert_refused("~/ws/src/jig-dev-approved/specs/x", "spec")

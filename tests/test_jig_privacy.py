@@ -95,7 +95,7 @@ class PrivacyCase(TempTestCase):
         conf.parent.mkdir(parents=True)
         conf.write_text(f"REPO={self.dev}\nBRANCH=master\n", encoding="utf-8")
         self.product = self.git_init(self.tmp / "demo")
-        self.write(self.product, {"tools/lint-a-patterns.txt": PATTERNS_TEXT,
+        self.write(self.product, {"tools/comment-lint-patterns.txt": PATTERNS_TEXT,
                                   "tests/test_tool.py": "def test_tool():\n    pass\n",
                                   "src/tool.py": "print('a tool')\n"})
         self.git_commit_all(self.product)
@@ -169,7 +169,7 @@ class PrivacyCleanTest(PrivacyCase):
         self.assertEqual(self.scan().returncode, 0)
 
     def test_without_a_pattern_file_the_product_has_no_test_file(self):
-        (self.product / "tools" / "lint-a-patterns.txt").unlink()
+        (self.product / "tools" / "comment-lint-patterns.txt").unlink()
         self.write(self.product, {"tests/test_seed.py": f"MAIL = '{EMAIL}'\n"})
         self.assertEqual(self.scan().returncode, 0)
 
@@ -270,11 +270,11 @@ class PrivacyFailureTest(PrivacyCase):
                                             'local = true\n'})
         self.assert_failed(self.scan(), f"host list {self.srv / 'hosts.toml'} is not valid")
 
-    def test_a_pattern_file_that_lint_a_refuses_fails_with_its_one_line(self):
-        self.write(self.product, {"tools/lint-a-patterns.txt": "[process IDs]\n[process IDs]\n"
+    def test_a_pattern_file_that_the_comment_lint_refuses_fails_with_its_one_line(self):
+        self.write(self.product, {"tools/comment-lint-patterns.txt": "[process IDs]\n[process IDs]\n"
                                                                "[control IDs]\n"})
         self.assert_failed(self.scan(),
-                           f"{self.product / 'tools' / 'lint-a-patterns.txt'}:2: the part "
+                           f"{self.product / 'tools' / 'comment-lint-patterns.txt'}:2: the part "
                            "[process IDs] appears twice")
 
     def test_a_row_recompute_that_names_no_directory_fails(self):
