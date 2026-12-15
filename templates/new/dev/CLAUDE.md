@@ -96,15 +96,16 @@ This section holds in a project with `reference` yes in the project profile.
   No IDs, hosts, accounts, process words or reference citations. Every
   comment follows the comment standard (below).
 - Test names are plain words and carry no control ID.
-- Lint A (`tools/lint-a.sh`) runs in `make check` and reads comments and
-  docs for the patterns of the first bullet. In comments and docs only, it
-  also refuses wording that sends the reader to another document instead of
-  explaining: the section sign, a section number, a pointer to a rule above
-  or below, a bare appeal to what is required, and a step or case number
-  that labels a line. `lib/lint_a.py` holds the exact patterns. The commit-msg
-  hook checks messages with the patterns of the first bullet only, not with
-  these, and allows only the trailers `Co-Authored-By` and `Claude-Session`.
-  `make check` installs the hook.
+- Lint A, the comment lint of the product (`tools/comment-lint.sh`), runs
+  in `make check` and reads comments and docs for the patterns of the
+  first bullet. In comments and docs only, it also refuses wording that
+  sends the reader to another document instead of explaining: the
+  section sign, a section number, a pointer to a rule above or below, a
+  bare appeal to what is required, and a step or case number that labels
+  a line. `lib/comment_lint.py` holds the exact patterns. The commit-msg
+  hook checks messages with the patterns of the first bullet only, not
+  with these, and allows only the trailers `Co-Authored-By` and
+  `Claude-Session`. `make check` installs the hook.
 - Product commit subjects carry no unit ID.
 - The private terms are in `terms.txt` in this repo and never go into the
   product.
@@ -184,7 +185,8 @@ of the spec unit.
 
 ## Tool list
 
-- `make check` in the product: dependencies, hook install, tests, lint A.
+- `make check` in the product: dependencies, hook install, tests, lint A
+  (`tools/comment-lint.sh`).
 - `make check` in `-dev`: the sidecar tests, which run `jig trace check`.
 - jig, run by a unit: `jig ctx` after each step, `jig run-check` for each
   check its prompt names, `jig validate report` on its report, and

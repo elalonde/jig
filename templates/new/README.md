@@ -3,10 +3,11 @@
 `jig new <project>` copies `dev/` into the sidecar `<project>-dev` and
 `product/` into the product clone `<project>` beside it, and writes
 `block.sh.in` as the block for the steps that need the owner. Lint A and the
-commit-msg hook of the product are copies of jig's own (`tools/lint-a.sh`,
-`lib/lint_a.py`, `lib/jig_ids.py`, `lib/jig_clones.py`, `hooks/commit-msg`),
-so a fix to jig's lint A reaches every new project. `lib/jig_clones.py` is how
-lint A finds the sidecar beside the product, and `terms.txt` in it.
+commit-msg hook of the product are copies of jig's own (`tools/comment-lint.sh`,
+`lib/comment_lint.py`, `lib/record_ids.py`, `lib/sibling_clones.py`,
+`hooks/commit-msg`), so a fix to jig's lint A reaches every new project.
+`lib/sibling_clones.py` is how lint A finds the sidecar beside the product, and
+`terms.txt` in it.
 
 `jig new <project> --existing` is for a product repository that exists on
 GitHub already, under the GitHub owner of the host config and with the
@@ -36,13 +37,13 @@ Beside `blocks/`, `in/` and `out/`, jig new makes `checks/` and
 of the root. A check of an account other than the implementer writes the copy
 of its exit file there, and the release step of the implementer reads it.
 
-`product/tools/lint-a-patterns.txt` is the pattern file of lint A, which says
-what lint A refuses in the tests of the product. It holds the process ID
-patterns of jig's shared ID module (`PROCESS_ID_PATTERNS` in `lib/jig_ids.py`)
-as plain lines, and the test of jig new fails when the two differ. Its control
-ID part and its language part are empty, so lint A finds no test file in a new
-product until the project fills them in. The file explains its own form at its
-top.
+`product/tools/comment-lint-patterns.txt` is the pattern file of lint A, which
+says what lint A refuses in the tests of the product. It holds the process ID
+patterns of jig's shared ID module (`PROCESS_ID_PATTERNS` in
+`lib/record_ids.py`) as plain lines, and the test of jig new fails when the two
+differ. Its control ID part and its language part are empty, so lint A finds no
+test file in a new product until the project fills them in. The file explains
+its own form at its top.
 
 ## Host config
 

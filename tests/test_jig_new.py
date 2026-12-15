@@ -522,7 +522,8 @@ class JigNewTest(JigNewCase):
             self.assertNotIn(old, text)
         tools = text.split("## Tool list", 1)[1].split("## Project part", 1)[0]
         self.assertEqual(tools.strip(), " ".join(
-            "- `make check` in the product: dependencies, hook install, tests, lint A. "
+            "- `make check` in the product: dependencies, hook install, tests, lint A "
+            "(`tools/comment-lint.sh`). "
             "- `make check` in `-dev`: the sidecar tests, which run `jig trace check`. "
             "- jig, run by a unit: `jig ctx` after each step, `jig run-check` for each "
             "check its prompt names, `jig validate report` on its report, and "
@@ -1421,6 +1422,34 @@ class JigNewTest(JigNewCase):
         old = run(["make", "-C", product, "lint-a"], env=self.env())
         self.assertEqual(old.returncode, 2, old.stdout + old.stderr)
         self.assertIn("No rule to make target", old.stderr)
+
+    def test_made_claude_md_names_the_comment_lint_by_its_neutral_names_only(self):
+        # A worker of a new project looks for the comment lint in the files that the
+        # CLAUDE.md names, so the rule and the tool line name the files that the product
+        # holds. Each stands once, whole, in its section, and no line has an old name.
+        self.made()
+        path = self.home / "ws/src/demo-dev/CLAUDE.md"
+        text = path.read_text(encoding="utf-8")
+        rule = """
+- Lint A, the comment lint of the product (`tools/comment-lint.sh`), runs
+  in `make check` and reads comments and docs for the patterns of the
+  first bullet. In comments and docs only, it also refuses wording that
+  sends the reader to another document instead of explaining: the
+  section sign, a section number, a pointer to a rule above or below, a
+  bare appeal to what is required, and a step or case number that labels
+  a line. `lib/comment_lint.py` holds the exact patterns. The commit-msg
+  hook checks messages with the patterns of the first bullet only, not
+  with these, and allows only the trailers `Co-Authored-By` and
+  `Claude-Session`. `make check` installs the hook.
+- """
+        tool = """
+- `make check` in the product: dependencies, hook install, tests, lint A
+  (`tools/comment-lint.sh`).
+- """
+        for heading, bullet in (("Product repo rules", rule), ("Tool list", tool)):
+            section = text.split(f"\n## {heading}\n", 1)[1].split("\n## ", 1)[0]
+            self.assertEqual(section.count(bullet), 1, section)
+        self.assertEqual(lines_with(OLD_LINT_NAME, path), [])
 
     def test_files_that_every_product_gets_hold_no_word_of_the_process(self):
         # A product can become public, so the files that jig new copies into it, and the
