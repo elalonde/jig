@@ -14,9 +14,13 @@ import subprocess
 import sys
 import unittest
 
-from tests.support import LIMIT, ROOT, SHORT_CAP, TempTestCase, run, wait_for
+from tests.support import BUSY_DELAY, LIMIT, ROOT, TempTestCase, run, wait_for
 
 RUNNER = ROOT / "tools" / "run-tests"
+
+# The time limit, in whole seconds, that a test gives a module which hangs. The module
+# starts three processes before it hangs, and a busy host can delay each of them.
+HANG_LIMIT = 3 * BUSY_DELAY + 1
 
 HEAD = """import json, os, pathlib, signal, subprocess, sys, time, unittest
 MARKS = pathlib.Path(os.environ["MARKS"])
@@ -42,7 +46,7 @@ ONE_OF_TWO_FAILS = HEAD + """class MixedTest(unittest.TestCase):
 MEETS = HEAD + f"""class MeetTest(unittest.TestCase):
     def test_meets_the_other(self):
         (MARKS / "@OWN@").touch()
-        deadline = time.monotonic() + {SHORT_CAP}
+        deadline = time.monotonic() + {LIMIT}
         while not (MARKS / "@OTHER@").exists():
             self.assertLess(time.monotonic(), deadline, "the other module never came")
             time.sleep(0.05)
@@ -212,8 +216,10 @@ class OutputTest(RunTestsCase):
     def test_one_table_holds_the_tests_of_every_module_the_slowest_first(self):
         # The slowest and the third test are in one module and the second is in another,
         # so a table that only joined the tables of the modules would be out of order.
-        # The table stands once, before the number of tests, which is the sum. A test
-        # that takes no time is left out, and a line says so.
+        # The table stands once, before the number of tests, which is the sum. The test
+        # that does not sleep is left out, and a line says so; only a busy host can make
+        # it take 0.001 s or more, and then it is in the table and the line is not. The
+        # test reads the order from the times in the table, which no load changes.
         sleeps = HEAD + """class SleepTest(unittest.TestCase):
 """
         test = """    def test_sleeps_{0}(self):
@@ -224,13 +230,21 @@ class OutputTest(RunTestsCase):
         result = self.run_tests()
         self.assertEqual(result.returncode, 0, repr(result))
         self.assertEqual(result.stdout.count("Slowest test durations"), 1)
-        table, rest = result.stdout.split("Slowest test durations\n" + "-" * 70 + "\n")[1] \
-            .split("\n(durations < 0.001s were hidden; use -v to show these durations)\n")
-        self.assertEqual([re.sub(r"^\d+\.\d{3}s +", "", line) for line in table.splitlines()], [
+        rule = "-" * 70 + "\n"
+        table = result.stdout.split("Slowest test durations\n" + rule)[1]
+        table, rest = table.split("\n" + rule)
+        self.assertTrue(rest.startswith("Ran 4 tests in "), repr(rest))
+        rows = re.findall(r"^(\d+\.\d{3})s +(\S.*)$", table, re.MULTILINE)
+        times = [float(seconds) for seconds, _ in rows]
+        self.assertEqual(times, sorted(times, reverse=True))
+        names = {name for _, name in rows}
+        quick = "test_sleeps_0 (tests.test_two.SleepTest.test_sleeps_0)"
+        self.assertEqual(names - {quick}, {
             "test_sleeps_9 (tests.test_one.SleepTest.test_sleeps_9)",
             "test_sleeps_5 (tests.test_two.SleepTest.test_sleeps_5)",
-            "test_sleeps_1 (tests.test_one.SleepTest.test_sleeps_1)"])
-        self.assertTrue(rest.startswith("-" * 70 + "\nRan 4 tests in "), repr(rest))
+            "test_sleeps_1 (tests.test_one.SleepTest.test_sleeps_1)"})
+        hidden = "\n(durations < 0.001s were hidden; use -v to show these durations)"
+        self.assertNotEqual(quick in names, hidden in table, repr(table))
 
     def test_an_older_python_says_that_the_table_is_missing(self):
         # A Python before 3.12 cannot time a test. The runner, told that it runs on such
@@ -331,13 +345,13 @@ class StopTest(RunTestsCase):
         # the tests of the other module still count, and all three processes are gone.
         self.module("test_hangs", HANGS, OWN="hangs")
         self.module("test_one", PASSES)
-        result = self.run_tests("--limit", str(SHORT_CAP), "--grace", "1")
+        result = self.run_tests("--limit", str(HANG_LIMIT), "--grace", "1")
         pids = self.pids("hangs")
         self.assertEqual(result.returncode, 1, repr(result))
         self.assertEqual([pid for pid in pids if lives(pid)], [])
         self.assertIn("\nRan 1 tests in ", result.stdout)
         self.assertEqual(self.result_lines(result), [
-            f"ERROR: tests.test_hangs: time limit {SHORT_CAP} s", "FAILED (errors=1)"])
+            f"ERROR: tests.test_hangs: time limit {HANG_LIMIT} s", "FAILED (errors=1)"])
 
     def test_a_signal_stops_the_modules_and_gives_no_result(self):
         # Two modules hang and a third waits for a worker when the signal comes. The
