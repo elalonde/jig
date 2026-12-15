@@ -2593,10 +2593,10 @@ class PublishPassTest(PublishCase):
             self.assertIn(text, result[1])
         self.assertEqual(result[1].count("would push "), 2)
 
-    def test_the_record_of_ci_not_green_goes_into_the_notes(self):
+    def test_the_record_of_ci_not_green_adds_one_plain_line_to_the_notes(self):
         # prepare --no-ci-block left its record of 0.7.0: --dry-run says that it would
-        # add it, and publish makes the release with the entry, an empty line, the
-        # heading of the record and its lines as its notes.
+        # add the result, and publish makes the release with the entry, an empty line and
+        # one sentence as its notes, without a line of the record.
         record = self.staging.parent / f"{LINE}.0-ci.txt"
         lines = ("jig release: CI run 11 of abc: completed, conclusion failure\n"
                  "jig release: CI not green on the release commit; the release goes on "
@@ -2608,8 +2608,7 @@ class PublishPassTest(PublishCase):
         result = self.release("publish")
         self.assertEqual(result[0], 0, result)
         self.assertEqual(self.hub.releases[TAG]["body"],
-                         "What changed: a new command.\n\nCI of the release commit was not "
-                         "green (prepare --no-ci-block):\n" + lines)
+                         "What changed: a new command.\n\nCI did not pass on this commit.\n")
 
     def test_publish_and_verify_run_while_a_prepare_holds_the_build_lock(self):
         # A prepare of the project holds the lock of its build folder: a dry run of
@@ -2710,6 +2709,28 @@ class PreparedNotesTest(PublishCase):
         self.assertEqual(notes, ENTRY)
         for line in (changelog + notes).splitlines():
             self.assertFalse(line.startswith(("Units:", "Requested by:")), line)
+
+    def test_the_notes_of_a_release_with_red_ci_say_only_that_ci_did_not_pass(self):
+        # The run of the release commit has a failed job, and prepare --no-ci-block goes
+        # on and records the run. The notes are the entry, an empty line and one
+        # sentence: they hold neither the ID of the run nor the hash of the commit, and
+        # what publish adds names neither the tool nor the option.
+        run_id = 90210317
+        self.api.runs = [{"id": run_id, "status": "completed", "conclusion": "failure"}]
+        self.api.jobs = {run_id: [FAILED_JOB]}
+        result = self.prepare(options=("--no-ci-block",))
+        self.assertEqual(result[0], 0, result)
+        record = (self.staging.parent / f"{LINE}.0-ci.txt").read_text(encoding="utf-8")
+        self.assertIn(f"CI run {run_id} of {self.origin_head()}", record)
+        notes = self.published_notes()
+        self.assertTrue(notes.startswith(ENTRY), notes)
+        self.assertTrue(notes.endswith("\n\nCI did not pass on this commit.\n"), notes)
+        self.assertNotIn(str(run_id), notes)
+        self.assertNotIn(self.origin_head(), notes)
+        added = notes[len(ENTRY):]
+        self.assertEqual(added, "\nCI did not pass on this commit.\n")
+        self.assertNotIn("jig", added)
+        self.assertNotIn("--no-ci-block", added)
 
 
 class PublishFailTest(PublishCase):

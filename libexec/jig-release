@@ -41,8 +41,9 @@ reads the runs of the release commit (GET /repos/<owner>/<repo>/actions/runs?hea
 commit; the release goes on (--no-ci-block)". A read that fails fails the step with
 "... the runs of <commit> could not be read: <reason>", because such a release must
 name its runs. The same lines go into the log and into the record
-~/ws/reviews/<project>/release/<X.Y.Z>-ci.txt, which publish adds to the notes of the
-GitHub release and which lets verify pass with CI of master not green. Each run of
+~/ws/reviews/<project>/release/<X.Y.Z>-ci.txt. With that record, publish says in the
+notes of the GitHub release that CI did not pass, without the lines of the record, and
+verify passes with CI of master not green. Each run of
 prepare removes the record of its version before its first step, after its refusals,
 so that the record holds only the result of the last run. With the option, exit 1 of
 the row ci-green prints "jig release: the row ci-green: not green; the release goes on
@@ -320,10 +321,11 @@ pass:
     not a pass does not fail verify: it prints the line of that result and "verify: CI
     of master not green, as prepare recorded with --no-ci-block (<path>)".
 
-When that record exists, publish adds its lines at the end of the notes of a GitHub
-release that it makes, after an empty line and "CI of the release commit was not green
-(prepare --no-ci-block):", and --dry-run prints "would add the CI result of
-<X.Y.Z>-ci.txt to the notes". A release that exists is kept as it is.
+When that record exists, publish ends the notes of a GitHub release that it makes with
+an empty line and the line "CI did not pass on this commit.", and --dry-run prints
+"would add the CI result of <X.Y.Z>-ci.txt to the notes". No line of the record goes
+into the notes, because a reader of a public release cannot use the run IDs and the
+option that it names. A release that exists is kept as it is.
 
 Every command exits 0 when every step passes, 1 when one fails, 2 on a usage error.
 """
@@ -470,13 +472,15 @@ STEPS = (
     "SHA256SUMS",
 )
 # The row of checks.tsv that reads CI of the release commit, which --no-ci-block covers
-# as it covers the step of CI; the lines that --no-ci-block adds; and the record of
-# them that publish and verify read.
+# as it covers the step of CI; the line that --no-ci-block adds to the output; the
+# record of the CI runs, which publish and verify look for; and the line that publish
+# adds to the release notes when that record exists.
 CI_GREEN_ROW = "ci-green"
 NO_CI_BLOCK = "--no-ci-block"
 CI_GOES_ON = (f"jig release: CI not green on the release commit; the release goes on "
               f"({NO_CI_BLOCK})")
 CI_RECORD = "{version}-ci.txt"
+CI_NOTE = "CI did not pass on this commit."
 RUNS_PAGE = 100
 
 
@@ -2143,13 +2147,13 @@ class Publish(Published):
         self.dev_commit = git_out(self.dev, "rev-parse", "--verify",
                                   f"refs/remotes/origin/{self.line}^{{commit}}")
         self.notes = top_entry(self.product, self.commit)
-        # A prepare with --no-ci-block recorded the runs of CI that were not green; the
-        # release names them, because its change log entry, in the commit that CI
-        # tested, cannot.
+        # A prepare with --no-ci-block leaves a record when CI was not green. The release
+        # says so, because its change log entry, in the commit that CI tested, cannot.
+        # Only the existence of the record counts here: its lines are for the people who
+        # make the release, not for the readers of the notes.
         self.ci_record = self.releases / CI_RECORD.format(version=self.version)
         if self.ci_record.is_file():
-            self.notes += (f"\nCI of the release commit was not green (prepare "
-                           f"{NO_CI_BLOCK}):\n" + self.ci_record.read_text(encoding="utf-8"))
+            self.notes += f"\n{CI_NOTE}\n"
         else:
             self.ci_record = None
         self.say(f"release commit {self.commit}, -dev commit {self.dev_commit}")
