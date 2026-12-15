@@ -14,8 +14,10 @@ of these files:
     project without that row has no vector directory;
   the product's test files: the files git lists in the product whose path from the
     top of the product matches, as a whole, the files pattern of a language in the
-    product's tools/comment-lint-patterns.txt, the file lint A reads. A product without
-    that file has no test file.
+    product's tools/comment-lint-patterns.txt, the file lint A reads. When the product
+    does not have that file, the scan reads tools/lint-a-patterns.txt, the name the
+    file had up to jig 0.10.22, so that a product that has not renamed it yet keeps
+    the scan of its test files. A product with neither file has no test file.
 A directory that does not exist holds nothing to scan.
 
 It looks for five kinds of private value:
@@ -92,6 +94,8 @@ USAGE_ERROR = 2
 SRV_ROOT = "/srv/jig"
 HOSTS_NAME = "hosts.toml"
 DEV_DIRECTORIES = ("captures", "vectors")
+# The path of lint A's pattern file in a product that has not renamed it yet.
+OLD_PATTERN_FILE = pathlib.Path("tools") / "lint-a-patterns.txt"
 # The checks.tsv row whose command names the product's vector directory.
 RECOMPUTE_ROW = "recompute"
 
@@ -221,9 +225,17 @@ def vector_directory(repo, branch):
 
 
 def test_files(product):
-    """Return the product's test files, as lint A finds them from its pattern file."""
+    """Return the product's test files, as lint A finds them from its pattern file.
+
+    The file under its old name counts only when the product has none under the new
+    name. If the old name were ignored, the scan of a product that has not renamed the
+    file would pass with no test file read, and a private value in a test would go
+    unseen.
+    """
     try:
         patterns = comment_lint.read_patterns(product / comment_lint.PATTERN_FILE)
+        if patterns is None:
+            patterns = comment_lint.read_patterns(product / OLD_PATTERN_FILE)
     except comment_lint.PatternError as error:
         raise Failed(str(error)) from None
     if patterns is None:

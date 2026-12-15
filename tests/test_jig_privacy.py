@@ -70,6 +70,9 @@ files tests/[^/]+\\.py
 names (?<=def )test[A-Za-z0-9_]*
 strings "[^"]*"
 """
+# A pattern file whose test files stand in another directory, so that a scan shows
+# which of two pattern files it read.
+OLD_PATTERNS_TEXT = PATTERNS_TEXT.replace("files tests/", "files checks/")
 CHECKS_TEXT = ("name\tcommand\taccount\tcap\n"
                "recompute\tjig recompute demo tests/vectors\tspecwriter\t60\n")
 
@@ -242,6 +245,25 @@ class PrivacyMatchTest(PrivacyCase):
         self.write(self.product, {"tests/vectors/new.txt": f"{SERIAL}\n"})
         self.assert_found(self.scan(), ["demo/tests/vectors/new.txt:1: terms.txt line 2"],
                           [SERIAL])
+
+    def test_a_product_with_only_the_old_pattern_file_keeps_the_scan_of_its_tests(self):
+        # The product has not renamed its pattern file yet. Its files pattern names the
+        # files under checks/, which the fixture's usual pattern does not, so the one line
+        # for the host name there shows that the scan read the file under the old name.
+        (self.product / "tools" / "comment-lint-patterns.txt").unlink()
+        self.write(self.product, {"tools/lint-a-patterns.txt": OLD_PATTERNS_TEXT,
+                                  "checks/check_host.py": f"HOST = '{HOST_NAME}'\n"})
+        self.assert_found(self.scan(), ["demo/checks/check_host.py:1: host name of host 1 in "
+                                        "the host list"], [HOST_NAME])
+
+    def test_with_both_pattern_files_the_scan_reads_only_the_new_one(self):
+        # The new file makes tests/ the place of the test files, and the old one checks/.
+        # A host name stands in both places, and only the one under tests/ gives a line.
+        line = f"HOST = '{HOST_NAME}'\n"
+        self.write(self.product, {"tools/lint-a-patterns.txt": OLD_PATTERNS_TEXT,
+                                  "tests/test_host.py": line, "checks/check_host.py": line})
+        self.assert_found(self.scan(), ["demo/tests/test_host.py:1: host name of host 1 in "
+                                        "the host list"], [HOST_NAME])
 
 
 class PrivacyFailureTest(PrivacyCase):
