@@ -53,12 +53,19 @@ prepare refuses, before its first step, a second --no-ci-block and --no-ci-block
 lets a release pass with CI not green, and it covers the row too.
 
   the change log entry and the release commit: the file that --entry names holds the
-    prose of the entry, with the four parts "What changed:", "Files and formats:",
-    "Migration:" and "Requested by:". prepare adds the heading "## <X.Y.Z>" and the
-    line "Units: <n> minor, <n> patch, <n> none", counted from the "class:" lines of
-    the unit reports since the last release, and puts the entry first in
-    CHANGELOG.md, in place of an entry of the same version that an earlier attempt
-    left. Then make version-bump VERSION=<X.Y.Z>, one commit "Release <X.Y.Z>" whose
+    prose of the entry, with the three parts "What changed:", "Files and formats:"
+    and "Migration:", each at the start of a line. prepare refuses, before its first
+    step, a file that it cannot read, that lacks one of these parts, or that has a
+    line starting with "## ", because it writes the heading "## <X.Y.Z>" itself. The
+    entry is that heading, an empty line and the parts, and nothing about how the
+    release was made, because the release notes are copied from it and a product can
+    be public. Entry files from before this rule also say who asked for the release,
+    in a part "Requested by:". prepare leaves that part out, from its line up to the
+    next line that starts another part or to the end of the file, prints 'jig
+    release: the part "Requested by:" of the entry file is not in the change log',
+    and does not change the file. It puts the entry first in CHANGELOG.md, in place
+    of an entry of the same version that an earlier attempt left.
+    Then make version-bump VERSION=<X.Y.Z>, one commit "Release <X.Y.Z>" whose
     last line is the --trailer line, and git push origin <line>. The --trailer line
     is required, because the commit goes to a public line where it can never be
     rewritten, and every commit must carry its Co-Authored-By trailer. The product
@@ -72,8 +79,10 @@ lets a release pass with CI not green, and it covers the row too.
     may then be one commit ahead of origin/<line>, by that commit, after a push that
     failed; prepare pushes it. So a stop after the push, or a refused push, needs no
     change before the rerun, and the line gets no second release commit. A rerun
-    whose entry or unit counts differ makes a second commit "Release <X.Y.Z>" on top
-    of the first.
+    whose entry or bumped files give another tree makes a second commit "Release
+    <X.Y.Z>" on top of the first. Only the entry file and the files that make
+    version-bump writes decide this: a commit that reaches the -dev repo between two
+    runs, such as a unit report, does not.
   CI green on that commit: tools/ci-green --wait, with the seconds from
     JIG_RELEASE_CI_WAIT (1800 unless set), counted from its start right after the
     push, and the token file ~/.config/jig/<project>-token. prepare starts it as a
@@ -180,11 +189,6 @@ before it changes anything. A lock file that cannot be made or locked exits 1 wi
 inherit the lock: a compile in the clone may start the account's own sccache server,
 which lives on for days and would keep an inherited lock taken. publish and verify
 take no lock.
-
-The unit reports since the last release are the files impl/log/<ID>-report.md added in
-the -dev commits after the tag v<X.Y.Z> of the previous release; when the line has no
-release yet, those added in the commits of origin/<line> that origin/master does not
-hold.
 
 Each run of prepare writes a log of its own,
 ~/ws/reviews/<project>/release/<X.Y.Z>-prepare-<n>.txt, with <n> 1 for the first run
@@ -361,9 +365,10 @@ USAGE = ("usage: jig release <project> prepare --entry <file> --trailer <line> "
          "       jig release <project> verify <version>")
 LINE_FORM = re.compile(r"[0-9]+\.[0-9]+")
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
-REPORT_PATH = re.compile(r"impl/log/[^/]+-report\.md")
-CLASS_LINE = re.compile(r"class:\s*(\S+)\s*")
-ENTRY_PARTS = ("What changed:", "Files and formats:", "Migration:", "Requested by:")
+ENTRY_PARTS = ("What changed:", "Files and formats:", "Migration:")
+# The part that older entry files end with. It names people, so it stays out of the
+# change log and of the release notes, which anyone can read once a product is public.
+LEFT_OUT_PART = "Requested by:"
 RELEASE_FILES = ("README.md", "LICENSE", "THIRD-PARTY-NOTICES", "SOURCE-OFFER")
 SUMS = "SHA256SUMS"
 DEFAULT_CI_WAIT = 1800
@@ -705,58 +710,31 @@ def entry_problem(text):
     return None
 
 
+def without_left_out_part(text):
+    """Return the prose without the part LEFT_OUT_PART, and whether it had that part.
+
+    The part can stand between two others, so it ends where another part starts, not
+    only at the end of the file.
+    """
+    kept, leaving_out, found = [], False, False
+    for line in text.splitlines(keepends=True):
+        if line.startswith(LEFT_OUT_PART):
+            leaving_out = found = True
+        elif line.startswith(ENTRY_PARTS):
+            leaving_out = False
+        if not leaving_out:
+            kept.append(line)
+    return "".join(kept).strip(), found
+
+
 def next_version(product, line):
-    """Return the version to release and the newest release tag of the line, or None."""
+    """Return the version to release: the newest release of the line plus 1, or its first."""
     form = re.compile(rf"v{re.escape(line)}\.([0-9]+)")
     numbers = [int(match.group(1))
                for tag in git_out(product, "tag", "--merged", "HEAD", "--list",
                                   f"v{line}.*").splitlines()
                if (match := form.fullmatch(tag.strip()))]
-    if not numbers:
-        return f"{line}.0", None
-    newest = max(numbers)
-    return f"{line}.{newest + 1}", f"v{line}.{newest}"
-
-
-def report_range(dev, line, previous_tag):
-    """Return the -dev commits whose reports count toward this release, as git log takes them."""
-    head = f"refs/remotes/origin/{line}"
-    if previous_tag:
-        if git(dev, "rev-parse", "-q", "--verify", f"refs/tags/{previous_tag}^{{commit}}") \
-                .returncode != 0:
-            raise StepFailed(f"the -dev clone has no tag {previous_tag} of the previous release")
-        return [f"refs/tags/{previous_tag}..{head}"]
-    if git(dev, "rev-parse", "-q", "--verify", "refs/remotes/origin/master").returncode == 0:
-        return [head, "^refs/remotes/origin/master"]
-    return [head]
-
-
-def count_classes(dev, line, previous_tag):
-    """Count the change classes of the unit reports added since the previous release."""
-    added = git_out(dev, "log", "--format=", "--name-only", "--diff-filter=A",
-                    *report_range(dev, line, previous_tag), "--", "impl/log/")
-    counts = {}
-    for path in sorted(set(added.split())):
-        if not REPORT_PATH.fullmatch(path):
-            continue
-        shown = git(dev, "show", f"refs/remotes/origin/{line}:{path}")
-        if shown.returncode != 0:
-            continue
-        # The class belongs to the header, which ends at the first "---".
-        for text in shown.stdout.split("\n---", 1)[0].splitlines():
-            match = CLASS_LINE.fullmatch(text)
-            if match:
-                counts[match.group(1)] = counts.get(match.group(1), 0) + 1
-                break
-    return counts
-
-
-def units_line(counts):
-    words = [f"{counts.get(name, 0)} {name}" for name in ("minor", "patch", "none")]
-    # A major change is rare, and the line names it only when there is one.
-    if counts.get("major"):
-        words.insert(0, f"{counts['major']} major")
-    return "Units: " + ", ".join(words)
+    return f"{line}.{max(numbers) + 1}" if numbers else f"{line}.0"
 
 
 def with_entry(changelog, version, entry):
@@ -923,6 +901,10 @@ class Prepare:
         if self.skip_check is not None and self.skip_check not in row_names(self.dev):
             jig_units.refuse("skip-check", f"{self.dev / 'checks.tsv'} has no row "
                                            f"{self.skip_check}")
+        # Read once, before the first step: a file that cannot become an entry is
+        # refused while nothing has changed yet, and a later edit of the file cannot
+        # slip past this check.
+        self.prose, self.left_out = self.read_entry()
         self.version = None
         self.staging = None
         self.log = None
@@ -1201,15 +1183,19 @@ class Prepare:
         self.note_end(f"failed at {name}")
         return 1
 
-    def release_commit(self):
+    def read_entry(self):
+        """Return the prose for the change log, and whether the file had a part left out."""
         try:
             prose = pathlib.Path(self.entry_file).read_text(encoding="utf-8").strip()
         except (OSError, UnicodeDecodeError) as error:
-            raise StepFailed(f"cannot read the entry file {self.entry_file}: "
-                             f"{getattr(error, 'strerror', None) or error}") from None
+            jig_units.refuse("entry", f"cannot read the entry file {self.entry_file}: "
+                                      f"{getattr(error, 'strerror', None) or error}")
         problem = entry_problem(prose)
         if problem:
-            raise StepFailed(problem)
+            jig_units.refuse("entry", problem)
+        return without_left_out_part(prose)
+
+    def release_commit(self):
         if not LINE_FORM.fullmatch(self.line):
             raise StepFailed(f"the line {self.line} is not of the form <X>.<Y>")
         if not (self.product / ".git").exists():
@@ -1226,7 +1212,7 @@ class Prepare:
         if git_out(self.product, "status", "--porcelain"):
             raise StepFailed("the product clone has changes that are not committed")
 
-        self.version, previous_tag = next_version(self.product, self.line)
+        self.version = next_version(self.product, self.line)
         if git(self.product, "rev-parse", "-q", "--verify",
                f"refs/tags/v{self.version}").returncode == 0:
             raise StepFailed(f"the tag v{self.version} exists already")
@@ -1240,7 +1226,6 @@ class Prepare:
                 and git(self.product, "rev-parse", "-q", "--verify", f"{head}^").stdout.strip()
                 == line_head):
             raise StepFailed(f"the product clone is not at origin/{self.line}")
-        counts = count_classes(self.dev, self.line, previous_tag)
 
         # An earlier attempt at this version may have left staged files; they do not
         # belong to the commit made now.
@@ -1254,10 +1239,14 @@ class Prepare:
         self.early_lines = []
         print(f"jig release: version {self.version}; output in {self.log}", flush=True)
 
+        if self.left_out:
+            print(f'jig release: the part "{LEFT_OUT_PART}" of the entry file is not in the '
+                  f'change log', flush=True)
+
         changelog = self.product / "CHANGELOG.md"
         try:
             old = changelog.read_text(encoding="utf-8") if changelog.exists() else ""
-            entry = f"## {self.version}\n\n{prose}\n\n{units_line(counts)}\n"
+            entry = f"## {self.version}\n\n{self.prose}\n"
             changelog.write_text(with_entry(old, self.version, entry), encoding="utf-8")
         except (OSError, UnicodeDecodeError) as error:
             raise StepFailed(f"cannot write {changelog}: "
@@ -1424,7 +1413,7 @@ class Prepare:
         A clone that git cannot read gives none; the first step then fails on it.
         """
         try:
-            return next_version(self.product, self.line)[0]
+            return next_version(self.product, self.line)
         except StepFailed:
             return None
 

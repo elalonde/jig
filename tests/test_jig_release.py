@@ -78,9 +78,16 @@ What changed: a new command.
 Files and formats: one new file.
 
 Migration: none.
-
-Requested by: the owner.
 """
+
+# The part of older entry files that prepare leaves out, with a line that goes on, and
+# the line that prepare prints when it leaves the part out.
+REQUESTED_BY = "Requested by: the owner,\nand a second reader.\n"
+LEFT_OUT = ('jig release: the part "Requested by:" of the entry file is not in the '
+            'change log\n')
+
+# The change log of the release commit that prepare makes from ENTRY.
+RELEASED_CHANGELOG = CHANGELOG.replace("## 0.6.0", f"## 0.7.0\n\n{ENTRY}\n## 0.6.0")
 
 # The package rule of MAKEFILE, and one that also packs a file the build writes, so
 # that this file is in the package and in no file of the tree. The private term is
@@ -107,10 +114,9 @@ UNSHARE_REFUSED = "#!/bin/sh\necho 'unshare: unshare failed: Operation not permi
 
 
 def report(unit, change_class):
-    """Return a unit report of that class, whose body names another class that must not count."""
+    """Return a unit report of that change class."""
     return (f"OK\njig-report: 1\nid: {unit}\nclass: {change_class}\ncommits: none\n"
-            f"checks: none\nproofs: P1=0\nstart: x  end: y  context: none\nnext: none\n---\n"
-            f"class: major\n")
+            f"checks: none\nproofs: P1=0\nstart: x  end: y  context: none\nnext: none\n---\n")
 
 
 @unittest.skipUnless(loopback_works(), "no loopback network for the fake API")
@@ -246,6 +252,12 @@ class ReleaseCase(TempTestCase):
         self.git("-C", self.dev, "push", "-q", "origin", LINE)
         self.write_copy("recompute", "0", self.dev_head())
 
+    def push_report(self, unit, change_class):
+        """Push the report of one more unit to the line in -dev."""
+        self.write(self.dev, {f"impl/log/{unit}-report.md": report(unit, change_class)})
+        self.commit(self.dev, f"log: {unit}")
+        self.git("-C", self.dev, "push", "-q", "origin", LINE)
+
     def write_copy(self, name, *lines):
         path = self.srv / "checks" / self.project / f"{name}.exit"
         path.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
@@ -312,7 +324,9 @@ class PreparePassTest(ReleaseCase):
         # A line with no v tag, green CI, a passing implementer row and a recompute row
         # of another account whose copy holds 0: prepare exits 0, the release commit of
         # 0.7.0 is on origin, and the staging directory holds the package, the source
-        # archive and a SHA256SUMS that matches them.
+        # archive and a SHA256SUMS that matches them. The entry file has the three parts
+        # of an entry: they are the whole entry under its heading, although the line in
+        # -dev holds three unit reports, and prepare says nothing of a part left out.
         before = self.origin_head()
         result = self.prepare()
         self.assertEqual(result[0], 0, result)
@@ -323,10 +337,8 @@ class PreparePassTest(ReleaseCase):
         shown = self.git("--git-dir", self.origin, "show", f"{head}:VERSION")
         self.assertEqual(shown, "0.7.0\n")
         changelog = self.git("--git-dir", self.origin, "show", f"{head}:CHANGELOG.md")
-        self.assertIn("Entries, newest first.\n\n## 0.7.0\n\nWhat changed: a new command.",
-                      changelog)
-        self.assertIn("Requested by: the owner.\n\nUnits: 1 minor, 1 patch, 1 none\n\n## 0.6.0",
-                      changelog)
+        self.assertEqual(changelog, RELEASED_CHANGELOG)
+        self.assertNotIn("Requested by:", result[1])
         staged = sorted(path.name for path in self.staging.iterdir())
         self.assertEqual(staged, ["SHA256SUMS", "demo-0.7.0-src.tar.gz", "demo-0.7.0.tar.gz"])
         sums = (self.staging / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
@@ -461,6 +473,21 @@ class PrepareRerunTest(ReleaseCase):
         self.assertEqual(len(self.release_subjects()), 1)
         self.assertTrue((self.staging / "SHA256SUMS").exists())
 
+    def test_a_rerun_after_a_new_unit_report_uses_the_same_release_commit(self):
+        # The first run stops at the rows. Then one more unit pushes its report to -dev,
+        # as units do between two runs. The second run has the same entry file, so it
+        # passes on the release commit of the first, and the line holds only that one.
+        copy = self.srv / "checks" / PROJECT / "recompute.exit"
+        copy.unlink()
+        self.assert_failed_at(self.prepare(), release.STEPS[5], "the row recompute")
+        pushed = self.origin_head()
+        self.push_report("new4", "patch")
+        self.write_copy("recompute", "0", self.dev_head())
+        result = self.prepare()
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(self.origin_head(), pushed)
+        self.assertEqual(len(self.release_subjects()), 1)
+
     def test_a_rerun_pushes_the_release_commit_whose_first_push_was_refused(self):
         # The origin refuses the first push, so the release commit stays in the clone,
         # one commit ahead of origin. Once the origin accepts pushes again, the second
@@ -509,12 +536,26 @@ class PrepareFailTest(ReleaseCase):
         self.assertIn(PACKAGE_RULE, MAKEFILE)
         self.change_product({"Makefile": MAKEFILE.replace(PACKAGE_RULE, BUILT_FILE_RULE)})
         self.assert_failed_at(self.prepare(), release.STEPS[4], "jig terms check exited 1")
-    def test_an_entry_file_without_its_migration_part_fails_before_any_commit(self):
-        self.entry.write_text(ENTRY.replace("Migration: none.\n", ""), encoding="utf-8")
+
+    def test_an_entry_file_that_cannot_become_an_entry_is_refused_before_the_first_step(self):
+        # An entry file without its part Migration:, and one with a heading of its own:
+        # prepare exits 1 with one line that gives the reason, starts no step, and
+        # leaves the clone and its origin as they were.
         before = self.origin_head()
-        self.assert_failed_at(self.prepare(), release.STEPS[0], "'Migration:'")
-        self.assertEqual(self.origin_head(), before)
-        self.assertEqual(self.git("-C", self.product, "status", "--porcelain"), "")
+        for text, reason in (
+                (ENTRY.replace("Migration: none.\n", ""),
+                 "the entry file has no part 'Migration:'"),
+                (ENTRY + "\n## More\n",
+                 "the entry file holds a heading '## ', which prepare writes itself")):
+            with self.subTest(reason=reason):
+                self.entry.write_text(text, encoding="utf-8")
+                code, out, err = self.prepare()
+                self.assertEqual((code, out), (1, ""), err)
+                self.assertEqual(err, f"jig release: refused: entry: {reason}\n")
+                self.assertEqual(self.git("-C", self.product, "rev-parse", "HEAD").strip(),
+                                 before)
+                self.assertEqual(self.origin_head(), before)
+                self.assertEqual(self.git("-C", self.product, "status", "--porcelain"), "")
 
     def test_a_clone_without_a_push_url_fails_before_any_commit(self):
         self.git("-C", self.product, "config", "--unset", "remote.origin.pushurl")
@@ -1922,39 +1963,24 @@ class CopyTest(ReleaseCase):
 
 class VersionTest(ReleaseCase):
     def test_a_line_with_no_v_tag_gets_its_first_version(self):
-        self.assertEqual(release.next_version(self.product, LINE), ("0.7.0", None))
+        self.assertEqual(release.next_version(self.product, LINE), "0.7.0")
 
-    def test_a_line_with_v_tags_gets_the_next_patch_and_counts_reports_after_the_tag(self):
-        # The line has releases 0.7.0 and 0.7.1 and one report after the tag of 0.7.1;
-        # a tag of another line does not count.
+    def test_a_line_with_v_tags_gets_the_next_patch(self):
+        # The line has releases 0.7.0 and 0.7.1; a tag of another line does not count.
         for tag in ("v0.7.0", "v0.7.1", "v0.6.9"):
             self.git("-C", self.product, "tag", tag)
-            self.git("-C", self.dev, "tag", tag)
-        self.push_report("new5", "patch")
-        self.git("-C", self.dev, "fetch", "-q", "origin")
-        self.assertEqual(release.next_version(self.product, LINE), ("0.7.2", "v0.7.1"))
-        self.assertEqual(release.count_classes(self.dev, LINE, "v0.7.1"), {"patch": 1})
+        self.assertEqual(release.next_version(self.product, LINE), "0.7.2")
 
     def test_the_newest_tag_of_a_line_is_found_by_its_numbers(self):
         # Tags of the lines 0.9 and 0.10 are both in the history. The line 0.10 takes
         # only its own tags, and 0.9.10 is newer than 0.9.2 on the line 0.9.
         for tag in ("v0.9.2", "v0.10.0"):
             self.git("-C", self.product, "tag", tag)
-        self.assertEqual(release.next_version(self.product, "0.10"), ("0.10.1", "v0.10.0"))
-        self.assertEqual(release.next_version(self.product, "0.9"), ("0.9.3", "v0.9.2"))
+        self.assertEqual(release.next_version(self.product, "0.10"), "0.10.1")
+        self.assertEqual(release.next_version(self.product, "0.9"), "0.9.3")
         self.git("-C", self.product, "tag", "v0.9.10")
-        self.assertEqual(release.next_version(self.product, "0.9"), ("0.9.11", "v0.9.10"))
-        self.assertEqual(release.next_version(self.product, "0.1"), ("0.1.0", None))
-
-    def test_reports_of_a_line_with_no_release_are_those_master_does_not_hold(self):
-        self.git("-C", self.dev, "fetch", "-q", "origin")
-        self.assertEqual(release.count_classes(self.dev, LINE, None),
-                         {"minor": 1, "patch": 1, "none": 1})
-
-    def push_report(self, unit, change_class):
-        self.write(self.dev, {f"impl/log/{unit}-report.md": report(unit, change_class)})
-        self.commit(self.dev)
-        self.git("-C", self.dev, "push", "-q", "origin", LINE)
+        self.assertEqual(release.next_version(self.product, "0.9"), "0.9.11")
+        self.assertEqual(release.next_version(self.product, "0.1"), "0.1.0")
 
 
 class ChangelogEntryTest(unittest.TestCase):
@@ -1974,10 +2000,18 @@ class ChangelogEntryTest(unittest.TestCase):
         self.assertIn("heading", release.entry_problem("## 9.9.9\n" + ENTRY))
         self.assertIsNone(release.entry_problem(ENTRY))
 
-    def test_the_units_line_names_major_only_when_there_is_one(self):
-        self.assertEqual(release.units_line({"patch": 2}), "Units: 0 minor, 2 patch, 0 none")
-        self.assertEqual(release.units_line({"major": 1, "minor": 1}),
-                         "Units: 1 major, 1 minor, 0 patch, 0 none")
+    def test_the_part_that_names_who_asked_is_left_out_wherever_it_stands(self):
+        # The part, which goes on for a second line, stands first, between two other
+        # parts, or last: each time exactly its own lines are gone and the prose is that
+        # of a file without the part.
+        prose = ENTRY.strip()
+        for place in ("What changed:", "Files and formats:", "Migration:"):
+            with self.subTest(before=place):
+                text = prose.replace(place, f"{REQUESTED_BY}\n{place}")
+                self.assertEqual(release.without_left_out_part(text), (prose, True))
+        self.assertEqual(release.without_left_out_part(f"{prose}\n\n{REQUESTED_BY}"),
+                         (prose, True))
+        self.assertEqual(release.without_left_out_part(prose), (prose, False))
 
 
 SLUG = "someowner/somerepo"
@@ -2643,6 +2677,39 @@ class PublishPassTest(PublishCase):
         self.assertEqual(result[0], 0, result)
         self.assertEqual(self.tag_target(self.dev_origin), self.dev_line)
         self.assertEqual(self.master(self.dev_origin), self.dev_head())
+
+
+class PreparedNotesTest(PublishCase):
+    """prepare and then publish of 0.7.0, so that the notes come from a real prepare."""
+
+    def setUp(self):
+        # Only the fixture of prepare: prepare itself makes the release commit and the
+        # staged files that PublishCase would put there.
+        ReleaseCase.setUp(self)
+        self.git("-C", self.product, "push", "-q", "origin", "HEAD:refs/heads/master")
+        self.start_hub()
+
+    def published_notes(self):
+        result = self.release("publish")
+        self.assertEqual(result[0], 0, result)
+        return self.hub.releases[TAG]["body"]
+
+    def test_the_change_log_and_the_notes_do_not_name_who_asked_for_the_release(self):
+        # The entry file ends with a part Requested by: of two lines. prepare says that
+        # it leaves the part out, the change log is the one that a file without the part
+        # gives, the notes are the three other parts, and the entry file is unchanged.
+        text = f"{ENTRY}\n{REQUESTED_BY}"
+        self.entry.write_text(text, encoding="utf-8")
+        result = self.prepare()
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(result[1].count(LEFT_OUT), 1, result[1])
+        self.assertEqual(self.entry.read_text(encoding="utf-8"), text)
+        changelog = self.git("--git-dir", self.origin, "show", f"{LINE}:CHANGELOG.md")
+        self.assertEqual(changelog, RELEASED_CHANGELOG)
+        notes = self.published_notes()
+        self.assertEqual(notes, ENTRY)
+        for line in (changelog + notes).splitlines():
+            self.assertFalse(line.startswith(("Units:", "Requested by:")), line)
 
 
 class PublishFailTest(PublishCase):
