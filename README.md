@@ -45,9 +45,10 @@ programmers as we work alongside our clanker friends.
 
 ## The three roles
 
-There are three main roles in jig. Most limitations on the roles are decided
-during kickoff and implanted into worker sessions by the orchestrator. Some are
-enforced by the system, such as file permissions and network access.
+There are three main roles in jig. The limitations of a given role are decided
+during kickoff. Some are enforced by a prompt that the orchestrator implants
+into worker sessions. Others are programmatically encoded into the system by the
+orchestrator, such as file permissions and network access.
 
 ### The orchestrator
 
