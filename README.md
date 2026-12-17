@@ -1,12 +1,15 @@
 # jig
 
 jig is a command-line tool for software projects in which agents write the
-specification and the code, and a person may select from different tiers of
-personal involvement. An agent is a program that uses a language model to read
-files, run commands and write code. One run of the agent is called a session.
+specification and the code, and a human may be as directly involved with this
+process as they want. It can support everything from a clean-room
+implementation to completely unattended sessions.
 
-An agent can build a large program over many sessions, but each session starts
-with no memory of the one before.
+jig is useful as a build system, serving as the system of record for agent-style
+software development. Its use of specifications and detailed records helps
+ensure that there is always sufficient context to resume work. Its explicit
+separation of agent records from the product minimizes the toil of human
+programmers as we work alongside our clanker friends.
 
 One interesting use of jig is to build a clean room implementation: the system
 builds code written from a specification by an agent who never saw the original
@@ -15,16 +18,14 @@ documentation, or simply a conversation with the user.
 
 However, jig does not require a strict clean room separation of roles. Projects
 are defined during a kickoff, and they may be configured with a much tighter
-integration between spec writer, orchestrator, and implementer. This approach is
-useful when speed is the primary goal. In this scenario, all workers are
-permitted to view each other's work directly and answer any questions. The work
-is still separated by role to support an increase in concurrency (it is possible
-to work on the spec of the next unit while the current unit is in process).
+integration between the different agent roles.
 
 jig divides the work among three roles, and each role has its own Unix account,
 using ownership permissions to ensure separation of concerns. The orchestrator
 plans the work and writes the prompts. The spec writer writes the specification,
-and the implementer writes the code.
+and the implementer writes the code. This separation model supports
+concurrency, as work on the specification of one unit may begin while a
+previous unit is still being implemented.
 
 Each project has two git repositories. The product repository contains the
 actual code, comments and documentation, written with humans in mind; in it, we
@@ -36,12 +37,6 @@ information are stored (i.e. slop).
 The user answers the questions that he or she has ruled the orchestrator may
 not decide, and may choose to manually approve each minor or major release.
 Between these points the sessions work unattended.
-
-jig is useful as a build system, serving as the system of record for agent-style
-software development. Its use of specifications and detailed records helps
-ensure that there is always sufficient context to resume work. Its explicit
-separation of agent records from the product minimizes the toil of human
-programmers as we work alongside our clanker friends.
 
 ## The three roles
 
@@ -57,7 +52,10 @@ every unit, decides which units run next, and deals with the questions that come
 back from the implementer or spec writer. It keeps its notes in the sidecar
 repository, so a new orchestrator session can take over from an old one. By
 convention, the orchestrator runs in a persistent tmux session, so the user
-always has a consistent path to the most recent orchestrator session.
+always has a consistent path to the most recent orchestrator session. One of
+the unforeseen benefits of the orchestrator is that it pushes back on
+poorly-considered questions from the other workers, so the user is not saddled
+with the nits of implementation minutiae.
 
 The orchestrator records acceptance of performed work through git tags. This is
 how development progress marches forward. If the clean room option is selected,
