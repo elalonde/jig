@@ -1777,7 +1777,9 @@ class PrepareProofTargetRowsTest(ReleaseCase):
                       f"package-row\tmake -C ../p package package-check\t{ACCOUNT}\t60",
                       f"flatpak-row\tmake -C ../p flatpak\t{ACCOUNT}\t60",
                       f"version-row\tmake -C ../p package VERSION=1\t{ACCOUNT}\t60",
-                      f"sway-row\tmake -C ../p sway-check\t{ACCOUNT}\t60")
+                      f"sway-row\tmake -C ../p sway-check\t{ACCOUNT}\t60",
+                      f"env-check-row\tenv A=1 make -C ../p check\t{ACCOUNT}\t60",
+                      f"env-flatpak-row\tenv A=1 make -C ../p flatpak\t{ACCOUNT}\t60")
         self.reviews = self.home / "ws" / "reviews" / self.project
 
     def calls(self):
@@ -1786,25 +1788,27 @@ class PrepareProofTargetRowsTest(ReleaseCase):
                 self.notes.read_text(encoding="utf-8").splitlines()]
 
     def test_rows_of_proof_targets_are_covered_and_rows_of_other_words_run_once(self):
-        # Five rows of the implementer account: make check and make package
-        # package-check get the covered line, no exit file and no call of make. A
-        # target the proof does not make, a variable, and another target each run once
-        # through jig run-check, with an exit file. The proof makes its three calls in
-        # the clone in the order check, package package-check, source-archive.
+        # Seven rows of the implementer account: make check, make package package-check
+        # and make check after env A=1 get the covered line, no exit file and no call of
+        # make. A target the proof does not make, alone and after env A=1, a variable
+        # after make, and another target each run once through jig run-check, with an
+        # exit file. The proof makes its three calls in the clone in the order check,
+        # package package-check, source-archive.
         code, out, _ = result = self.prepare()
         self.assertEqual(code, 0, result)
-        for name in ("check-row", "package-row"):
+        for name in ("check-row", "package-row", "env-check-row"):
             self.assertIn(f"jig release: the row {name}: covered by the clean-clone proof "
                           f"of {self.origin_head()}\n", out)
             self.assertFalse((self.reviews / f"r{self.runs}-{name}.exit").exists())
-        for name in ("flatpak-row", "version-row", "sway-row"):
+        for name in ("flatpak-row", "version-row", "sway-row", "env-flatpak-row"):
             self.assertNotIn(f"the row {name}: covered", out)
             self.assertEqual((self.reviews / f"r{self.runs}-{name}.exit")
                              .read_text(encoding="utf-8"), "0\n")
         rows = [words[1:] for words in self.calls() if words[1:2] == ["-C"]]
         self.assertEqual(rows, [["-C", "../p", "flatpak"],
                                 ["-C", "../p", "package", "VERSION=1"],
-                                ["-C", "../p", "sway-check"]])
+                                ["-C", "../p", "sway-check"],
+                                ["-C", "../p", "flatpak"]])
         proof = [words[1:] for words in self.calls() if pathlib.Path(words[0]).name == "clone"]
         self.assertEqual(proof, [["check"], ["package", "package-check"], ["source-archive"]])
 
@@ -1824,6 +1828,36 @@ class CoveredByProofTest(unittest.TestCase):
                         "make -C ../p 'check'"):
             with self.subTest(command=command):
                 self.assertFalse(release.covered_by_proof(command, "p"))
+
+    def test_env_with_variables_before_make_is_covered(self):
+        # One variable, two, one with an empty value and one whose value holds $ or =
+        # stand between env and a command that the proof covers.
+        for command in ("env A=1 make -C ../p check",
+                        "env A=1 B_2=/x/y make -C ../p package package-check",
+                        "env A= make -C ../p check", "env A=$X make -C ../p check",
+                        "env A=b=c make -C ../p check"):
+            with self.subTest(command=command):
+                self.assertTrue(release.covered_by_proof(command, "p"))
+
+    def test_other_words_around_env_are_not_covered(self):
+        # An option of env, env with no variable, a variable with no env before it, a
+        # name that starts with a digit, a target the proof does not make, no target, and
+        # a variable after make: each may do something that the proof did not.
+        for command in ("env -i A=1 make -C ../p check", "env A=1 -u B make -C ../p check",
+                        "env make -C ../p check", "A=1 make -C ../p check",
+                        "env 1A=1 make -C ../p check", "env A=1;true make -C ../p check",
+                        "env A=1 make -C ../p flatpak", "env A=1 make -C ../p",
+                        "env A=1 make -C ../p check B=1"):
+            with self.subTest(command=command):
+                self.assertFalse(release.covered_by_proof(command, "p"))
+
+    def test_a_value_with_a_character_that_the_shell_reads_is_not_covered(self):
+        # In the shell each of these characters can start another command, redirect a
+        # file or join two words, so the words of the row do not show what runs.
+        for character in ";&|<>()`\\'\"":
+            with self.subTest(character=character):
+                self.assertFalse(release.covered_by_proof(
+                    f"env A=1{character}2 make -C ../p check", "p"))
 
     def test_the_targets_come_from_the_make_calls_of_the_proof(self):
         # With a proof that makes check and flatpak only, make -C ../p flatpak is

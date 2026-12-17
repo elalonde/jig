@@ -145,9 +145,12 @@ lets a release pass with CI not green, and it covers the row too.
     passed, so prepare prints "jig release: the row <name>: covered by the
     clean-clone proof of <commit>" in its place. A covered row runs nothing in the
     product clone, so a later row that needs a file that it would have written
-    there, such as a package in dist/, must make that file itself. A row with
-    another target, an option, a variable, another folder, no target or any other
-    word runs. For a row of another account, the copy of its exit
+    there, such as a package in dist/, must make that file itself. The words may
+    follow env and one or more words NAME=value, such as the name of a cache folder.
+    The proof ran without such a value, so a row whose value must be tested needs a
+    target that the proof does not make. A row with another target, an option, a
+    variable with no env before it or after make, another folder, no target or any
+    other word runs. For a row of another account, the copy of its exit
     file, <JIG_SRV>/checks/<project>/<name>.exit with JIG_SRV /srv/jig unless set,
     must hold 0 on its first line, and on its second a -dev commit that is
     origin/<line> after a fetch, or an ancestor of it, with no change outside impl/
@@ -414,6 +417,11 @@ NO_SERVER = "no server: "
 # too, so that a target added to the proof, or taken from it, changes which rows the
 # proof covers, with no second list that could drift apart from this one.
 PROOF_MAKE_CALLS = (("check",), ("package", "package-check"), ("source-archive",))
+# A word NAME=value after a leading env, in a row that the proof can cover. jig run-check
+# gives the row to sh, where each character refused here can start another command,
+# redirect a file or join two words into one, so the words would not show what runs. A $
+# is allowed, because a path such as $HOME/cache is a normal value.
+ENV_ASSIGNMENT = re.compile(r"""[A-Za-z_][A-Za-z0-9_]*=[^;&|<>()`\\'"]*""")
 # The cached offline build, run by sh inside unshare -rn with the arguments: the sccache
 # program, the socket, the status file and the seconds to wait for the socket. The
 # environment already holds the socket, the idle time and SCCACHE_NO_DAEMON=1 for the
@@ -825,8 +833,21 @@ def covered_by_proof(command, project):
     the proof, in any order and with any repeat. An option, a variable, another folder
     or no target at all may make the row check something that the proof did not, so
     such a row is not covered.
+
+    The word env and one or more words NAME=value may come before make, as
+    ENV_ASSIGNMENT reads them. An option of env, such as -i, or env with no such word
+    leaves the row not covered. The value can change what make does, and the proof ran
+    without it, so a row whose value must be tested needs a target that the proof does
+    not make.
     """
     words = [word for word in command.split(" ") if word]
+    if words[:1] == ["env"]:
+        after = 1
+        while after < len(words) and ENV_ASSIGNMENT.fullmatch(words[after]):
+            after += 1
+        if after == 1:
+            return False
+        words = words[after:]
     targets = {target for call in PROOF_MAKE_CALLS for target in call}
     return (words[:3] == ["make", "-C", f"../{project}"] and len(words) > 3
             and all(word in targets for word in words[3:]))
