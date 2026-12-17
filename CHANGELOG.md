@@ -5,6 +5,46 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.24
+
+What changed: a unit that ends its turn while a background task of its
+session runs, such as a helper agent or a shell command, now counts as
+busy. `jig wait` and `jig batch` then wait on. Up to jig 0.10.23 they
+could take such a unit for one that stopped with no report: `jig wait`
+ended with exit 9 and `jig batch` started no further unit, while the
+unit worked on. The hook that runs at the end of a turn now reads the
+background tasks that Claude Code names in the input of the hook, and
+one task of any type with the status `running` is enough. A turn that
+ended at an API error still counts as idle, also while a task runs. The
+limit: a unit that stopped and left a task that never ends counts as
+busy too, so `jig wait` reports it only at its timeout.
+
+`jig release <project> prepare` covers one more form of a row of
+`checks.tsv`. It does not run a row again that starts with `env` and one
+or more words `NAME=value`, and then runs only `make` targets of the
+clean-clone proof, such as
+`env CACHE_DIR=/var/cache/x make -C ../<project> check`. It prints the
+line of a covered row in its place, as for the same row without `env`.
+The row still runs when `env` has an option such as `-i`, when no
+`NAME=value` follows it, or when a value holds a quote, a backslash, a
+backquote, a parenthesis or one of `;`, `&`, `|`, `<` and `>`. The
+clean-clone proof runs without the values of the row, so a row whose
+value must be tested needs a target that the proof does not run.
+
+Files and formats: the state file of a unit,
+`~/ws/reviews/<project>/<ID>-state`, can hold the line
+`busy background <time>`. Each jig from 0.10.12 on reads this line as
+busy. Changed files: `lib/jig_unit_state.py`, `libexec/jig-release`, and
+the tests `tests/test_start.py`, `tests/test_jig_wait.py` and
+`tests/test_jig_release.py`. No path, ledger format or config key
+changes.
+
+Migration: none. No project changes a file. The hook runs from
+`/opt/jig/current`, so the first change holds for each project of the
+host from the upgrade of the host on, `jig upgrade 0.10.24`, also for a
+project that still uses an older jig. The second change holds for a
+project from its own `jig upgrade <project> 0.10.24` on.
+
 ## 0.10.23
 
 What changed: the files that jig puts into a product now have neutral
