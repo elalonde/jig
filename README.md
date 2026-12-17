@@ -39,7 +39,9 @@ Between these points the sessions work unattended.
 
 jig is useful as a build system, serving as the system of record for agent-style
 software development. Its use of specifications and detailed records helps
-ensure that there is always sufficient context to resume work.
+ensure that there is always sufficient context to resume work. Its explicit
+separation of agent records from the product minimizes human toil while working
+alongside our clanker friends.
 
 ## The three roles
 
