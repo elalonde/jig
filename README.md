@@ -109,8 +109,8 @@ pushes it.
 Specifications for code to be written are authored by an agent running under the
 spec writer account. Before they are put into action, they are reviewed by the
 highest-available model family. The findings that block approval are called
-must-fix findings. One unit of the spec writer fixes them, and no second review
-follows. The other findings go to a backlog.
+must-fix findings. Any must-fix findings are addressed. Lower severity findings
+are saved in the backlog.
 
 Once the specification passes review, it is approved with a tag such as
 `spec-p1` and queued for work. With a clean room enabled, the user gives this
