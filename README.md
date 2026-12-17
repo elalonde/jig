@@ -34,8 +34,8 @@ to the human observer. The sidecar repository, following the naming convention
 information are stored (i.e. slop).
 
 The owner answers the questions that he or she has ruled the orchestrator may
-not decide, and may choose to approve each minor or major release. Between these
-points the sessions work unattended.
+not decide, and may choose to manually approve each minor or major release.
+Between these points the sessions work unattended.
 
 jig suits a project where there is a desire to retain enough contextual
 information for an agent to resume meaningful work from a fresh session. It
