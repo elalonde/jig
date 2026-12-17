@@ -33,7 +33,7 @@ to the human observer. The sidecar repository, following the naming convention
 `<project>-dev`, is where all of the agent comments, reports, and contextual
 information are stored (i.e. slop).
 
-The owner answers the questions that he or she has ruled the orchestrator may
+The user answers the questions that he or she has ruled the orchestrator may
 not decide, and may choose to manually approve each minor or major release.
 Between these points the sessions work unattended.
 
@@ -51,11 +51,11 @@ enforced by the system, such as file permissions and network access.
 
 ### The orchestrator
 
-The orchestrator is the session that the owner talks to. It writes the prompt of
+The orchestrator is the session that the user talks to. It writes the prompt of
 every unit, decides which units run next, and deals with the questions that come
 back from the implementer or spec writer. It keeps its notes in the sidecar
 repository, so a new orchestrator session can take over from an old one. By
-convention, the orchestrator runs in a persistent tmux session, so the owner
+convention, the orchestrator runs in a persistent tmux session, so the user
 always has a consistent path to the most recent orchestrator session.
 
 The orchestrator records acceptance of performed work through git tags. This is
@@ -67,7 +67,7 @@ the human must tag the session work manually to denote acceptance.
 
 The spec writer produces the specification in its own words. It works from
 existing source material, a corpus of documentation, or a conversation between
-the owner and the orchestrator. The conversation reaches the spec writer through
+the user and the orchestrator. The conversation reaches the spec writer through
 the kickoff record, the document that starts each project.
 
 The spec writer also writes the plan of units, and makes the test vectors. These
@@ -88,20 +88,20 @@ may also read public documentation and the work of the other two roles.
 It may not read the original material or change a test vector. If it could
 change a vector, it could make a failing test pass without fixing the code.
 Where the specification is silent, it may not decide how the product behaves,
-because the owner approved the specification and would not see that decision.
+because the user approved the specification and would not see that decision.
 
 ## The life of a project
 
 `jig new <project>` creates the directories and the settings, and makes the
-first commit in both repositories. The steps that need the owner's GitHub login
-go into a script, which the owner runs.
+first commit in both repositories. The steps that need the user's GitHub login
+go into a script, which the user runs.
 
 ### Kickoff
 
-The owner and the orchestrator work out the kickoff record,
+The user and the orchestrator work out the kickoff record,
 `specs/00-kickoff.md` in the sidecar repository. It states the project's
 purpose, what counts as done, the phases, the release policy, and which sources
-nobody may use. It also holds switches, such as `clean room: on`. The owner
+nobody may use. It also holds switches, such as `clean room: on`. The user
 approves the record with `jig tag`, which makes a tag such as `kickoff-r1` and
 pushes it.
 
@@ -114,7 +114,7 @@ must-fix findings. One unit of the spec writer fixes them, and no second review
 follows. The other findings go to a backlog.
 
 Once the specification passes review, it is approved with a tag such as
-`spec-p1` and queued for work. With a clean room enabled, the owner gives this
+`spec-p1` and queued for work. With a clean room enabled, the user gives this
 approval and makes the tag. Without a clean room, the higher-family model review
 is sufficient, and the orchestrator makes the tag.
 
@@ -131,7 +131,7 @@ of this is automated into the jig design.
 
 `jig batch` starts a unit when every unit that it depends on has reported
 success. It runs one unit at a time in each account. It starts nothing new when
-a unit reports that it needs the owner, ends without a valid report, waits at a
+a unit reports that it needs the user, ends without a valid report, waits at a
 dialog that nobody answers, or runs for three times its expected time.
 
 ### Implementation
@@ -183,7 +183,7 @@ The first line of the report is the status:
 - `OK`: every step of the prompt is done.
 - `STOPPED`: the session ended early, and steps are left.
 - `NEEDS SPEC`: a gap in the specification blocks the unit.
-- `NEEDS ERIC`: the owner has to act. The name Eric is fixed in the code.
+- `NEEDS ERIC`: the user has to act. The name Eric is fixed in the code.
 
 #### Questions
 
@@ -196,11 +196,11 @@ units that depend on it and runs the others.
 If the specification or public documentation already has the answer, the
 orchestrator points to it. If a detail is missing, a unit of the spec writer
 adds it. If the answer would change the scope of the project, or make the
-product behave differently from the original, the owner decides. The spec writer
+product behave differently from the original, the user decides. The spec writer
 puts its own questions in the same file.
 
 Without a clean room, any of the three roles may answer a question directly. The
-owner still decides a question that would change the scope.
+user still decides a question that would change the scope.
 
 #### Long units
 
@@ -255,9 +255,9 @@ published files, the tag, and the result of CI on `master`.
   is the term check, which `jig new` and `jig start` install in product clones.
 - `templates/`: the files that `jig new` writes into a project, and the forms of
   a prompt and a report.
-- `share/`: shell functions for the owner's own machine, and the git attributes
+- `share/`: shell functions for the user's own machine, and the git attributes
   that `jig trace form` uses.
-- `prefs.md`: the owner's preferences for messages from the orchestrator.
+- `prefs.md`: the user's preferences for messages from the orchestrator.
 - `CHANGELOG.md`: one entry for each version, newest first.
 
 ### Requirements
