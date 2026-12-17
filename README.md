@@ -37,10 +37,9 @@ The owner answers the questions that he or she has ruled the orchestrator may
 not decide, and may choose to manually approve each minor or major release.
 Between these points the sessions work unattended.
 
-jig suits a project where there is a desire to retain enough contextual
-information for an agent to resume meaningful work from a fresh session. It
-achieves this through product specifications that serve as a north star for the
-implementation.
+jig is useful as a build system, serving as the system of record for agent-style
+software development. Its use of specifications and detailed records helps
+ensure that there is always sufficient context to resume work.
 
 ## The three roles
 
