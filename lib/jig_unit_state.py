@@ -9,7 +9,9 @@ line to write:
 
 The word tool writes "busy <tool name> <time>", or "dialog <time>" when the tool
 is the one by which the session asks the user a question; model writes
-"busy model <time>"; idle writes "idle <time>"; dialog writes "dialog <time>".
+"busy model <time>"; idle writes "idle <time>", or "busy background <time>" when
+the turn ended normally while a background task of the session runs, as the
+function waits_for_task tells; dialog writes "dialog <time>".
 The word guard, at the end of a turn, writes nothing: in an orchestrator session
 that jig orch started, it refuses once the end of a turn while no event watcher of
 the session runs, as the function guard tells.
@@ -117,6 +119,32 @@ def tool_name(hook_input):
     return name or "unknown"
 
 
+def waits_for_task(hook_input):
+    """Say whether a turn ended normally while a background task of the session runs.
+
+    A session that starts a helper agent or a shell command in the background and
+    waits for it ends its turn, and normally gets a new turn when the task ends. A
+    helper agent is no process below the session, so with an idle line jig wait would
+    take such a unit for one that stopped, and jig batch would start no further unit.
+    Any type of task counts, because a unit can wait for each of them. A turn that
+    ended at an API error (StopFailure) does not count: the unit stopped in the middle
+    of its work, and an idle line lets jig wait report that soon.
+
+    Every input that does not plainly name a running task gives False and none raises.
+    An error here would leave the old line in the file, most often a busy one, and jig
+    wait would then see a stopped unit only at its timeout.
+    """
+    try:
+        data = json.loads(hook_input)
+    except (ValueError, RecursionError):  # RecursionError: lists nested too deep to read
+        return False
+    if not isinstance(data, dict) or data.get("hook_event_name") != "Stop":
+        return False
+    tasks = data.get("background_tasks")
+    return isinstance(tasks, list) and any(
+        isinstance(task, dict) and task.get("status") == "running" for task in tasks)
+
+
 def state_line(word, hook_input, time):
     """Return the line that a hook word writes, or None for a word that is not jig's."""
     # Every older installed jig reads these lines as soon as an upgrade moves
@@ -128,6 +156,10 @@ def state_line(word, hook_input, time):
         return f"dialog {time}" if name == QUESTION_TOOL else f"busy {name} {time}"
     if word == "model":
         return f"busy model {time}"
+    if word == "idle" and waits_for_task(hook_input):
+        # The word background stands in the place of a tool name, as model does, so an
+        # older jig wait reads this line as busy too.
+        return f"busy background {time}"
     if word in ("idle", "dialog"):
         return f"{word} {time}"
     return None

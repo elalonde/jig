@@ -1677,6 +1677,56 @@ class StartUnitStateTest(StartCase):
             self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
             self.assertRegex(state.read_text(encoding="utf-8"), rf"\A{line}\n\Z", word)
 
+    def assert_end_of_turn_writes(self, line, hook_input):
+        """Run the hook of the end of a turn over an old busy line and expect the new line.
+
+        The old line is busy, so a hook that fails and writes nothing is seen: the file
+        then keeps the old line, which names the tool Bash and an old time.
+        """
+        state = self.tmp / "unit-state"
+        state.write_text("busy Bash 2026-11-30T09:00:00-08:00\n", encoding="utf-8")
+        result = self.hook("idle", state, hook_input)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertRegex(state.read_text(encoding="utf-8"), rf"\A{line} {STATE_TIME}\n\Z")
+
+    def test_hook_writes_busy_when_a_turn_ends_while_a_background_task_runs(self):
+        # The unit ended its turn to wait for a helper agent or a shell command, or for
+        # the one of two tasks that still runs: it is at work, so the line is busy.
+        helper = {"id": "a1", "type": "subagent", "status": "running"}
+        command = {"id": "b1", "type": "shell", "status": "running"}
+        ended = {"id": "c1", "type": "subagent", "status": "completed"}
+        for tasks in ([helper], [command], [ended, command]):
+            with self.subTest(tasks=tasks):
+                self.assert_end_of_turn_writes("busy background", json.dumps(
+                    {"hook_event_name": "Stop", "background_tasks": tasks}))
+
+    def test_hook_writes_idle_when_a_turn_ends_and_no_background_task_runs(self):
+        # Only an ended task, an empty list, no list at all, or a value that is not a
+        # list, also when it looks like a running task: nothing that the unit waits for.
+        running = {"id": "a1", "type": "subagent", "status": "running"}
+        for fields in ({"background_tasks": [dict(running, status="completed")]},
+                       {"background_tasks": []}, {}, {"background_tasks": running},
+                       {"background_tasks": "running"}, {"background_tasks": 1}):
+            with self.subTest(fields=fields):
+                self.assert_end_of_turn_writes("idle", json.dumps(
+                    {"hook_event_name": "Stop", **fields}))
+
+    def test_hook_writes_idle_after_an_api_error_also_while_a_background_task_runs(self):
+        # The turn ended at an API error, so the unit stopped in the middle of its work,
+        # and the running helper agent does not make it busy.
+        self.assert_end_of_turn_writes("idle", json.dumps(
+            {"hook_event_name": "StopFailure", "background_tasks": [
+                {"id": "a1", "type": "subagent", "status": "running"}]}))
+
+    def test_hook_writes_idle_at_the_end_of_a_turn_for_an_input_it_cannot_read(self):
+        # No JSON, JSON that is no object, lists nested deeper than the JSON reader goes,
+        # and a task that is no object. An error in the hook would keep the old busy
+        # line, and jig wait would see the stopped unit only at its timeout.
+        for hook_input in ("not json", '["running"]', "[" * 100000,
+                           '{"hook_event_name": "Stop", "background_tasks": ["running"]}'):
+            with self.subTest(hook_input=hook_input[:80]):
+                self.assert_end_of_turn_writes("idle", hook_input)
+
     def test_hook_replaces_the_file_by_a_rename_and_leaves_no_scratch_file(self):
         # A reader that holds the old file keeps the old line whole; the folder
         # holds only the state file afterwards.

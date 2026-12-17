@@ -519,6 +519,17 @@ class WaitStateTest(WaitCase):
         self.assertIn("the unit stopped with no report", out)
         self.assertIn("Running the tests", out)
 
+    def test_a_busy_background_line_with_no_process_left_ends_only_at_the_timeout(self):
+        # The unit ended its turn 3 minutes ago to wait for a helper agent, which is no
+        # process below the session. With an idle line the wait would end after 2
+        # minutes. It runs on to its timeout, 3 times the expected time of 1 minute.
+        self.write_lock(start=datetime.datetime.fromtimestamp(self.start).astimezone(),
+                        expected=1)
+        self.state(f"busy background {stamp(180)}")
+        code, out, clock = self.wait_on_clock()
+        self.assertEqual(code, TIMEOUT, out)
+        self.assertGreaterEqual(clock.wall - self.start, 180, out)
+
     def test_idle_under_a_wrapper_of_claude_code_ends_as_stopped(self):
         # The pane's process started Claude Code and waits for it: no process is left.
         self.state(f"idle {stamp(180)}")
