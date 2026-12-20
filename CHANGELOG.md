@@ -5,6 +5,36 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.25
+
+What changed: the status line now writes `~/.claude/usage.json` also when
+Claude Code gives it no 5-hour window. A weekly window with a reset time
+is enough. Up to jig 0.10.24 the status line then wrote nothing, so the
+weekly use in the file stayed old, and a tool that reads the file did not
+see that the limit of the week was near or reached. While Claude Code
+gives no 5-hour window, the file keeps the last one it had until the
+reset time of that window, and then has none. It never shows a 0 in its
+place, because a reader would take the 0 for a measured use. The two
+lines that the status line prints do not change.
+
+The `README.md` is new. It says what jig is for and how it works, for a
+reader who has not seen jig before.
+
+Files and formats: in `~/.claude/usage.json`, the key `five_hour` is now
+optional, at the top level and in `shown_at`. A reader must accept a file
+with no such key. When the key is there, its value can be the last known
+use and not one that Claude Code gave just now. The keys `seven_day`,
+`elapsed_fraction`, `pace` and `ts` are in each file that the status line
+writes, in the same form as before. Changed files:
+`libexec/jig-statusline`, `README.md`, and the test
+`tests/test_jig_statusline.py`. No path, ledger format or config key
+changes.
+
+Migration: none. The status line runs from `/opt/jig/current`, so the
+change holds for each account of the host from the upgrade of the host
+on, `jig upgrade 0.10.25`, also for a project that still uses an older
+jig.
+
 ## 0.10.24
 
 What changed: a unit that ends its turn while a background task of its
