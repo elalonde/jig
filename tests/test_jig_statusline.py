@@ -182,12 +182,17 @@ class RenderTest(unittest.TestCase):
             line, usage = statusline.render(data, NOW)
             self.assertEqual(line, "5h 0% · wk 41% · pace behind", case)
             # A made-up 0 percent must not reach the usage file.
-            self.assertIsNone(usage, case)
+            self.assertNotIn("five_hour", usage, case)
+            self.assertNotIn("five_hour", usage["shown_at"], case)
+            self.assertEqual(usage["seven_day"]["used_percentage"], 41.2, case)
 
     def test_only_seven_day_still_shows_five_hour(self):
         data = sample()
         data["rate_limits"] = {"seven_day": data["rate_limits"]["seven_day"]}
-        self.assertEqual(statusline.render(data, NOW), ("5h 0% · wk 41% · pace behind", None))
+        line, usage = statusline.render(data, NOW)
+        self.assertEqual(line, "5h 0% · wk 41% · pace behind")
+        self.assertNotIn("five_hour", usage)
+        self.assertEqual(usage["seven_day"]["used_percentage"], 41.2)
 
 
 class MergeTest(unittest.TestCase):
@@ -332,6 +337,124 @@ class SessionMergeTest(unittest.TestCase):
         self.assertEqual(self.usage["seven_day"],
                          {"used_percentage": 22, "resets_at": WEEK_RESET})
         self.assertEqual(self.usage["pace"], "behind")
+
+
+# The windows of the inputs that have no 5-hour window, and of the files they meet.
+WEEK_END = NOW + 3 * DAY
+FIVE_END = NOW + 2 * 3600
+EARLIER = NOW - 600
+
+
+def weekly_input(week=55, session="abc", five=None):
+    """Return an input of the session with a weekly window, and a 5-hour one when five is a use."""
+    limits = {"seven_day": {"used_percentage": week, "resets_at": WEEK_END}}
+    if five is not None:
+        limits["five_hour"] = {"used_percentage": five, "resets_at": FIVE_END}
+    return {"session_id": session, "rate_limits": limits}
+
+
+def earlier_file(**five):
+    """Return a usage file written ten minutes ago; five replaces fields of its 5-hour window."""
+    return {"five_hour": {"used_percentage": 30, "resets_at": FIVE_END, **five},
+            "seven_day": {"used_percentage": 40, "resets_at": WEEK_END},
+            "elapsed_fraction": 0.5704, "pace": "behind", "ts": "2027-01-15T07:50:00+00:00",
+            "shown_at": {"five_hour": EARLIER, "seven_day": EARLIER}, "sessions": {}}
+
+
+class NoFiveHourInputTest(unittest.TestCase):
+    """An input with only a weekly window still brings the weekly use of the file up to date."""
+
+    def setUp(self):
+        in_zone(self)
+
+    def merge(self, previous, data=None):
+        """Merge an input with no 5-hour window into the file; return the new contents.
+
+        Whatever the file has, the line shows no 5-hour use, and the weekly window,
+        its time and the time of the write come from this input.
+        """
+        data = data or weekly_input()
+        week = data["rate_limits"]["seven_day"]
+        line, usage = statusline.render(data, NOW, previous)
+        self.assertTrue(line.startswith(f"5h 0% · wk {week['used_percentage']}% · "), line)
+        self.assertEqual(usage["seven_day"], week)
+        self.assertEqual(usage["shown_at"]["seven_day"], NOW)
+        self.assertEqual(usage["ts"], "2027-01-15T08:00:00+00:00")
+        return usage
+
+    def assert_no_five_hour(self, usage, case=None):
+        self.assertNotIn("five_hour", usage, case)
+        self.assertNotIn("five_hour", usage["shown_at"], case)
+
+    def test_the_first_file_has_only_the_weekly_window(self):
+        # The whole contents, so that no 0 or null can stand in for the 5-hour window.
+        week = {"used_percentage": 55, "resets_at": WEEK_END}
+        for five in ("missing", {}, {"resets_at": FIVE_END}):
+            data = weekly_input()
+            if five != "missing":
+                data["rate_limits"]["five_hour"] = five
+            self.assertEqual(self.merge(None, data), {
+                "seven_day": week, "elapsed_fraction": 0.5714, "pace": "even",
+                "ts": "2027-01-15T08:00:00+00:00", "shown_at": {"seven_day": NOW},
+                "sessions": {"abc": {"seven_day": {**week, "at": NOW}}}}, five)
+
+    def test_the_files_five_hour_window_stays_until_its_reset(self):
+        # A window that resets at this very second has not passed yet.
+        for reset in (FIVE_END, NOW):
+            usage = self.merge(earlier_file(resets_at=reset))
+            self.assertEqual(usage["five_hour"], {"used_percentage": 30, "resets_at": reset})
+            self.assertEqual(usage["shown_at"]["five_hour"], EARLIER)
+
+    def test_a_kept_window_with_no_time_gets_the_time_0(self):
+        # A file of an older version has no times, and a damaged one can have a time
+        # that is no number. The window and its time still go together in the new file.
+        for shown_at in (None, {}, {"five_hour": None}, {"five_hour": "x"}):
+            previous = earlier_file()
+            previous["shown_at"] = shown_at
+            if shown_at is None:
+                del previous["shown_at"]
+            usage = self.merge(previous)
+            self.assertEqual(usage["five_hour"],
+                             {"used_percentage": 30, "resets_at": FIVE_END}, shown_at)
+            self.assertEqual(usage["shown_at"], {"five_hour": 0, "seven_day": NOW}, shown_at)
+
+    def test_the_files_five_hour_window_goes_once_it_has_reset(self):
+        self.assert_no_five_hour(self.merge(earlier_file(resets_at=NOW - 60)))
+
+    def test_a_five_hour_window_of_the_file_without_numbers_goes(self):
+        # With no numeric reset time, nothing would ever end a kept window.
+        for five in ({"resets_at": None}, {"resets_at": "x"}, {"resets_at": True},
+                     {"used_percentage": None}, {"used_percentage": "x"}):
+            self.assert_no_five_hour(self.merge(earlier_file(**five)), five)
+        previous = earlier_file()
+        del previous["five_hour"]["resets_at"]
+        self.assert_no_five_hour(self.merge(previous))
+        previous["five_hour"] = "x"
+        self.assert_no_five_hour(self.merge(previous))
+
+    def test_a_file_of_an_earlier_week_takes_the_new_week(self):
+        # The file was last written before its week ended, so its higher use is over.
+        previous = earlier_file(resets_at=NOW - 5 * DAY)
+        previous["seven_day"] = {"used_percentage": 92, "resets_at": NOW - DAY}
+        self.assert_no_five_hour(self.merge(previous, weekly_input(week=5)))
+
+    def test_a_session_keeps_its_last_five_hour_value_with_its_first_time(self):
+        # The first session gave 30 and then the second one 35. The first one loses its
+        # 5-hour window for a while and then repeats its 30, which is still the older
+        # value, so the file keeps the 35.
+        _, usage = statusline.render(weekly_input(session="first", five=30), EARLIER)
+        _, usage = statusline.render(weekly_input(session="second", five=35), NOW - 300, usage)
+        _, usage = statusline.render(weekly_input(session="first"), NOW, usage)
+        last = {"used_percentage": 30, "resets_at": FIVE_END, "at": EARLIER}
+        self.assertEqual(usage["sessions"]["first"]["five_hour"], last)
+        self.assertEqual(usage["five_hour"]["used_percentage"], 35)
+        _, usage = statusline.render(weekly_input(session="first", five=30), NOW + 120, usage)
+        self.assertEqual(usage["sessions"]["first"]["five_hour"], last)
+        self.assertEqual(usage["five_hour"], {"used_percentage": 35, "resets_at": FIVE_END})
+        self.assertEqual(usage["shown_at"]["five_hour"], NOW - 300)
+        # A session that never gave a 5-hour window has no key for it.
+        _, usage = statusline.render(weekly_input(session="third"), NOW + 130, usage)
+        self.assertEqual(set(usage["sessions"]["third"]), {"seven_day"})
 
 
 class HealthTest(TempTestCase):
@@ -765,6 +888,32 @@ class UsageFileTest(StatuslineTestCase):
         self.usage.write_text("previous")
         self.assertEqual(self.statusline(sample(rate_limits=False)), f"{USER} · no git · Opus\n")
         self.assertEqual(self.usage.read_text(), "previous")
+
+    def test_input_with_only_the_weekly_window_updates_the_file(self):
+        # The first input has both windows and the second only the weekly one: the
+        # weekly use is new, and the 5-hour window, which has not reset, stays.
+        self.statusline(sample(five=30, week=40, now=self.now))
+        before = json.loads(self.usage.read_text())
+        data = sample(week=55, now=self.now)
+        del data["rate_limits"]["five_hour"]
+        self.assertEqual(self.line2(data), "5h 0% · wk 55% · pace even")
+        after = json.loads(self.usage.read_text())
+        self.assertEqual(after["seven_day"]["used_percentage"], 55)
+        self.assertEqual(after["five_hour"], before["five_hour"])
+        self.assertEqual(after["shown_at"]["five_hour"], before["shown_at"]["five_hour"])
+
+    def test_input_with_no_weekly_window_or_no_weekly_reset_leaves_the_file_alone(self):
+        # Without the end of the week there is no pace to write, so the file keeps its
+        # bytes, also when the input has a newer 5-hour use.
+        self.statusline(sample(five=30, week=40, now=self.now))
+        before = self.usage.read_bytes()
+        data = sample(five=35, week=55, now=self.now)
+        del data["rate_limits"]["seven_day"]["resets_at"]
+        self.assertEqual(self.line2(data), f"5h 35% (2h24m · {clock(self.now)}) · wk 55%")
+        self.assertEqual(self.usage.read_bytes(), before)
+        del data["rate_limits"]["seven_day"]
+        self.assertEqual(self.line2(data), f"5h 35% (2h24m · {clock(self.now)})")
+        self.assertEqual(self.usage.read_bytes(), before)
 
     def test_held_lock_makes_the_writer_wait(self):
         # While another holder keeps the lock, the tool waits and writes nothing;

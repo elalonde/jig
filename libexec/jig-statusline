@@ -55,9 +55,18 @@ leaves out only its part: the health note for HEALTH_FILE, the role and the
 model warning for MODEL_POLICY.
 
 Files it writes:
-  ~/.claude/usage.json (USAGE_FILE overrides), when the input has both windows:
-    the two windows, the share of the week that has passed, the pace and the
-    time of the write, for other tools of the host that pace their own use.
+  ~/.claude/usage.json (USAGE_FILE overrides), when the input has a weekly
+    window with a resets_at: the windows, the share of the week that has passed,
+    the pace and the time of the write, for other tools of the host that pace
+    their own use.
+    The key five_hour is optional, in the file and in shown_at, because Claude
+    Code can leave out the 5-hour window of the input for days. The file then
+    keeps its last 5-hour window until the resets_at of that window, and has no
+    such key after it: a 0 in its place would read as a measured use. Nothing in
+    the file tells a kept window from one that the last input gave: ts is the
+    time of the write, and the time in shown_at is when the value was first
+    given, which can be long ago for a current value too. So a reader must accept
+    a file with no five_hour, and take the one it finds as the last known use.
     More than one Claude Code process runs this, and some pass stale
     rate_limits, so each window is merged with the one already in the file:
     an earlier resets_at keeps the file's window, and a later one starts a new
@@ -66,7 +75,8 @@ Files it writes:
     the file keeps the time of the value it shows (shown_at) and, for each
     session_id of the input, the last value of each window with the time that
     the session first gave it (sessions). A session that repeats a value keeps
-    that value's first time. A higher value then replaces the shown one when
+    that value's first time, also when inputs without that window come between.
+    A higher value then replaces the shown one when
     its time is later, and a lower value when its time is later by more than
     one refresh of the status line, 60 s, so neither an idle session's stale
     value nor the lag between two sessions moves the line, while a real reset
@@ -76,7 +86,7 @@ Files it writes:
     past. The keys five_hour, seven_day, elapsed_fraction, pace and ts keep
     their form for the other tools. An exclusive lock on usage.json.lock
     covers the read, the merge and the write. The line shows the merged
-    values.
+    values, but never a 5-hour window that only the file has.
   Inside tmux (TMUX set), it renames the current window to $role_short:$branch
   (spec, impl or rev for the roles spec writer, implementer and reviewer; the
   user name without a role), only when the name differs, and writes the
@@ -260,6 +270,19 @@ def merge_window(old, new: dict, old_at=0.0, new_at=0.0, session=False) -> tuple
     if (u > v and new_at > old_at) or (u < v and new_at > old_at + REFRESH_S):
         return new, new_at
     return kept, old_at
+
+
+def running_window(old, now: float) -> dict | None:
+    """Return the file's window while its reset is still to come; None once it has passed.
+
+    This is for a window that the input does not have, where nothing can replace the
+    file's value. A window without a numeric use and reset time gives None as well:
+    with no reset time, nothing would ever end it.
+    """
+    if not isinstance(old, dict) or not number(old.get("used_percentage")) \
+            or not number(old.get("resets_at")) or old["resets_at"] < now:
+        return None
+    return {"used_percentage": old["used_percentage"], "resets_at": old["resets_at"]}
 
 
 def live_sessions(sessions: dict, now: float) -> dict:
@@ -492,16 +515,27 @@ def render(data: dict, now: float, previous: dict | None = None) -> tuple[str, d
     seen = seen if isinstance(seen, dict) else {}
     shown_at = previous.get("shown_at")
     shown_at = shown_at if isinstance(shown_at, dict) else {}
-    merged, times, own = {}, {}, {}
+    # merged holds the windows that the line shows, and filed those of the file: a
+    # window that the input does not have can stay in the file, never on the line.
+    merged, filed, times, own = {}, {}, {}, {}
     for name in WINDOWS:
         given = window(rl, name)
+        old_at = shown_at.get(name)
+        old_at = old_at if number(old_at) else 0.0
         if not given:
             merged[name] = None
+            # Without the session's last value, an old value that it gives again
+            # later would look new and replace a later value of another session.
+            if window(seen, name):
+                own[name] = seen[name]
+            kept = running_window(previous.get(name), now)
+            if kept:
+                filed[name], times[name] = kept, old_at
             continue
         at = value_time(seen.get(name), given, now) if sid else now
-        old_at = shown_at.get(name)
         merged[name], times[name] = merge_window(
-            previous.get(name), given, old_at if number(old_at) else 0.0, at, sid is not None)
+            previous.get(name), given, old_at, at, sid is not None)
+        filed[name] = merged[name]
         own[name] = {"used_percentage": given["used_percentage"],
                      "resets_at": given.get("resets_at"), "at": at}
     if sid:
@@ -520,18 +554,17 @@ def render(data: dict, now: float, previous: dict | None = None) -> tuple[str, d
             elapsed = elapsed_fraction(resets_at, now)
             p = pace(week["used_percentage"], elapsed)
             parts.append(f"pace {p}")
-            # The readers of the file need both windows; a partial file would
-            # hide the last good one.
-            if five:
-                usage = {
-                    "five_hour": five,
-                    "seven_day": week,
-                    "elapsed_fraction": round(elapsed, 4),
-                    "pace": p,
-                    "ts": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now)),
-                    "shown_at": times,
-                    "sessions": live_sessions(sessions, now),
-                }
+            # The weekly window alone is enough to write. Waiting for a 5-hour
+            # window too would leave an old weekly use in the file for as long
+            # as Claude Code gives none, and its readers would miss the limit.
+            usage = {
+                **filed,
+                "elapsed_fraction": round(elapsed, 4),
+                "pace": p,
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(now)),
+                "shown_at": times,
+                "sessions": live_sessions(sessions, now),
+            }
     return " · ".join(parts), usage
 
 
