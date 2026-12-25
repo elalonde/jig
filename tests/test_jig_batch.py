@@ -21,7 +21,7 @@ import time
 import unittest
 from unittest import mock
 
-from tests.support import BUSY_DELAY, LIMIT, POLL, ROOT, run, wait_for
+from tests.support import BUSY_DELAY, LIMIT, POLL, QUIET, ROOT, run, wait_for
 from tests.units_support import NORMAL_SCREEN, UnitsTestCase
 
 # The close delay that the tests of the close set, in whole seconds: short, so that the
@@ -599,7 +599,10 @@ class BatchAtOnceTest(BatchCase):
         self.assertEqual(result.returncode, 5, result.stdout + result.stderr)
         self.assertEqual(self.tools_called(), set(self.one_unit("s1") + self.one_unit("u1")))
         stop =(f"stop: jig is held ({self.hold_dir / 'jig'}); u2 did not start")
-        self.assertEqual(self.event_lines(), [
+        # The row that reports first frees its account while the other still runs,
+        # and either may report first, so the line of that account is left out.
+        events = [line for line in self.event_lines() if " free: " not in line]
+        self.assertEqual(events, [
             f"batch: {self.path} stopping: {stop}; waits for s1 u1",
             f"batch: {self.path} ended: 5"])
         self.assertIn("report s1: OK", result.stdout)
@@ -655,6 +658,174 @@ class BatchAtOnceTest(BatchCase):
                       result.stdout)
         self.assertEqual(self.calls(), self.one_unit("u1"))
         self.assertFalse(left.exists())
+
+
+class BatchFreeAccountTest(BatchCase):
+    """An account whose rows are all done is given up while rows of another run on.
+
+    The rows a1 and a2 run in the implementer account, b1 in the spec account."""
+
+    def setUp(self):
+        super().setUp()
+        self.orch = self.home / "ws" / "reviews" / "jig" / "orch"
+        self.orch.mkdir(parents=True)
+        self.events = self.orch / "events.log"
+        self.ours = self.batch_dir / "jig-implementer"
+        self.spec_file = self.batch_dir / "jig-specwriter"
+
+    def event_lines(self):
+        return self.events.read_text(encoding="utf-8").splitlines() \
+            if self.events.exists() else []
+
+    def spec_row(self, unit, depends="-"):
+        return self.row(unit, depends=depends, account="specwriter", role="spec")
+
+    def start_batch(self, name, *rows, delay="0"):
+        """Start jig batch on a file of the rows in the background; return the process,
+        the path of its batch file and the file of its output."""
+        path = self.tmp / name
+        path.write_text("".join(row + "\n" for row in rows), encoding="utf-8")
+        output = self.tmp / f"{name}.out"
+        env = self.base_env(DOUBLE_CLONE=str(self.seed), JIG_HOLD_DIR=str(self.hold_dir),
+                            JIG_BATCH_CLOSE_DELAY=delay)
+        with open(output, "w", encoding="utf-8") as stream:
+            process = subprocess.Popen([self.tree / "libexec" / "jig-batch", "jig", path],
+                                       env=env, stdout=stream, stderr=subprocess.STDOUT)
+
+        def end():
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+        self.addCleanup(end)
+        return process, path, output
+
+    def until(self, test, what):
+        if not wait_for(test):
+            self.fail(f"{what} did not come within {LIMIT} s")
+
+    def free_line(self, path, account):
+        return f"batch: {path} free: {account}"
+
+    def assert_before(self, lines, first, then):
+        """Check that a line that holds first comes before a line that holds then."""
+        index = {text: next((number for number, line in enumerate(lines) if text in line),
+                            None) for text in (first, then)}
+        self.assertIsNotNone(index[first], lines)
+        self.assertIsNotNone(index[then], lines)
+        self.assertLess(index[first], index[then], lines)
+
+    def test_an_account_is_freed_at_the_close_of_its_last_worker_and_a_second_batch_runs(self):
+        # With a close delay of 2 s, the file of the implementer account stays from the
+        # report of a2 to the close of its worker, and goes then, while b1 still runs;
+        # the line free: follows, the file of the spec account keeps its second line,
+        # and jig status names only the spec account. A second batch with the row c1 in
+        # the implementer account is then accepted and starts c1, which runs on until
+        # the test lets it end. b1 runs on until c1 has started; at the exit of the
+        # first batch, the file of the second batch is still there, and no line says
+        # that the spec account is free: the line ended: says it.
+        go = self.tmp / "go"
+        self.wait_until_called("b1", "start c1")
+        self.wait_until("c1", go, "go")
+        first, path, _ = self.start_batch("first.tsv", self.row("a1"), self.row("a2"),
+                                          self.spec_row("b1"), delay="2")
+        self.until(lambda: "report a2" in self.calls(), "the report of a2")
+        self.assertTrue(self.ours.exists())
+        self.until(lambda: self.free_line(path, "implementer") in self.event_lines(),
+                   "the line free:")
+        self.assertIn("close a2", self.calls())
+        self.assertFalse(self.ours.exists())
+        self.assertEqual(self.spec_file.read_text(encoding="utf-8").splitlines()[1:],
+                         ["3/3 b1"])
+        status = self.tool("status", "jig")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertEqual(status.stdout.splitlines()[1].split("\t")[4], "specwriter 3/3 b1")
+        second, second_path, _ = self.start_batch("second.tsv", self.row("c1"))
+        self.assertEqual(first.wait(timeout=LIMIT), 0)
+        self.assertEqual(self.ours.read_text(encoding="utf-8").splitlines(),
+                         [f"{second.pid} {second_path}", "1/1 c1"])
+        self.assertNotIn(self.free_line(path, "specwriter"), self.event_lines())
+        self.assertIn(f"batch: {path} ended: 0", self.event_lines())
+        go.write_text("go\n", encoding="utf-8")
+        self.assertEqual(second.wait(timeout=LIMIT), 0)
+        self.assertEqual(list(self.batch_dir.iterdir()), [])
+
+    def test_a_row_that_reports_stopped_and_starts_again_keeps_its_account(self):
+        # a1 is the only row of its account. Its second start still finds the account
+        # file with its own line, and the account is freed only after the report OK,
+        # while b1 runs on until that line comes.
+        self.control("status-a1", "STOPPED:_context_limit OK:_done")
+        self.wait_until("b1", self.events, "free: implementer")
+        result = self.batch(self.row("a1"), self.spec_row("b1"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        starts = [line for line in self.start_lines() if line.startswith("start a1 ")]
+        self.assertEqual(len(starts), 2)
+        for line in starts:
+            self.assertTrue(line.endswith("progress=1/2 a1"), line)
+        path = self.tmp / "batch.tsv"
+        self.assertEqual(self.event_lines(), [
+            f"batch: {path} restart: a1 reported STOPPED; start 2 of 3",
+            self.free_line(path, "implementer"), f"batch: {path} ended: 0"])
+
+    def test_a_row_that_reports_stopped_for_the_last_time_frees_its_account(self):
+        # a1 stops at each of its 3 starts. After the close of its last worker no row
+        # of the account is left, so the account is freed while b1 runs on.
+        self.control("status-a1", "STOPPED:_a STOPPED:_b STOPPED:_c")
+        self.wait_until("b1", self.events, "free: implementer")
+        result = self.batch(self.row("a1"), self.spec_row("b1"))
+        self.assertEqual(result.returncode, 13, result.stdout + result.stderr)
+        path = self.tmp / "batch.tsv"
+        self.assertEqual(self.event_lines(), [
+            f"batch: {path} restart: a1 reported STOPPED; start 2 of 3",
+            f"batch: {path} restart: a1 reported STOPPED; start 3 of 3",
+            f"batch: {path} not OK: a1 reported STOPPED 3 times; its dependents are "
+            f"blocked",
+            self.free_line(path, "implementer"), f"batch: {path} ended: 13"])
+        closes = [number for number, line in enumerate(result.stdout.splitlines())
+                  if "closed a1 in implementer" in line]
+        self.assertEqual(len(closes), 3)
+        self.assert_before(result.stdout.splitlines()[closes[-1]:],
+                           "closed a1 in implementer", "free: implementer")
+
+    def test_a_row_blocked_by_needs_spec_frees_its_account_after_the_last_close(self):
+        # a1 reports NEEDS SPEC and a2, which depends on it, will never start. The
+        # account stays held until the worker of a1 is closed, 2 s after its report.
+        self.control("status-a1", "NEEDS_SPEC:_IQ-1")
+        self.wait_until("b1", self.events, "free: implementer")
+        result = self.batch(self.row("a1"), self.row("a2", depends="a1"),
+                            self.spec_row("b1"), delay="2")
+        self.assertEqual(result.returncode, 13, result.stdout + result.stderr)
+        self.assertIn("blocked a2: a1 reported NEEDS SPEC", result.stdout)
+        lines = result.stdout.splitlines()
+        self.assert_before(lines, "blocked a2", "free: implementer")
+        self.assert_before(lines, "closed a1 in implementer", "free: implementer")
+        path = self.tmp / "batch.tsv"
+        self.assertEqual(self.event_lines(), [self.free_line(path, "implementer"),
+                                              f"batch: {path} ended: 13"])
+
+    def test_a_row_that_waits_on_a_running_row_of_another_account_keeps_its_account(self):
+        # a2 depends on b1. After the report of a1 and the close of its worker, a2 can
+        # still start, so the file of the implementer account stays and a second batch
+        # with a row in that account is refused. b1 runs on until that refusal; a2
+        # starts after its report OK.
+        self.wait_until("b1", self.events, "refused:")
+        first, path, output = self.start_batch("first.tsv", self.row("a1"),
+                                               self.row("a2", depends="b1"),
+                                               self.spec_row("b1"), delay="2")
+        self.until(lambda: "closed a1 in implementer" in output.read_text(encoding="utf-8"),
+                   "the close of a1")
+        time.sleep(QUIET)
+        self.assertEqual(self.ours.read_text(encoding="utf-8").splitlines(),
+                         [f"{first.pid} {path}"])
+        second, second_path, second_output = self.start_batch("second.tsv", self.row("c1"))
+        self.assertEqual(second.wait(timeout=LIMIT), 1)
+        self.assertIn("the account implementer is used by the running batch",
+                      second_output.read_text(encoding="utf-8"))
+        self.assertEqual(first.wait(timeout=LIMIT), 0, output.read_text(encoding="utf-8"))
+        calls = self.calls()
+        self.assertNotIn("start c1", calls)
+        self.assertLess(calls.index("report b1"), calls.index("start a2"), calls)
+        self.assertNotIn(self.free_line(path, "implementer"), self.event_lines())
 
 
 class BatchDependsTest(BatchCase):

@@ -99,6 +99,21 @@ kind, and n their number; it takes that line out when it closes the worker, and 
 its files at exit. jig status shows these files, and jig branch refuses while one names
 a running jig batch.
 
+A free account. While rows still run, the batch removes the file of an account as soon
+as no row of that account can still start or run, so that a second batch can use the
+account at once instead of after this batch's exit. An account is held by a row that
+can still start, a running row, a row that reported STOPPED and starts again, a row
+whose jig wait ended with no report or whose jig report failed (its worker stays open),
+and each worker that reported and is not closed yet; so the file mostly goes at the
+close of the last worker of the account. A row that reported OK, NEEDS SPEC, STOPPED
+for the last time or after a stop, or a status that stops the batch, and a row that
+will not start because a row it depends on did not end OK or because the batch is
+stopping, hold nothing. The file is removed only while its first line is still this
+batch's own; from then on the batch writes nothing for that account and leaves alone a
+file that a second batch makes for it. After each such removal the batch appends
+"batch: <batch file> free: <account>" to the event file below. At the end of the batch,
+when no row runs, the files left go with the exit, with no such line.
+
 jig start, jig wait, jig report and jig close run from the directory this file is in,
 so a batch never mixes in tools of the installed version. Each start, report, close,
 skip and stop writes one line with a timestamp to stdout.
@@ -112,7 +127,10 @@ A tab or a newline in a field becomes a space. It writes no line at its start or
 row, because the supervisor announces each report, with one exception: a row that
 reports STOPPED gives "batch: <batch file> restart: <ID> reported STOPPED; start <k> of
 3" before each start again, and "batch: <batch file> not OK: <ID> reported STOPPED 3
-times; its dependents are blocked" after the third. They are printed on stdout too. When the directory is missing or
+times; its dependents are blocked" after the third; and a free account gives "batch:
+<batch file> free: <account>", because the watcher may already have printed the last
+report of that account and has nothing else to wake the orchestrator for it. They are
+printed on stdout too. When the directory is missing or
 the write fails, a line on stderr says so and the exit code stays. The exit codes:
 
   0  every row reported OK or was skipped
@@ -419,6 +437,10 @@ class Batch:
         # Workers that reported and are not closed yet: account, ID, and when the
         # close falls due.
         self.pending = []
+        # The IDs of the workers that stay open with no close planned: the jig wait of
+        # the row ended with no report, or its jig report or jig close failed. Their
+        # locks still stop a start in the account, so they keep the account file.
+        self.left_open = set()
         for row in rows:
             try:
                 row.account, row.role, _ = closing.read_prompt(project, row.unit)
@@ -461,10 +483,12 @@ class Batch:
 
     def close(self, account, unit, why=None):
         self.pending = [item for item in self.pending if item[1] != unit]
+        self.left_open.add(unit)
         self.end_waits(why or f"the close of {unit}")
         code = self.tool("close", self.project, unit)
         if code != 0:
             raise Stop(CLOSE_REFUSED, f"stop: jig close refused {unit} in {account}, exit {code}")
+        self.left_open.discard(unit)
         say(f"closed {unit} in {account}")
         self.mark(account, None)
 
@@ -549,6 +573,8 @@ class Batch:
     def report(self, row):
         """Run jig report on a row whose report landed, and take in its status."""
         row.state = FINISHED
+        # Until the status is taken in, the worker stays open with no close planned.
+        self.left_open.add(row.unit)
         self.end_waits(f"the report of {row.unit}")
         code = self.tool("report", self.project, row.unit)
         if code != 0:
@@ -560,6 +586,7 @@ class Batch:
             raise Stop(ORIGIN, f"stop: {row.unit}: {error}") from error
         say(f"report {row.unit}: {status}")
         self.pending.append((row.account, row.unit, time.monotonic() + self.delay))
+        self.left_open.discard(row.unit)
         if status == "OK":
             self.reported_ok.add(row.unit)
         elif status == "NEEDS SPEC":
@@ -718,6 +745,8 @@ class Batch:
         if code != WAIT_REPORT:
             row.state = FINISHED
             self.not_run.add(row.unit)
+            # The worker stays open until the orchestrator looks at it.
+            self.left_open.add(row.unit)
             stop, reason = WAIT_STOPS.get(code, (WAIT_REFUSED, f"jig wait refused, exit {code}"))
             raise Stop(stop, f"stop: {row.unit}: {reason}")
         self.report(row)
@@ -755,6 +784,7 @@ class Batch:
                     self.stopping(stop)
             if not self.running():
                 break
+            self.free_accounts()
             try:
                 self.look()
             except Stop as stop:
@@ -826,6 +856,47 @@ class Batch:
         if path is None:
             return
         replace_file(path, self.first_line + (f"{line}\n" if line else ""))
+
+    def holds(self, account):
+        """Say whether a row or a worker of the batch can still use the account."""
+        for row in self.rows:
+            if row.account != account:
+                continue
+            if row.state == RUNNING or row.unit in self.left_open:
+                return True
+            # After a stop no row starts, a STOPPED row that was to start again too.
+            if row.state == PENDING and self.stop is None:
+                return True
+        return any(item[0] == account for item in self.pending)
+
+    def free_accounts(self):
+        """Remove the account file of each account that no row or worker of the batch
+        can still use, while other rows run on.
+
+        Up to then a second batch that needs the account is refused, and an account
+        can stand idle for hours behind one long row of another account. Each state
+        that frees an account is final in one run, so no row of a freed account starts
+        later. At the end of the batch the exit removes the files that are left, and
+        its line ended: tells the orchestrator that all are free.
+        """
+        if not self.running():
+            return
+        for account in list(self.claimed):
+            if not self.holds(account):
+                self.free(account)
+
+    def free(self, account):
+        """Remove the account file and hold it no more; tell the orchestrator."""
+        path = self.claimed.pop(account)
+        try:
+            if not path.read_text(encoding="utf-8").startswith(self.first_line):
+                return
+            path.unlink()
+        except OSError:
+            return
+        # The line comes after the removal, so that a second batch that the
+        # orchestrator starts at this wake finds the account free.
+        self.event(f"free: {account}")
 
     def release_accounts(self):
         """Remove the account files that this batch made and still holds."""
