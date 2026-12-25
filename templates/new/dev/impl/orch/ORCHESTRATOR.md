@@ -332,15 +332,16 @@ can run at the same time; two rows of one account never do.
   `jig batch` gives up an account as soon as no row of that account can still
   start or run, with no line in the event file; a second batch can then use
   that account.
-- Every `events --next <ID>` gets minutes, in the form `<ID>:<minutes>`, at
-  each start of the watcher, for each running unit, and no ID of a unit that
-  has ended. The minutes of a unit are the value that you gave last for that
-  unit, else the minutes of its row or its prompt; never give a lower value
-  than the one in force unless you mean to lower it.
 - Before each wait, give every idle account work, or write in the waiting
   file why it stays idle.
-- At each wake, a gap of more than an hour since the last wake while a batch
-  runs is a fault: read why, and tell Eric.
+- At a line `idle: <account>: ...`, give that account work, or write in the
+  waiting file why it stays idle. The loop appends that line when an account
+  has had no unit for the stall time while a unit runs in another account.
+  The waiting file is one file for the project, so its line names each idle
+  account and its reason.
+- An account that a running batch holds needs neither, because a row of that
+  batch can still start in it; the loop gives no line for it until the batch
+  frees it.
 - At a stop while rows run, `jig batch` starts no new row, lets each running
   row go on to its report, and prints
   `batch: <batch file> stopping: <the stop line>; waits for <ID> [<ID> ...]`.
@@ -438,13 +439,12 @@ each move of `BRANCH` stays an owner block that Eric runs.
   `<unit ID>:<minutes>`, that wait first writes the new expected duration of
   the unit. Run no separate `jig wait` in the background. To give the
   watcher a new unit ID or new minutes while it runs, end the running
-  watcher and start it again with the new arguments. Give the minutes of
-  each running unit at each start of the watcher, the value that you gave
-  last for that unit (Running a batch), and leave out the ID of each unit
-  that has ended: `jig wait` refuses `--expected` for a unit with no lock,
-  also when the report of that unit is on origin, so a watcher that starts
-  with `<unit ID>:<minutes>` after the end of that unit exits at once with
-  that refusal. Never run two watchers at once, because they share one mark.
+  watcher and start it again with the new arguments. Give the minutes of a
+  unit in one start of the watcher only, not in each restart after it:
+  `jig wait` refuses `--expected` for a unit with no lock, also when the
+  report of that unit is on origin, so a watcher that starts again with
+  `<unit ID>:<minutes>` after the end of that unit exits at once with that
+  refusal. Never run two watchers at once, because they share one mark.
   The supervisor types only the wake line into this
   session: it appends each event as one line to the event file,
   `~/ws/reviews/@PROJECT@/orch/events.log` (the `inbox:` and `readback:`

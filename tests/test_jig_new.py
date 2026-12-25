@@ -409,8 +409,8 @@ class JigNewTest(JigNewCase):
     def test_standing_prompt_gives_the_watcher_of_several_units_and_its_restart(self):
         # The watcher takes several unit IDs, each with optional minutes, and ends with
         # the whole output of a wait. The standing prompt must say so, say how to give
-        # it new arguments, and say why the ID of a unit that has ended goes into no
-        # start: its minutes would make the watcher exit at once. It must
+        # it new arguments, and say why minutes go into one start only: a restart with
+        # the minutes of a unit that has ended makes the watcher exit at once. It must
         # also say that jig wait ends at a unit that stopped with no report, with or
         # without a commit that is not pushed, that the orchestrator then reads the report
         # or the progress file and escalates, and that no end comes from a screen with no
@@ -425,13 +425,11 @@ class JigNewTest(JigNewCase):
                      "`jig wait <ID> exit <code>: <last line>`.",
                      "To give the watcher a new unit ID or new minutes while it runs, end "
                      "the running watcher and start it again with the new arguments.",
-                     "Give the minutes of each running unit at each start of the watcher, "
-                     "the value that you gave last for that unit (Running a batch), and "
-                     "leave out the ID of each unit that has ended: `jig wait` refuses "
-                     "`--expected` for a unit with no lock, also when the report of that "
-                     "unit is on origin, so a watcher that starts with "
-                     "`<unit ID>:<minutes>` after the end of that unit exits at once with "
-                     "that refusal.",
+                     "Give the minutes of a unit in one start of the watcher only, not in "
+                     "each restart after it: `jig wait` refuses `--expected` for a unit "
+                     "with no lock, also when the report of that unit is on origin, so a "
+                     "watcher that starts again with `<unit ID>:<minutes>` after the end of "
+                     "that unit exits at once with that refusal.",
                      "- A unit that stopped with no report and a commit that is not pushed "
                      "(exit 8): first read its report with "
                      "`jig cat demo <account> <ID>-report.md`.",
@@ -637,7 +635,7 @@ class JigNewTest(JigNewCase):
         # watcher passes on to a wait, never as a time limit on the watcher itself.
         rest = first
         for allowed in ("[:<minutes>]", "<unit ID>:<minutes>", "new minutes",
-                        "the minutes of a unit", "the minutes of each running unit"):
+                        "the minutes of a unit"):
             rest = rest.replace(allowed, "")
         self.assertNotIn("minutes", rest)
         # The tool that gives a turn for each line is named only to rule it out, never
@@ -845,30 +843,29 @@ class JigNewTest(JigNewCase):
                      "In `handoff.md`, name each running batch with its running units."):
             self.assertIn(rule, part)
 
-    def test_standing_prompt_gives_minutes_at_each_start_and_work_to_idle_accounts(self):
-        # An orchestrator slept for hours while its batch reported OK and an account
-        # stood idle. The part on batches must give the minutes of every running unit
-        # at each start of the watcher, with the value given last, work for every idle
-        # account or the reason in the waiting file, and a gap of more than an hour
-        # between wakes as a fault; and no part may still say that the minutes go into
-        # one start of the watcher only.
+    def test_standing_prompt_gives_work_to_each_idle_account(self):
+        # An orchestrator left an account idle for hours while another account ran.
+        # The part on batches must give every idle account work, or its reason in the
+        # waiting file, before each wait and at a line idle: <account>, and must say
+        # that an account that a running batch holds needs neither. It has no rule of
+        # minutes at each start of the watcher, no rule of a gap between wakes, and
+        # none of the time limit of held lines or of a free line; the minutes still go
+        # into one start of the watcher only.
         part = self.flat_part("## Running a batch", "## Session rules")
-        for rule in ("Every `events --next <ID>` gets minutes, in the form "
-                     "`<ID>:<minutes>`, at each start of the watcher, for each running "
-                     "unit, and no ID of a unit that has ended.",
-                     "The minutes of a unit are the value that you gave last for that "
-                     "unit, else the minutes of its row or its prompt; never give a lower "
-                     "value than the one in force unless you mean to lower it.",
-                     "Before each wait, give every idle account work, or write in the "
+        for rule in ("Before each wait, give every idle account work, or write in the "
                      "waiting file why it stays idle.",
-                     "At each wake, a gap of more than an hour since the last wake while a "
-                     "batch runs is a fault: read why, and tell Eric."):
+                     "At a line `idle: <account>: ...`, give that account work, or write "
+                     "in the waiting file why it stays idle.",
+                     "An account that a running batch holds needs neither, because a row "
+                     "of that batch can still start in it;"):
             self.assertIn(rule, part)
-        for withdrawn in ("free: <account>", "JIG_HOLD_MINUTES"):
-            self.assertNotIn(withdrawn, part)
         whole = " ".join(self.made_text("impl/orch/ORCHESTRATOR.md").split())
-        self.assertNotIn("one start of the watcher only", whole)
-        self.assertNotIn("in one start only", whole)
+        for withdrawn in ("at each start of the watcher, for each running unit",
+                          "a gap of more than an hour", "free: <account>",
+                          "JIG_HOLD_MINUTES"):
+            self.assertNotIn(withdrawn, whole)
+        self.assertIn("Give the minutes of a unit in one start of the watcher only, not "
+                      "in each restart after it", whole)
 
     def test_restart_restates_the_last_message_to_eric_before_the_first_update(self):
         # A restart loses what the old session last told Eric unless the new one says
