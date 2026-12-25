@@ -53,7 +53,9 @@ usage: jig orch <project> start | stop | status | events [--old | --next [<ID>[:
           next line that it does not hold, or with the output of a wait that ends
           other than at the report, or when the batch of a held line no longer
           runs; a held line stays after the mark when the command ends before.
-          Held lines have no time limit. The children end with the command, also
+          Held lines have no time limit: they come out with the line "idle:
+          <account>: ..." that the loop appends for a worker account with no unit
+          while another account runs one. The children end with the command, also
           at SIGTERM, SIGHUP or SIGINT. It also ends, with no line, when its
           parent process ends
   rollover
@@ -359,6 +361,22 @@ for the period, through the queue and with no change for the hourly tick. The
 orchestrator writes orch/waiting, one line with its time and the reason, when it
 waits on purpose; the loop reads only its modification time, because a time that a
 model writes into the line can be wrong. A missing file holds no wait.
+
+The loop also keeps an idle period for each worker account, an account of
+SPEC_ACCOUNT, IMPL_ACCOUNT or REV_ACCOUNT, so that one account with no work does not
+wait on a long unit in another. An account is busy at a poll when its lock names a
+unit by the test of the state unit, and idle else; its period starts at an idle poll
+and ends at a busy one, and its last end of a unit is the last poll at which it was
+busy, or the start of the loop. When the account has been idle at every poll of the
+last stall time while a lock of another account named a running unit, no account file
+of a running jig batch holds it (JIG_BATCH_DIR), and orch/waiting was not modified
+after its last end of a unit, the loop appends "idle: <account>: no unit since
+<HH:MM>; start the next step, or write why you wait in
+~/ws/reviews/<project>/orch/waiting", once for the period, through the queue and
+with no change for the hourly tick. A poll with no unit in another account starts the
+count of the stall time again, so the line comes at the earliest one stall time after
+a unit starts elsewhere; while no unit runs at all, the idle event above comes
+instead. events --next never holds this line.
 
 Files, under ~/ws/reviews/<project>/: orch/events.log (the event file), orch/supervisor.log,
 orch/loop.lock (the pid of the loop), orch/session-ids (the tmux session ID and the
@@ -884,19 +902,29 @@ def unit_running(conf, project, now):
     wait does: a unit that runs on after a long stop of the host is not taken for dead.
     A freeze file that is missing or does not parse adds nothing.
     """
+    return bool(busy_accounts(conf, project, now))
+
+
+def busy_accounts(conf, project, now):
+    """Return the accounts of the conf file whose lock names a unit that still runs, by
+    the test of unit_running."""
     names = orch_accounts(conf) + jig_units.accounts(conf)
-    for account in dict.fromkeys(names):
-        lock = worker.lock_path(project, account)
-        if not lock.is_file():
-            continue
-        start = jig_units._parse_start(jig_units._read_lock(lock).get("start"))
-        expected = jig_units.read_expected(lock)
-        if start is None or expected is None:
-            return True
-        frozen = jig_freeze.frozen_seconds(lock, start) or 0
-        if (now - start).total_seconds() < LOCK_FACTOR * expected * 60 + frozen:
-            return True
-    return False
+    return {account for account in dict.fromkeys(names)
+            if account_busy(project, account, now)}
+
+
+def account_busy(project, account, now):
+    """Say whether the lock of one account of the project names a unit that still runs,
+    by the age rule of unit_running."""
+    lock = worker.lock_path(project, account)
+    if not lock.is_file():
+        return False
+    start = jig_units._parse_start(jig_units._read_lock(lock).get("start"))
+    expected = jig_units.read_expected(lock)
+    if start is None or expected is None:
+        return True
+    frozen = jig_freeze.frozen_seconds(lock, start) or 0
+    return (now - start).total_seconds() < LOCK_FACTOR * expected * 60 + frozen
 
 
 def activity_state(unit, live, no_bar, screen):
@@ -1247,6 +1275,88 @@ class Idle:
         self.sent = True
         return (f"idle: no unit since {clock(self.last_unit, now)}; start the next step, "
                 f"or write why you wait in ~/ws/reviews/{self.project}/orch/{WAITING_FILE}")
+
+
+def batch_holds(project, account):
+    """Say whether a running jig batch holds the account: its account file there names
+    the pid of a running jig batch, which can still start a row in it.
+
+    jig batch removes the file once no row of the account can start or run. A file left
+    by a killed batch, or a reader of batch files that cannot be loaded, holds nothing,
+    so that the orchestrator is woken rather than left asleep.
+    """
+    path = pathlib.Path(os.environ.get("JIG_BATCH_DIR") or BATCH_DIR) / f"{project}-{account}"
+    if not path.exists():
+        return False
+    try:
+        batch = batching()
+    except Exception:
+        return False
+    return batch.running_batch(path) is not None
+
+
+class AccountIdle:
+    """The idle period of each worker account of the project, and the one line of each.
+
+    The idle event of the project comes only while no unit runs in any account. So an
+    account with no work beside a long unit in another account woke nobody: a project
+    whose implementer ran all night left its specwriter idle for eight hours, and the
+    held reports of its batch were never printed. The worker accounts are those of
+    SPEC_ACCOUNT, IMPL_ACCOUNT and REV_ACCOUNT; the orchestrator's own session has the
+    idle event of the project.
+
+    An account is busy at a poll when its lock names a unit that still runs, by the test
+    of unit_running. Its period opens at a poll at which it is idle and ends only at a
+    poll at which it is busy. The line comes once a period, when the account has been
+    idle at every poll of the last stall time while a unit ran in another account, no
+    running batch holds it, and the waiting file was not written after the last end of
+    a unit in it. A poll with no unit in another account starts the count again: else
+    the first start after a quiet time would give the line of every other account at
+    once, also while jig batch is about to start a row in one of them. Like the idle
+    event, it keeps all of this in memory only, so a restarted loop can give the line
+    of the same period once more, one stall time after its start at the earliest.
+    """
+
+    def __init__(self, project, stall_seconds, started):
+        self.project, self.stall_seconds, self.started = project, stall_seconds, started
+        # For each account: the last poll at which it was busy; the start of the loop
+        # when it has not been busy since.
+        self.last_unit = {}
+        # The accounts with an open period, each with whether its line went out.
+        self.sent = {}
+        # For each account: the first poll of the run of polls, up to now, at which it
+        # was idle while a unit ran in another account.
+        self.alone_since = {}
+
+    def step(self, accounts, busy, waiting, now):
+        """Return the lines of one activity poll, in the order of accounts.
+
+        accounts are the worker accounts; busy is the set of accounts of the conf file,
+        the orchestrator's among them, whose lock names a unit that still runs; waiting
+        is the path of the waiting file.
+        """
+        lines = []
+        for account in accounts:
+            if account in busy:
+                self.last_unit[account] = now
+                self.sent.pop(account, None)
+                self.alone_since.pop(account, None)
+                continue
+            self.sent.setdefault(account, False)
+            if not busy - {account}:
+                self.alone_since.pop(account, None)
+                continue
+            first = self.alone_since.setdefault(account, now)
+            if self.sent[account] or (now - first).total_seconds() < self.stall_seconds:
+                continue
+            last = self.last_unit.get(account, self.started)
+            if holds_wait(waiting, last) or batch_holds(self.project, account):
+                continue
+            self.sent[account] = True
+            lines.append(f"idle: {account}: no unit since {clock(last, now)}; start the "
+                         f"next step, or write why you wait in "
+                         f"~/ws/reviews/{self.project}/orch/{WAITING_FILE}")
+        return lines
 
 
 def waiting_line(path):
@@ -2488,8 +2598,9 @@ class Orch:
         self.stalls = Stalls(stall_override or seconds, activity)
         self.downs = LoopsDown(activity)
         self.freeze = Freeze(activity)
-        self.idle =Idle(self.project, stall_override or seconds,
-                         datetime.datetime.now().astimezone())
+        started = datetime.datetime.now().astimezone()
+        self.idle = Idle(self.project, stall_override or seconds, started)
+        self.account_idle = AccountIdle(self.project, stall_override or seconds, started)
         try:
             return self.supervise(poll)
         except Exception as error:
@@ -2645,7 +2756,7 @@ class Orch:
 
     def watch_activity(self, reading=None, screen=None):
         """Once an activity poll, write the activity file, look for stalls, for an idle
-        orchestrator and for a deaf session.
+        orchestrator, for idle worker accounts and for a deaf session.
 
         The state is unit while the lock of a unit holds, and else that of the last
         poll that read the session. A poll that did not read it never writes down: one
@@ -2657,16 +2768,21 @@ class Orch:
             return
         self.next_activity = moment + self.activity_poll
         now = datetime.datetime.now().astimezone()
-        unit = unit_running(self.conf, self.project, now)
-        state = "unit" if unit else self.read_state
+        busy = busy_accounts(self.conf, self.project, now)
+        state = "unit" if busy else self.read_state
         self.judge_others(now)
+        lines = []
         if state is not None:
             self.write_activity(state, now)
-            line = self.idle.step(state, self.state / WAITING_FILE, now)
-            if line:
-                # Through the queue, as a stall line, and no change for the hourly tick.
-                self.queue.append((line, QUIET))
-                self.log(f"queued: {line}")
+            lines.append(self.idle.step(state, self.state / WAITING_FILE, now))
+        # Each poll, also without a reading of the session: an account's period and
+        # its last end of a unit come from the locks alone.
+        lines += self.account_idle.step(jig_units.accounts(self.conf), busy,
+                                        self.state / WAITING_FILE, now)
+        for line in filter(None, lines):
+            # Through the queue, as a stall line, and no change for the hourly tick.
+            self.queue.append((line, QUIET))
+            self.log(f"queued: {line}")
         # After the activity file: the first write of a live state clears the record
         # of the last deliberate stop, and it must come before a jig orch stop that
         # follows a start at once can write its new record. The process scan and the

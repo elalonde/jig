@@ -24,7 +24,8 @@ import uuid
 from unittest import mock
 
 from tests.support import BUSY_DELAY, TempTestCase, run, wait_for
-from tests.test_jig_orch import ORCH, PROJECT, SESSION, OrchTestCase, load_orch
+from tests.test_jig_orch import (BATCH_DOUBLE, ORCH, PROJECT, SESSION, OrchTestCase,
+                                 load_orch)
 from tests.units_support import DIALOG_SCREEN
 
 orch = load_orch()
@@ -418,6 +419,210 @@ class TestIdle(TempTestCase):
     def test_last_end_of_a_unit_on_another_day_names_the_date(self):
         self.minute = 24 * 60
         self.assertEqual(self.polls("idle", 16), [self.event("2026-03-02 10:00")])
+
+
+class TestAccountIdle(TempTestCase):
+    """The idle line of each worker account, one activity poll a minute from 10:00, with
+    a stall time of 15 minutes and a loop that started at 10:00. The worker accounts are
+    a and b, the orchestrator account is o, and the session is idle at each poll; the
+    locks and account files are fixtures, read as the loop reads them."""
+
+    conf = {"ORCH_ACCOUNT": "o", "SPEC_ACCOUNT": "a", "IMPL_ACCOUNT": "b"}
+
+    def setUp(self):
+        super().setUp()
+        self.locks = self.tmp / "lock"
+        self.locks.mkdir()
+        self.batches = self.tmp / "batch"
+        self.batches.mkdir()
+        patcher = mock.patch.dict(os.environ, {"JIG_LOCK_DIR": str(self.locks),
+                                               "JIG_BATCH_DIR": str(self.batches)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.waiting = self.tmp / "waiting"
+        self.start_loop(0)
+
+    def start_loop(self, minute):
+        """Start the memory of a loop at this minute, as a new loop would."""
+        self.minute = minute
+        self.idle = orch.Idle(PROJECT, 15 * 60, at(minute))
+        self.accounts = orch.AccountIdle(PROJECT, 15 * 60, at(minute))
+
+    def polls(self, minutes=1):
+        """Run the given minutes of polls, the first at the current minute; return the
+        lines of the accounts and the idle events of the project that they sent."""
+        lines = []
+        for _ in range(minutes):
+            now = at(self.minute)
+            busy = orch.busy_accounts(self.conf, PROJECT, now)
+            lines += self.accounts.step(orch.jig_units.accounts(self.conf), busy,
+                                        self.waiting, now)
+            event = self.idle.step("unit" if busy else "idle", self.waiting, now)
+            if event:
+                lines.append(event)
+            self.minute += 1
+        return lines
+
+    def line(self, account, since):
+        return (f"idle: {account}: no unit since {since}; start the next step, or write "
+                f"why you wait in ~/ws/reviews/{PROJECT}/orch/waiting")
+
+    def lock(self, account, started=None, expected=None):
+        path = self.locks / f"{PROJECT}-{account}"
+        path.write_text(f"session={PROJECT}-impl-u1\n"
+                        f"start={orch.stamp(started or at(self.minute))}\n",
+                        encoding="utf-8")
+        if expected is not None:
+            path.with_name(f"{path.name}.expected").write_text(f"{expected}\n",
+                                                               encoding="utf-8")
+
+    def unlock(self, account):
+        (self.locks / f"{PROJECT}-{account}").unlink()
+
+    def touch(self, moment):
+        """Write the waiting file with this modification time, as touch -d does."""
+        self.waiting.write_text(f"{orch.stamp(moment)} waits on Eric: a yes\n",
+                                encoding="utf-8")
+        result = run(["touch", "-d", orch.stamp(moment), self.waiting])
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def account_file(self, account, pid):
+        (self.batches / f"{PROJECT}-{account}").write_text(f"{pid} rows.tsv\n",
+                                                           encoding="utf-8")
+
+    def process(self, command):
+        process = subprocess.Popen(command)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def test_an_idle_account_beside_a_unit_gives_one_line_after_the_stall_time(self):
+        # b runs a unit from 10:00 and a has none: nothing before 10:15, then the line
+        # of a with the start of the loop, and no second line in the same period. b is
+        # busy and o is no worker account, so neither gets a line; a unit runs, so the
+        # project has no idle event.
+        self.lock("b")
+        self.assertEqual(self.polls(15), [])
+        self.assertEqual(self.polls(), [self.line("a", "10:00")])
+        self.assertEqual(self.polls(60), [])
+
+    def test_a_waiting_file_newer_than_the_last_end_in_the_account_holds_the_line(self):
+        # a is busy at the polls of 10:00 and 10:01, its last end of a unit. A waiting
+        # file from 10:01:30 holds a wait for a; one from 10:00:30, before that end,
+        # does not, and the line comes one stall time after 10:02, the first poll at
+        # which a was idle.
+        for moment, lines in ((at(1) + datetime.timedelta(seconds=30), []),
+                              (at(0) + datetime.timedelta(seconds=30),
+                               [self.line("a", "10:01")])):
+            with self.subTest(waiting=orch.stamp(moment)):
+                self.start_loop(0)
+                self.lock("b")
+                self.lock("a")
+                self.assertEqual(self.polls(2), [])
+                self.unlock("a")
+                self.touch(moment)
+                self.assertEqual(self.polls(15), [])
+                self.assertEqual(self.polls(40), lines)
+                self.unlock("b")
+
+    def test_with_no_unit_in_any_account_only_the_idle_event_of_the_project_comes(self):
+        self.assertEqual(self.polls(60), [
+            f"idle: no unit since 10:00; start the next step, or write why you wait "
+            f"in ~/ws/reviews/{PROJECT}/orch/waiting"])
+
+    def test_a_unit_in_the_account_ends_its_period_and_the_next_line_names_its_end(self):
+        # After the line of a at 10:15, a runs a unit from 10:16 to its last poll at
+        # 10:19. The next period starts at 10:20 and gives its line at 10:35 with the
+        # new last end. A unit of a at 10:36 starts a period at 10:37, and a unit of a
+        # that starts before its stall time, at 10:45, gives no line in that period.
+        self.lock("b")
+        self.assertEqual(self.polls(16), [self.line("a", "10:00")])
+        self.lock("a")
+        self.assertEqual(self.polls(4), [])
+        self.unlock("a")
+        self.assertEqual(self.polls(15), [])
+        self.assertEqual(self.polls(), [self.line("a", "10:19")])
+        self.assertEqual(self.minute, 36)
+        self.lock("a")
+        self.assertEqual(self.polls(), [])
+        self.unlock("a")
+        self.assertEqual(self.polls(8), [])
+        self.lock("a")
+        self.assertEqual(self.polls(60), [])
+
+    def test_a_lock_of_the_account_past_its_age_does_not_make_it_busy(self):
+        # The lock of a is 200 minutes old with 30 expected, past 3 times that, so it
+        # is the lock of a dead unit.
+        self.lock("b")
+        self.lock("a", started=at(-200), expected=30)
+        self.assertEqual(self.polls(15), [])
+        self.assertEqual(self.polls(), [self.line("a", "10:00")])
+
+    def test_a_restarted_loop_gives_the_line_once_more_a_stall_time_after_its_start(self):
+        self.lock("b")
+        self.assertEqual(self.polls(16), [self.line("a", "10:00")])
+        self.start_loop(20)
+        self.assertEqual(self.polls(15), [])
+        self.assertEqual(self.polls(), [self.line("a", "10:20")])
+
+    def test_a_unit_that_starts_in_another_account_starts_the_count_of_the_stall_time(self):
+        # No unit from 10:00 to 10:15 gives the idle event of the project at 10:15.
+        # b starts at 10:16: the line of a comes one stall time after that poll, at
+        # 10:31, and not at once, still with the start of the loop as its last end.
+        self.assertEqual(len(self.polls(16)), 1)
+        self.lock("b")
+        self.assertEqual(self.polls(15), [])
+        self.assertEqual(self.polls(), [self.line("a", "10:00")])
+
+    def test_an_account_file_of_a_running_batch_holds_back_the_line(self):
+        # The account file of a names a running fake jig batch: no line in two stall
+        # times. Once the batch removes the file, the line comes at the next poll. A
+        # file whose pid is another process holds back nothing.
+        script = self.tmp / "bin" / "jig-batch"
+        script.parent.mkdir(exist_ok=True)
+        script.write_text(BATCH_DOUBLE, encoding="utf-8")
+        script.chmod(0o755)
+        self.account_file("a", self.process([str(script)]).pid)
+        self.lock("b")
+        self.assertEqual(self.polls(30), [])
+        (self.batches / f"{PROJECT}-a").unlink()
+        self.assertEqual(self.polls(), [self.line("a", "10:00")])
+        self.start_loop(0)
+        self.account_file("a", self.process(["sleep", "600"]).pid)
+        self.assertEqual(self.polls(15), [])
+        self.assertEqual(self.polls(), [self.line("a", "10:00")])
+
+
+class TestAccountIdleInTheLoop(OrchTestCase):
+    """One activity poll of an in-process loop, with the worker accounts a and b."""
+
+    def test_a_busy_session_does_not_hold_back_the_line_of_an_account(self):
+        # The session shows a running turn at the poll, and b runs a unit: with a stall
+        # time of 0, the poll queues the line of a, the idle account, and nothing else.
+        conf = self.home / ".config" / "jig" / f"{PROJECT}.conf"
+        text = re.sub(r"(?m)^(SPEC|IMPL|REV)_ACCOUNT=.*\n", "",
+                      conf.read_text(encoding="utf-8"))
+        conf.write_text(text + "SPEC_ACCOUNT=a\nIMPL_ACCOUNT=b\n", encoding="utf-8")
+        locks = self.tmp / "lock"
+        locks.mkdir()
+        (locks / f"{PROJECT}-b").write_text(
+            f"session={PROJECT}-impl-u1\nstart={orch.now_text()}\n", encoding="utf-8")
+        (self.reviews / "orch").mkdir()
+        with mock.patch.dict(os.environ, self.base_env(), clear=True):
+            loop = orch.Orch(PROJECT)
+            loop.queue, loop.read_state = [], "busy"
+            loop.activity_poll, loop.next_activity = POLL, 0
+            started = datetime.datetime.now().astimezone()
+            loop.idle = orch.Idle(PROJECT, 0, started)
+            loop.account_idle = orch.AccountIdle(PROJECT, 0, started)
+            # The parts of the poll that this test does not look at are left out.
+            with mock.patch.object(loop, "watch_watcher"), \
+                    mock.patch.object(loop, "judge_others"), \
+                    mock.patch.object(loop, "write_activity"):
+                loop.watch_activity()
+        self.assertEqual([line for line, _ in loop.queue], [
+            f"idle: a: no unit since {orch.clock(started, started)}; start the next "
+            f"step, or write why you wait in ~/ws/reviews/{PROJECT}/orch/waiting"])
 
 
 class TestStallTime(TempTestCase):
@@ -834,6 +1039,33 @@ class TestLoopStall(LoopWaitsCase):
         self.assertEqual(self.log().count("ORCH_STALL_MINUTES='soon' is not a whole number"), 1)
         print(f"\nstall line {stalled:.1f} s after the start, stall time {self.stall} s",
               file=sys.stderr)
+
+
+class TestLoopAccountIdle(LoopWaitsCase):
+    def test_the_line_of_an_idle_account_reaches_the_event_file_after_the_stall_time(self):
+        # The worker accounts are a and b, and b runs a unit from before the start. The
+        # running loop appends one line for a, not before the stall time, and none for
+        # b; the session stays idle, but a unit runs, so no idle event of the project.
+        conf = self.home / ".config" / "jig" / f"{PROJECT}.conf"
+        text = re.sub(r"(?m)^(SPEC|IMPL|REV)_ACCOUNT=.*\n", "",
+                      conf.read_text(encoding="utf-8"))
+        conf.write_text(text + "SPEC_ACCOUNT=a\nIMPL_ACCOUNT=b\n", encoding="utf-8")
+        locks = self.tmp / "lock"
+        locks.mkdir()
+        (locks / f"{PROJECT}-b").write_text(
+            f"session={PROJECT}-impl-u1\nstart={orch.now_text()}\n", encoding="utf-8")
+        began = time.monotonic()
+        self.start()
+        self.until(lambda: any(line.startswith("idle: ") for line in self.events()),
+                   what="the idle line of a")
+        waited = time.monotonic() - began
+        self.assertGreaterEqual(waited, float(self.stall))
+        time.sleep(2 * float(self.activity))
+        idle = [line for line in self.events() if line.startswith("idle: ")]
+        self.assertEqual(len(idle), 1, idle)
+        self.assertRegex(idle[0], rf"^idle: a: no unit since \d\d:\d\d; start the next "
+                                  rf"step, or write why you wait in "
+                                  rf"~/ws/reviews/{PROJECT}/orch/waiting$")
 
 
 FIXTURE = [sys.executable, "-c",

@@ -165,9 +165,11 @@ class OrchTestCase(TempTestCase):
         return self.clone / "impl" / "orch" / "ORCHESTRATOR.md"
 
     def base_env(self):
-        # The loop reads the lock directory for its activity file: never the host's.
+        # The loop reads the lock directory for its activity file, and the account files
+        # of running batches for the idle line of an account: never the host's.
         env = self.env(PATH=f"{self.bin_dir}:{os.environ['PATH']}", JIG_SRV=str(self.srv),
                        JIG_LOCK_DIR=str(self.tmp / "lock"),
+                       JIG_BATCH_DIR=str(self.tmp / "batch"),
                        JIG_ORCH_POLL=getattr(self, "loop_poll", POLL),
                        JIG_ORCH_REPORT_POLL=getattr(self, "report_poll", REPORT_POLL),
                        JIG_ORCH_HOURLY=getattr(self, "hourly", "3600"),
@@ -2493,6 +2495,29 @@ class TestNextEvent(TempTestCase):
         self.assertIn("Held lines have no time limit", usage.stderr)
         for word in ("JIG_HOLD_MINUTES", "events.held", "minutes (30"):
             self.assertNotIn(word, usage.stderr)
+
+    def test_the_idle_line_of_an_account_ends_the_watcher_with_the_held_lines(self):
+        # The report of u1 is held; the idle line of the account b then ends the run at
+        # once, both lines come out in the order of the file, and the mark is after
+        # both. The same holds when the batch has freed a, the account of u1, and only
+        # the file of b is left.
+        idle = (f"idle: b: no unit since 23:49; start the next step, or write why you "
+                f"wait in ~/ws/reviews/{PROJECT}/orch/waiting")
+        self.run_batch("u1", "u2", "u3")
+        self.append("start s1")
+        for case in ("both account files", "a freed"):
+            with self.subTest(case=case):
+                if case == "a freed":
+                    self.account_file("a").unlink()
+                    idle = idle.replace("idle: b:", "idle: a:")
+                watcher = self.start()
+                self.append("hourly update", "report: u1 OK")
+                before = len(self.path.read_text(encoding="utf-8").splitlines())
+                self.mark_is(f"{before - 1}\n")
+                self.assert_still_waiting(watcher)
+                self.append(idle)
+                self.assertEqual(self.finished(watcher), ["report: u1 OK", idle])
+                self.assertEqual(self.mark.read_text(encoding="utf-8"), f"{before + 1}\n")
 
 
 class TestWatcherOfAnEndedSession(OrchTestCase):
