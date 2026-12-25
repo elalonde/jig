@@ -308,7 +308,10 @@ Held report lines. The watcher holds a line `report: <ID> OK` (or
 `OK: <note>`) of a row of a running `jig batch`: such a report needs no step
 from you, because `jig batch` starts the next row itself. The watcher prints
 the held lines with the next line that it does not hold, or when the batch of
-a held line no longer runs. A held line stays after the mark, so a watcher
+a held line no longer runs. From jig 0.10.26 it also prints them when the
+batch has freed the account of a held row, and once the first held line has
+been held for `JIG_HOLD_MINUTES` minutes (30 by default), also across a new
+start of the watcher. A held line stays after the mark, so a watcher
 that ends early loses none. A report of a unit that no running batch names
 wakes you at once. At a wake, read each report of the held lines that it
 printed, not only the newest, and commit `impl/orch/` once for them. While
@@ -328,7 +331,19 @@ can run at the same time; two rows of one account never do.
   roles. For example, an implementer task that reads new vectors depends on
   the spec task that makes them.
 - A second batch runs only in accounts that no running batch uses. `jig batch`
-  refuses a second batch with a row in such an account.
+  refuses a second batch with a row in such an account. From jig 0.10.26,
+  `jig batch` gives up an account as soon as no row of that account can still
+  start or run, and appends `batch: <batch file> free: <account>` to the event
+  file; a second batch can then use that account.
+- Every `events --next <ID>` gets minutes, in the form `<ID>:<minutes>`, at
+  each start of the watcher, for each running unit, and no ID of a unit that
+  has ended. The minutes of a unit are the value that you gave last for that
+  unit, else the minutes of its row or its prompt; never give a lower value
+  than the one in force unless you mean to lower it.
+- Before each wait, give every idle account work, or write in the waiting
+  file why it stays idle.
+- At each wake, a gap of more than an hour since the last wake while a batch
+  runs is a fault: read why, and tell Eric.
 - At a stop while rows run, `jig batch` starts no new row, lets each running
   row go on to its report, and prints
   `batch: <batch file> stopping: <the stop line>; waits for <ID> [<ID> ...]`.
@@ -426,12 +441,13 @@ each move of `BRANCH` stays an owner block that Eric runs.
   `<unit ID>:<minutes>`, that wait first writes the new expected duration of
   the unit. Run no separate `jig wait` in the background. To give the
   watcher a new unit ID or new minutes while it runs, end the running
-  watcher and start it again with the new arguments. Give the minutes of a
-  unit in one start of the watcher only, not in each restart after it:
-  `jig wait` refuses `--expected` for a unit with no lock, also when the
-  report of that unit is on origin, so a watcher that starts again with
-  `<unit ID>:<minutes>` after the end of that unit exits at once with that
-  refusal. Never run two watchers at once, because they share one mark.
+  watcher and start it again with the new arguments. Give the minutes of
+  each running unit at each start of the watcher, the value that you gave
+  last for that unit (Running a batch), and leave out the ID of each unit
+  that has ended: `jig wait` refuses `--expected` for a unit with no lock,
+  also when the report of that unit is on origin, so a watcher that starts
+  with `<unit ID>:<minutes>` after the end of that unit exits at once with
+  that refusal. Never run two watchers at once, because they share one mark.
   The supervisor types only the wake line into this
   session: it appends each event as one line to the event file,
   `~/ws/reviews/@PROJECT@/orch/events.log` (the `inbox:` and `readback:`
