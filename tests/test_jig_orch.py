@@ -2104,9 +2104,8 @@ class TestNextEvent(TempTestCase):
         # The account files of running batches, so that no test reads those of the host.
         self.batches = self.tmp / "batches"
         self.batches.mkdir()
-        self.held = self.path.with_name("events.held")
-        # The prompts of the fixture rows: u1 and u2 run in the account a, u3 in b. The
-        # watcher reads the account of a row from the first line of its prompt.
+        # The prompts of the fixture rows: u1 and u2 run in the account a, u3 in b, as
+        # jig batch reads the account of a row from the first line of its prompt.
         prompts = self.home / "ws" / "prompts" / PROJECT
         prompts.mkdir(parents=True)
         for unit, account in (("u1", "a"), ("u2", "a"), ("u3", "b")):
@@ -2363,12 +2362,6 @@ class TestNextEvent(TempTestCase):
     def account_file(self, account):
         return self.batches / f"{PROJECT}-{account}"
 
-    def holds(self, watcher):
-        """Wait until the watcher has written the hold file, which it does once it
-        holds a line, and check that it still runs."""
-        self.until(self.held.exists, "the hold file")
-        self.assertIsNone(watcher.poll(), "the watcher ended")
-
     def test_an_ok_report_of_a_batch_row_is_held_until_a_report_that_is_not_ok(self):
         # The OK report of a row needs no step, so the watcher runs on with the mark
         # before it; the clock tick before it moves the mark once the watcher has read
@@ -2477,199 +2470,29 @@ class TestNextEvent(TempTestCase):
                           "expected minutes"])
         self.assertEqual(self.mark.read_text(encoding="utf-8"), "3\n")
 
-    def write_held(self, number, seconds_ago):
-        """Write a hold file that names a line, with a start that many seconds ago."""
-        moment = datetime.datetime.now().astimezone() - datetime.timedelta(
-            seconds=seconds_ago)
-        self.held.write_text(f"{number} {moment.isoformat(timespec='seconds')}\n",
-                             encoding="utf-8")
-
-    def held_since(self):
-        """Return the line number and the start that the hold file names, or None while
-        it holds something else."""
-        try:
-            number, moment = self.held.read_text(encoding="utf-8").split()
-            return int(number), datetime.datetime.fromisoformat(moment)
-        except ValueError:
-            return None
-
-    def test_a_held_line_ends_the_watcher_once_it_has_been_held_for_the_bound(self):
-        # With a bound of 2 s, the OK report is held and a clock tick after it changes
-        # nothing; after 2 s the watcher prints the report alone, moves the mark past
-        # the tick too, and removes the hold file.
-        self.run_batch("u1", "u2")
-        self.append("start s1")
-        watcher = self.start(JIG_ORCH_HOLD_SECONDS="2")
-        appended = time.monotonic()
-        self.append("report: u1 OK")
-        self.holds(watcher)
-        self.append("hourly update")
-        self.assertEqual(self.finished(watcher), ["report: u1 OK"])
-        self.assertGreaterEqual(time.monotonic() - appended, 2.0)
-        self.assertEqual(self.mark.read_text(encoding="utf-8"), "3\n")
-        self.assertFalse(self.held.exists())
-
-    def test_a_bad_hold_minutes_value_is_named_on_stderr_and_the_line_stays_held(self):
-        # Neither 0 nor a word is a number of minutes: the watcher says so and keeps
-        # the default of 30 minutes, so the report is still held after three checks.
-        self.run_batch("u1")
-        self.append("start s1", "report: u1 OK")
-        for value in ("0", "x"):
-            with self.subTest(value=value):
-                watcher = self.start(JIG_HOLD_MINUTES=value)
-                self.holds(watcher)
-                time.sleep(3.5)
-                self.assertIsNone(watcher.poll(), "the watcher ended")
-                watcher.terminate()
-                self.assertEqual(watcher.wait(timeout=LIMIT), 0)
-                self.assertEqual(watcher.stdout.read(), b"")
-                error = watcher.stderr.read().decode()
-                self.assertIn(f"JIG_HOLD_MINUTES is '{value}'", error)
-                self.assertIn("uses 30 minutes", error)
-
-    def test_a_new_run_takes_the_start_of_the_hold_from_the_run_before(self):
-        # The first run holds the report for 2 s of a bound of 4 s and is ended. The
-        # hold file still names the report line with the time of the first hold, so the
-        # next run ends about 2 s after its own start, well before 4 s.
-        self.run_batch("u1")
-        self.append("start s1")
-        self.mark.write_text("1\n", encoding="utf-8")
-        watcher = self.start(JIG_ORCH_HOLD_SECONDS="4")
-        self.append("report: u1 OK")
-        self.holds(watcher)
-        first = self.held.read_text(encoding="utf-8")
-        time.sleep(2)
-        watcher.terminate()
-        self.assertEqual(self.finished(watcher), [])
-        self.assertEqual(self.mark.read_text(encoding="utf-8"), "1\n")
-        self.assertEqual(self.held.read_text(encoding="utf-8"), first)
-        self.assertEqual(self.held_since()[0], 2)
-        started = time.monotonic()
-        again = self.start(JIG_ORCH_HOLD_SECONDS="4")
-        self.assertEqual(self.finished(again), ["report: u1 OK"])
-        self.assertLess(time.monotonic() - started, 3.5)
-
-    def test_a_hold_file_older_than_the_bound_ends_the_first_check(self):
-        # The hold file names the first held line with a start 10 s ago, and the bound
-        # is 5 s: the run prints the line at once instead of holding it.
-        self.run_batch("u1")
-        self.append("start s1", "report: u1 OK")
-        self.mark.write_text("1\n", encoding="utf-8")
-        self.write_held(2, 10)
-        started = time.monotonic()
-        self.assertEqual(self.finished(self.start(JIG_ORCH_HOLD_SECONDS="5")),
-                         ["report: u1 OK"])
-        self.assertLess(time.monotonic() - started, 5)
-        self.assertFalse(self.held.exists())
-
-    def test_a_hold_file_that_does_not_name_the_first_held_line_is_written_anew(self):
-        # Two OK reports are held after the mark. A hold file that does not parse,
-        # one with a start in the future, one that names the line at the mark, and one
-        # that names the second held line each give no start: with each, the run
-        # writes the first held line with its own time, and goes on holding although
-        # the old times are past the bound of 5 s.
-        self.run_batch("u1", "u2")
-        self.append("start s1", "report: u1 OK", "report: u2 OK")
-        self.mark.write_text("1\n", encoding="utf-8")
-        cases = (("does not parse", lambda: self.held.write_text("2 soon\n",
-                                                                 encoding="utf-8")),
-                 ("in the future", lambda: self.write_held(2, -3600)),
-                 ("at the mark", lambda: self.write_held(1, 10)),
-                 ("the second held line", lambda: self.write_held(3, 10)))
-        for case, setup in cases:
-            with self.subTest(case=case):
-                setup()
-                before = datetime.datetime.now().astimezone().replace(microsecond=0)
-                watcher = self.start(JIG_ORCH_HOLD_SECONDS="5")
-                def written_anew():
-                    # The time of the run lies between its start and now, which no
-                    # fixture time does, the one in the future included.
-                    found = self.held_since()
-                    now = datetime.datetime.now().astimezone()
-                    return found is not None and found[0] == 2 and before <= found[1] <= now
-
-                self.until(written_anew, "the new hold file")
-                self.assert_still_waiting(watcher)
-                watcher.terminate()
-                self.assertEqual(self.finished(watcher), [])
-
-    def test_a_hold_file_that_names_a_line_that_is_not_held_ends_the_watcher(self):
-        # The hold file names the report of u9, which is no row of the batch: that
-        # line ends the run at once, and the hold file is gone with the mark past it.
-        self.run_batch("u1")
-        self.append("start s1", "report: u9 OK")
-        self.mark.write_text("1\n", encoding="utf-8")
-        self.write_held(2, 0)
-        self.assertEqual(self.finished(self.start()), ["report: u9 OK"])
-        self.assertEqual(self.mark.read_text(encoding="utf-8"), "2\n")
-        self.assertFalse(self.held.exists())
-
-    def test_the_removal_of_the_account_file_of_a_held_row_ends_the_watcher(self):
-        # u1 runs in the account a. Once the batch frees a and removes its file, the
-        # report of u1 is printed: the orchestrator has an account to give work.
+    def test_a_held_line_has_no_time_limit_and_outlives_a_freed_account(self):
+        # The OK report of u1 is held through ten checks of held lines, and the batch
+        # then frees the account a by removing its file while it runs on in b: the
+        # report stays held, because only a line that is not held, the end of the
+        # batch or the end of a wait lets it out. The usage text names no time limit
+        # of the kind that held lines once had.
         self.run_batch("u1", "u2", "u3")
         self.append("start s1")
         watcher = self.start()
-        self.append("report: u1 OK")
-        self.holds(watcher)
-        self.account_file("a").unlink()
-        self.assertEqual(self.finished(watcher), ["report: u1 OK"])
-        self.assertEqual(self.mark.read_text(encoding="utf-8"), "2\n")
-
-    def test_the_removal_of_another_account_file_keeps_the_line_held(self):
-        # u3 runs in the account b, so the removal of the file of a says nothing about
-        # it: the report stays held until a line that is not held comes.
-        self.run_batch("u1", "u2", "u3")
-        self.append("start s1")
-        watcher = self.start()
-        self.append("report: u3 OK")
-        self.holds(watcher)
+        self.append("hourly update", "report: u1 OK")
+        self.mark_is("2\n")
+        time.sleep(10 * 1.0 + QUIET)
+        self.assertIsNone(watcher.poll(), "the watcher ended")
         self.account_file("a").unlink()
         time.sleep(2 * 1.0 + QUIET)
         self.assertIsNone(watcher.poll(), "the watcher ended")
         self.append("inbox: one")
-        self.assertEqual(self.finished(watcher), ["report: u3 OK", "inbox: one"])
-
-    def test_an_account_file_of_a_second_batch_ends_the_watcher(self):
-        # A second batch has taken the account a: the file names its pid, not the pid
-        # of the batch of u1, so the batch of u1 no longer holds a.
-        self.run_batch("u1", "u2", "u3")
-        self.append("start s1")
-        watcher = self.start()
-        self.append("report: u1 OK")
-        self.holds(watcher)
-        folder = self.tmp / "second-run"
-        folder.mkdir()
-        second = self.fake_batch(folder)
-        self.account_file("a").write_text(f"{second.pid} second.tsv\n", encoding="utf-8")
-        self.assertEqual(self.finished(watcher), ["report: u1 OK"])
-
-    def test_a_report_of_a_row_whose_account_file_is_gone_ends_the_watcher_at_once(self):
-        # The batch freed the account a before the report of u1 came: nothing holds it.
-        self.run_batch("u1", "u2", "u3")
-        self.account_file("a").unlink()
-        self.append("start s1", "report: u1 OK")
-        self.assertEqual(self.finished(self.start()), ["report: u1 OK"])
-        self.assertFalse(self.held.exists())
-
-    def test_a_free_line_of_the_batch_ends_the_watcher_with_the_held_line(self):
-        # Both account files are still there; the line that says that a is free ends
-        # the hold of the report of u3 at once, and both lines come out in order.
-        self.run_batch("u1", "u2", "u3")
-        self.append("start s1")
-        watcher = self.start()
-        self.append("report: u3 OK")
-        self.holds(watcher)
-        self.append("batch: rows.tsv free: a")
-        self.assertEqual(self.finished(watcher), ["report: u3 OK", "batch: rows.tsv free: a"])
-        self.assertEqual(self.mark.read_text(encoding="utf-8"), "3\n")
-        self.assertFalse(self.held.exists())
-
-    def test_the_usage_text_names_the_bound_of_held_lines(self):
-        result = run([ORCH, PROJECT, "events", "--next", "not an ID"], env=self.env())
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("JIG_HOLD_MINUTES", result.stderr)
-        self.assertIn("30 by", result.stderr)
+        self.assertEqual(self.finished(watcher), ["report: u1 OK", "inbox: one"])
+        usage = run([ORCH, PROJECT, "events", "--next", "not an ID"], env=self.env())
+        self.assertEqual(usage.returncode, 2)
+        self.assertIn("Held lines have no time limit", usage.stderr)
+        for word in ("JIG_HOLD_MINUTES", "events.held", "minutes (30"):
+            self.assertNotIn(word, usage.stderr)
 
 
 class TestWatcherOfAnEndedSession(OrchTestCase):

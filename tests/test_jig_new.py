@@ -862,10 +862,10 @@ class JigNewTest(JigNewCase):
                      "Before each wait, give every idle account work, or write in the "
                      "waiting file why it stays idle.",
                      "At each wake, a gap of more than an hour since the last wake while a "
-                     "batch runs is a fault: read why, and tell Eric.",
-                     "`batch: <batch file> free: <account>`",
-                     "`JIG_HOLD_MINUTES` minutes (30 by default)"):
+                     "batch runs is a fault: read why, and tell Eric."):
             self.assertIn(rule, part)
+        for withdrawn in ("free: <account>", "JIG_HOLD_MINUTES"):
+            self.assertNotIn(withdrawn, part)
         whole = " ".join(self.made_text("impl/orch/ORCHESTRATOR.md").split())
         self.assertNotIn("one start of the watcher only", whole)
         self.assertNotIn("in one start only", whole)

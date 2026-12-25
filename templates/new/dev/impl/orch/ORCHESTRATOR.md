@@ -308,10 +308,7 @@ Held report lines. The watcher holds a line `report: <ID> OK` (or
 `OK: <note>`) of a row of a running `jig batch`: such a report needs no step
 from you, because `jig batch` starts the next row itself. The watcher prints
 the held lines with the next line that it does not hold, or when the batch of
-a held line no longer runs. From jig 0.10.26 it also prints them when the
-batch has freed the account of a held row, and once the first held line has
-been held for `JIG_HOLD_MINUTES` minutes (30 by default), also across a new
-start of the watcher. A held line stays after the mark, so a watcher
+a held line no longer runs. A held line stays after the mark, so a watcher
 that ends early loses none. A report of a unit that no running batch names
 wakes you at once. At a wake, read each report of the held lines that it
 printed, not only the newest, and commit `impl/orch/` once for them. While
@@ -333,8 +330,8 @@ can run at the same time; two rows of one account never do.
 - A second batch runs only in accounts that no running batch uses. `jig batch`
   refuses a second batch with a row in such an account. From jig 0.10.26,
   `jig batch` gives up an account as soon as no row of that account can still
-  start or run, and appends `batch: <batch file> free: <account>` to the event
-  file; a second batch can then use that account.
+  start or run, with no line in the event file; a second batch can then use
+  that account.
 - Every `events --next <ID>` gets minutes, in the form `<ID>:<minutes>`, at
   each start of the watcher, for each running unit, and no ID of a unit that
   has ended. The minutes of a unit are the value that you gave last for that

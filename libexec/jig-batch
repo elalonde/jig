@@ -110,9 +110,10 @@ for the last time or after a stop, or a status that stops the batch, and a row t
 will not start because a row it depends on did not end OK or because the batch is
 stopping, hold nothing. The file is removed only while its first line is still this
 batch's own; from then on the batch writes nothing for that account and leaves alone a
-file that a second batch makes for it. After each such removal the batch appends
-"batch: <batch file> free: <account>" to the event file below. At the end of the batch,
-when no row runs, the files left go with the exit, with no such line.
+file that a second batch makes for it. The removal writes no line to the event file:
+the loop of jig orch reads the locks and these files, and wakes the orchestrator for
+an account that has no unit while no running batch holds it. At the end of the batch,
+when no row runs, the files left go with the exit.
 
 jig start, jig wait, jig report and jig close run from the directory this file is in,
 so a batch never mixes in tools of the installed version. Each start, report, close,
@@ -127,10 +128,8 @@ A tab or a newline in a field becomes a space. It writes no line at its start or
 row, because the supervisor announces each report, with one exception: a row that
 reports STOPPED gives "batch: <batch file> restart: <ID> reported STOPPED; start <k> of
 3" before each start again, and "batch: <batch file> not OK: <ID> reported STOPPED 3
-times; its dependents are blocked" after the third; and a free account gives "batch:
-<batch file> free: <account>", because the watcher may already have printed the last
-report of that account and has nothing else to wake the orchestrator for it. They are
-printed on stdout too. When the directory is missing or
+times; its dependents are blocked" after the third. They are printed on stdout too.
+When the directory is missing or
 the write fails, a line on stderr says so and the exit code stays. The exit codes:
 
   0  every row reported OK or was skipped
@@ -886,17 +885,17 @@ class Batch:
                 self.free(account)
 
     def free(self, account):
-        """Remove the account file and hold it no more; tell the orchestrator."""
+        """Remove the account file and hold it no more.
+
+        No event line: the loop of jig orch sees the file gone and, once the account
+        has had no unit for the stall time, wakes the orchestrator for it.
+        """
         path = self.claimed.pop(account)
         try:
-            if not path.read_text(encoding="utf-8").startswith(self.first_line):
-                return
-            path.unlink()
+            if path.read_text(encoding="utf-8").startswith(self.first_line):
+                path.unlink()
         except OSError:
-            return
-        # The line comes after the removal, so that a second batch that the
-        # orchestrator starts at this wake finds the account free.
-        self.event(f"free: {account}")
+            pass
 
     def release_accounts(self):
         """Remove the account files that this batch made and still holds."""
