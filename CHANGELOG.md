@@ -65,6 +65,15 @@ now says: before each wait, and at each line `idle: <account>: ...`, give
 each idle account work, or write in the waiting file why it stays idle. An
 account that a running batch holds needs neither.
 
+The test `test_a_batch_that_ends_before_the_row_starts_ends_the_watcher`
+of `tests/test_jig_orch.py` is skipped in this release. It failed once in
+the `make check` of the clean-clone proof of the release, and passed on
+the same code in the other runs. Its second half stops the watcher with
+SIGSTOP, and the signal can land after the watcher found the batch still
+running and before it read the event file, so the end line of the batch
+then ends the watcher alone. The watcher does the same when a real batch
+writes its end line before it exits.
+
 Files and formats: the event file `~/ws/reviews/<project>/orch/events.log`
 has a new line, `idle: <account>: no unit since <HH:MM>; start the next
 step, or write why you wait in ~/ws/reviews/<project>/orch/waiting`.
