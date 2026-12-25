@@ -81,7 +81,13 @@ lets a release pass with CI not green, and it covers the row too.
     failed; prepare pushes it. So a stop after the push, or a refused push, needs no
     change before the rerun, and the line gets no second release commit. A rerun
     whose entry or bumped files give another tree makes a second commit "Release
-    <X.Y.Z>" on top of the first. Only the entry file and the files that make
+    <X.Y.Z>" on top of the first. A rerun after fix commits on top of the earlier
+    release commit finds the entry and the version in the tree already while HEAD is
+    a fix: it makes the release commit again as an empty commit, pushes it, and says
+    "jig release: the entry and the version are already in the tree; release commit
+    <hash> made again as an empty commit". The earlier release commit stays in the
+    line below the fixes, and the tag goes on the new one. Only the entry file and the
+    files that make
     version-bump writes decide this: a commit that reaches the -dev repo between two
     runs, such as a unit report, does not.
   CI green on that commit: tools/ci-green --wait, with the seconds from
@@ -1280,13 +1286,19 @@ class Prepare:
             self.make(self.product, "version-bump", f"VERSION={self.version}")
             git_out(self.product, "add", "-A")
             # An earlier run of this version made the same commit already: a second
-            # one would put two release commits on the line, and an empty commit
-            # fails, so the rerun goes on with HEAD.
-            reused = not git_out(self.product, "status", "--porcelain") and \
+            # one would put two release commits on the line, so the rerun goes on with
+            # HEAD. When fix commits came on top of that earlier release commit, the
+            # tree holds the entry and the version already but HEAD is a fix: the
+            # release commit is made again, empty, so that the tag and every later
+            # step get a commit named Release <X.Y.Z>; the earlier one stays below
+            # the fixes, as no commit is rewritten.
+            unchanged = not git_out(self.product, "status", "--porcelain")
+            reused = unchanged and \
                 git_out(self.product, "log", "-1", "--format=%s", "HEAD") == subject
+            again = unchanged and not reused
             if not reused:
-                git_out(self.product, "commit", "-q", "-m",
-                        f"{subject}\n\n{self.trailer}\n")
+                git_out(self.product, "commit", "-q", *(["--allow-empty"] if again else []),
+                        "-m", f"{subject}\n\n{self.trailer}\n")
         except (StepFailed, Interrupted):
             # The clone was clean before, so this removes only what prepare wrote. A
             # signal gets the same, so that a rerun does not find a dirty clone.
@@ -1297,6 +1309,9 @@ class Prepare:
         if reused:
             print(f"jig release: the entry and the version are already in {self.commit}, "
                   f"which this run reuses", flush=True)
+        elif again:
+            print(f"jig release: the entry and the version are already in the tree; "
+                  f"release commit {self.commit} made again as an empty commit", flush=True)
         if self.commit == line_head:
             print(f"jig release: release commit {self.commit} is on origin already",
                   flush=True)

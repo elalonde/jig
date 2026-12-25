@@ -469,6 +469,7 @@ class PrepareRerunTest(ReleaseCase):
         result = self.prepare()
         self.assertEqual(result[0], 0, result)
         self.assertIn("which this run reuses", result[1])
+        self.assertNotIn("made again as an empty commit", result[1])
         self.assertEqual(self.origin_head(), pushed)
         self.assertEqual(len(self.release_subjects()), 1)
         self.assertTrue((self.staging / "SHA256SUMS").exists())
@@ -514,6 +515,58 @@ class PrepareRerunTest(ReleaseCase):
         self.entry.write_text(ENTRY.replace("a new command", "two new commands"),
                               encoding="utf-8")
         self.assert_failed_at(self.prepare(), release.STEPS[5], "the row recompute")
+        self.assertEqual(len(self.release_subjects()), 2)
+
+    def push_fix(self):
+        """Push a fix commit on top of the line, as a unit does after a failed row."""
+        (self.product / "fix.txt").write_text("a fix\n", encoding="utf-8")
+        self.commit(self.product, f"Fix a fault that a row found\n\n{TRAILER}")
+        self.git("-C", self.product, "push", "-q", "origin", LINE)
+        return self.origin_head()
+
+    def test_a_rerun_after_a_fix_commit_makes_the_release_commit_again_empty(self):
+        # The first run pushes Release <X.Y.Z> and stops at a row; a fix commit is
+        # pushed on top of it. The rerun with the same entry finds the entry and the
+        # version in the tree already: it makes a second, empty release commit with the
+        # trailer and the tree of the fix, pushes it, says so, and passes on it. The
+        # line holds the first release commit, the fix and the second one, in order.
+        copy = self.srv / "checks" / PROJECT / "recompute.exit"
+        copy.unlink()
+        self.assert_failed_at(self.prepare(), release.STEPS[5], "the row recompute")
+        first = self.origin_head()
+        fix = self.push_fix()
+        self.write_copy("recompute", "0", self.dev_head())
+        result = self.prepare()
+        self.assertEqual(result[0], 0, result)
+        again = self.origin_head()
+        self.assertIn(f"jig release: the entry and the version are already in the tree; "
+                      f"release commit {again} made again as an empty commit", result[1])
+        log = self.git("--git-dir", self.origin, "log", "--format=%H %s", "-3", LINE)
+        self.assertEqual([line.split(" ", 1)[0] for line in log.splitlines()],
+                         [again, fix, first])
+        self.assertEqual(self.git("--git-dir", self.origin, "log", "-1", "--format=%s",
+                                  again).strip(), f"Release {LINE}.0")
+        self.assertIn(TRAILER, self.git("--git-dir", self.origin, "log", "-1",
+                                        "--format=%b", again))
+        self.assertEqual(self.git("--git-dir", self.origin, "rev-parse", f"{again}^{{tree}}"),
+                         self.git("--git-dir", self.origin, "rev-parse", f"{fix}^{{tree}}"))
+        self.assertTrue((self.staging / "SHA256SUMS").exists())
+
+    def test_a_rerun_after_a_fix_with_a_changed_entry_makes_a_release_commit_with_it(self):
+        # The entry changes as well as the fix: the release commit made then holds the
+        # new entry, so it is not empty, and no line says it was made again.
+        (self.srv / "checks" / PROJECT / "recompute.exit").unlink()
+        self.assert_failed_at(self.prepare(), release.STEPS[5], "the row recompute")
+        fix = self.push_fix()
+        self.entry.write_text(ENTRY.replace("a new command", "two new commands"),
+                              encoding="utf-8")
+        result = self.prepare()
+        self.assert_failed_at(result, release.STEPS[5], "the row recompute")
+        self.assertNotIn("made again as an empty commit", result[1])
+        made = self.origin_head()
+        self.assertNotEqual(made, fix)
+        changed = self.git("--git-dir", self.origin, "diff", "--name-only", fix, made)
+        self.assertEqual(changed.split(), ["CHANGELOG.md"])
         self.assertEqual(len(self.release_subjects()), 2)
 
 
