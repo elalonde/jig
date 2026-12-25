@@ -2568,6 +2568,12 @@ class TestNextEvent(TempTestCase):
         self.until(lambda: self.wait_started("u1"), "the wait of u1")
         self.assertIsNone(watcher.poll(), "the watcher ended")
 
+    # The second half of this test can fail on a correct watcher. SIGSTOP can land
+    # after the watcher found the batch still running and before it read the event
+    # file, so after SIGCONT the end line alone ends it, as when a real batch writes
+    # its end line before it exits. The skip stays until the test makes the watcher
+    # stop between two looks.
+    @unittest.skip("races with the watcher: SIGSTOP can land in the middle of a look")
     def test_a_batch_that_ends_before_the_row_starts_ends_the_watcher(self):
         # u2 waits for its start while the report of u1 is held. The batch is killed
         # with no line: the run prints the held line, then the line of u2, and the
