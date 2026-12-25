@@ -5,6 +5,88 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.26
+
+What changed: the loop now wakes the orchestrator when one worker account
+of the project has had no unit for the stall time while a unit runs in
+another account of the project. It appends the line `idle: <account>: ...`
+once for each such idle period of the account, and the period ends when a
+unit starts in that account. Up to jig 0.10.25 the idle line counted only
+the whole project, so it came only when no unit ran in any account, and an
+orchestrator could sleep for hours while one account had no work. The
+worker accounts are the accounts that the keys `SPEC_ACCOUNT`,
+`IMPL_ACCOUNT` and `REV_ACCOUNT` of the conf file of the project name. The
+loop gives no such line for an account while a running `jig batch` holds
+that account, because a row of that batch can still start there, and none
+when the waiting file was written after the last unit of that account
+ended.
+
+The watcher, `jig orch <project> events --next`, never holds the idle line
+of an account. So the report lines that it holds for a running batch come
+out with that line.
+
+`jig batch` now frees an account as soon as no row of that account can
+still start or run, and its last worker in that account is closed: it
+removes the account file of that account then, and not only at its exit.
+A second batch can then take the account. The removal writes no line to
+the event file; the idle line of the account tells the orchestrator that
+the account has no work.
+
+`events --next <ID>` now takes the ID of a batch row that has not started
+yet. It waits for the start of that row, and then waits on the unit as on
+any other. Up to jig 0.10.25 its `jig wait` refused such an ID with "no
+lock". When the batch ends before the row starts, the command prints a
+line that says so and exits 0. A late line `report: <ID> STOPPED` of an
+earlier start of a row that `jig batch` starts again no longer ends a new
+watcher of that row: the watcher holds it, and prints it at its next end.
+The watcher also holds the ctx lines of a batch row, `ctx: <ID> ...: soft
+line sent` and `ctx: <ID> ...: hard line sent`, as it holds the `OK`
+reports of a row. A signal that ends the watcher while it loads the reader
+of batch files now ends it with nothing printed; before, the watcher took
+it for a failed load, and printed the held lines and moved its mark past
+them for a session that was going away.
+
+`jig close <project> <ID>` now fills the report of a unit when `jig
+report` has not run for its current run, as for a unit that the
+orchestrator started by hand with `jig start`. Up to jig 0.10.25 such a
+report kept `checks: none` and `context: none` until a hand run of `jig
+report`. When `jig report` fails, `jig close` refuses and leaves the
+session, the lock and `status.log` as they were. `jig close --no-fill`
+closes with the report as it is.
+
+A rerun of `jig release prepare` after fix commits on top of an earlier
+release commit of the same version now makes the release commit again, as
+an empty commit on top of the fixes. Up to jig 0.10.25 such a rerun failed
+at a commit with nothing to commit, with no line that said what to do. The
+earlier release commit stays in the history, below the fixes.
+
+The `ORCHESTRATOR.md` template of `jig new`, in its part "Running a batch",
+now says: before each wait, and at each line `idle: <account>: ...`, give
+each idle account work, or write in the waiting file why it stays idle. An
+account that a running batch holds needs neither.
+
+Files and formats: the event file `~/ws/reviews/<project>/orch/events.log`
+has a new line, `idle: <account>: no unit since <HH:MM>; start the next
+step, or write why you wait in ~/ws/reviews/<project>/orch/waiting`.
+`<HH:MM>` is the last end of a unit of that account, or the start of the
+loop. `events --next` has a new line, `events --next: <ID>: the batch ended
+before this row started`. `jig close` has the new option `--no-fill`. At a
+rerun after fix commits, `jig release prepare` prints `jig release: the
+entry and the version are already in the tree; release commit <commit>
+made again as an empty commit`. A running batch can now remove an account
+file `/run/jig/batch/<project>-<account>` before its exit; the form of the
+file does not change. Changed files: `libexec/jig-orch`,
+`libexec/jig-batch`, `libexec/jig-close`, `libexec/jig-release`, the
+template `templates/new/dev/impl/orch/ORCHESTRATOR.md`, and their tests.
+No path, ledger format or config key changes.
+
+Migration: after the upgrade to 0.10.26, the orchestrator of each running
+project puts the new text of the part "Running a batch" of the
+`ORCHESTRATOR.md` template into its own `ORCHESTRATOR.md`, and restarts
+its loop, because a loop that started with an older jig gives no idle line
+of an account. A batch that started with an older jig keeps its account
+files until its exit.
+
 ## 0.10.25
 
 What changed: the status line now writes `~/.claude/usage.json` also when
