@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Close one unit in its worker account, from the orchestrator's account.
 
-usage: jig close <project> <ID> [--dead]
+usage: jig close <project> <ID> [--dead] [--no-fill]
 
 The unit's account and tmux session come from the first line of its prompt,
 ~/ws/prompts/<project>/<ID>.md, the file jig start was given. A unit can run
@@ -16,6 +16,16 @@ colon in line 1 of impl/log/<ID>-report.md at that commit. --dead is for a
 worker that ended without a report, or a session that a refused jig start left
 at a dialog; its status word is "dead". The orchestrator's clone must
 fast-forward to origin, and its status.log must have no uncommitted change.
+
+Without --dead, the report fill comes next when it has not run for the current run:
+origin has no "report: <ID>" commit after the newest "log: <ID>", and the report there
+still has the line "checks: none" or the value "context: none", as a unit writes them.
+jig close then runs jig report <project> <ID> of this tree (JIG_CLOSE_REPORT names
+another command, for tests), while the session and its context readout are still
+there; a batch has filled its reports already. When jig report fails, jig close
+refuses with the kind report, the last line of its output, and the advice to run jig
+report and close again, or to close without the fill with --no-fill; the session, the
+lock and status.log stay as they were. --no-fill closes with the report as it is.
 
 Then the worker part ends the session, frees the lock when it names that
 session, and copies the transcripts. Last, the end line goes into status.log,
@@ -32,6 +42,7 @@ import importlib.machinery
 import importlib.util
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -155,6 +166,39 @@ def run_status(clone, branch, unit, dead):
     return word, logged
 
 
+def fill_needed(clone, branch, unit, logged):
+    """Say whether the report of the current run, whose log commit is logged, still
+    waits for jig report: no "report: <ID>" commit after it, and the lines that jig
+    report fills still say none."""
+    origin = f"refs/remotes/origin/{branch}"
+    if newest_commit(clone, f"{logged}..{origin}", f"report: {unit}"):
+        return False
+    shown = helpers.git(clone, "show", f"{origin}:impl/log/{unit}-report.md")
+    if shown.returncode != 0:
+        return False
+    for line in shown.stdout.splitlines():
+        line = line.strip()
+        if line == "checks: none" or re.search(r"(?:^|\s)context: none$", line):
+            return True
+    return False
+
+
+def fill_report(project, unit):
+    """Run jig report on the unit, show what it printed, and refuse when it fails."""
+    command = os.environ.get("JIG_CLOSE_REPORT") or str(ROOT / "libexec" / "jig-report")
+    result = subprocess.run([command, project, unit], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            check=False)
+    sys.stdout.write(result.stdout)
+    sys.stdout.flush()
+    if result.returncode != 0:
+        lines = [line for line in result.stdout.splitlines() if line.strip()]
+        last = lines[-1].strip() if lines else "no output"
+        refuse("report", f"jig report exited {result.returncode}: {last}; run jig report "
+                         f"{project} {unit}, then jig close {project} {unit} again; or close "
+                         f"without the fill: jig close --no-fill {project} {unit}")
+
+
 def run_worker(account, project, role, unit, dead):
     words = ["python3", "-I", "-", project, role, unit, "--account", account]
     if dead:
@@ -207,6 +251,11 @@ def close(args):
         refuse("account", f"the conf file does not give role {role} to {account}")
     sync_clone(clone, branch)
     status, commit = run_status(clone, branch, args.unit, args.dead)
+    # A unit started by hand keeps "checks: none" until someone runs jig report, and
+    # after the close its context readout is gone; so the fill comes before the end of
+    # the session. --dead has no report to fill.
+    if not args.dead and not args.no_fill and fill_needed(clone, branch, args.unit, commit):
+        fill_report(args.project, args.unit)
 
     run_worker(account, args.project, role, args.unit, args.dead)
     commit = write_end(clone, branch, args.unit, status, commit)
@@ -214,11 +263,17 @@ def close(args):
 
 
 def parse_args(argv):
-    parser = argparse.ArgumentParser(prog="jig close")
+    # --help shows the whole text above after its usage line, so that it names the
+    # report fill and its refusal as well as the options.
+    parser = argparse.ArgumentParser(prog="jig close",
+                                     description=__doc__.split("\n\n", 2)[2],
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("project")
     parser.add_argument("unit", metavar="ID")
     parser.add_argument("--dead", action="store_true",
                         help="the worker ended without a report, or a refused start left it")
+    parser.add_argument("--no-fill", action="store_true",
+                        help="close with the report as it is, without running jig report")
     args = parser.parse_args(argv)
     if not helpers.PROJECT.fullmatch(args.project):
         parser.error(f"bad project: {args.project}")

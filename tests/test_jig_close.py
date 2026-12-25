@@ -44,15 +44,20 @@ class CloseCase(StartCase):
         result = self.start()
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def push_report(self, first_line="OK: done", unit="demo"):
-        """Push the unit's report commit from another clone, as the worker does."""
+    def push_report(self, first_line="OK: done", unit="demo", more="", subject=None):
+        """Push the unit's report commit from another clone, as the worker does, with
+        more lines of the report after its header; or an empty commit with another
+        subject."""
         self.ok(["git", "-C", self.seed, "fetch", "-q", "origin"])
         self.ok(["git", "-C", self.seed, "reset", "-q", "--hard", "origin/master"])
         report = self.seed / "impl" / "log" / f"{unit}-report.md"
         report.parent.mkdir(parents=True, exist_ok=True)
-        report.write_text(f"{first_line}\njig-report: 1\nid: {unit}\n", encoding="utf-8")
+        if subject is None:
+            report.write_text(f"{first_line}\njig-report: 1\nid: {unit}\n{more}",
+                              encoding="utf-8")
         self.ok(["git", "-C", self.seed, "add", "-A"])
-        self.ok(["git", "-C", self.seed, "commit", "-q", "--no-verify", "-m", f"log: {unit}"])
+        self.ok(["git", "-C", self.seed, "commit", "-q", "--no-verify", "--allow-empty",
+                 "-m", subject or f"log: {unit}"])
         self.ok(["git", "-C", self.seed, "push", "-q", "origin", "master"])
         return self.origin_head()
 
@@ -441,3 +446,103 @@ class CloseWorkerAloneTest(CloseCase):
                                  start_part.lock_path("jig", "implementer"))
         self.assertEqual(close_part.expected_path(self.lock()),
                          start_part.expected_path(self.lock()))
+
+
+# A fake jig report: it appends its arguments, and whether the lock of the unit is still
+# there, to a file, prints two lines, and exits with the code of the test.
+FAKE_REPORT = """#!/bin/sh
+if [ -e "@LOCK@" ]; then held=lock; else held=no-lock; fi
+echo "$* $held" >> "@CALLS@"
+echo "jig report: reads the report"
+echo "@LAST@"
+exit @CODE@
+"""
+
+UNFILLED = "checks: none\ncontext: 120000\n"
+
+
+class CloseFillTest(CloseCase):
+    """The report fill at jig close, with a fake jig report."""
+
+    def close_with_fake(self, *extra, code=0, last="filled"):
+        self.calls = self.tmp / "report-calls"
+        fake = self.tmp / "fake-report"
+        fake.write_text(FAKE_REPORT.replace("@LOCK@", str(self.lock()))
+                        .replace("@CALLS@", str(self.calls)).replace("@LAST@", last)
+                        .replace("@CODE@", str(code)), encoding="utf-8")
+        fake.chmod(0o755)
+        return run([JIG, "close", "jig", "demo", *extra],
+                   env=self.base_env(JIG_CLOSE_REPORT=str(fake)))
+
+    def fills(self):
+        return self.calls.read_text(encoding="utf-8").splitlines() \
+            if self.calls.exists() else []
+
+    def assert_closed(self, result):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.alive(SESSION))
+        self.assertFalse(self.lock().exists())
+        self.assertIn(" demo end OK ", self.status_log().splitlines()[-1])
+
+    def test_a_report_that_was_not_filled_is_filled_before_the_session_ends(self):
+        # A report with checks: none, and one with context: none alone, each get one
+        # run of jig report with the project and the ID while the lock is still there,
+        # and the unit is then closed.
+        for more in ("checks: none\ncontext: 120000\n",
+                     "checks: make-check=0\nstart: 1  end: 2  context: none\n"):
+            with self.subTest(more=more):
+                self.started()
+                self.push_report(more=more)
+                self.assert_closed(self.close_with_fake())
+                self.assertEqual(self.fills(), ["jig demo lock"])
+                self.calls.unlink()
+
+    def test_a_report_commit_after_the_newest_log_means_the_fill_ran(self):
+        # A report: commit after the log of the run gives no fill. One before the log
+        # of a newer run does not count, so that run gets its fill.
+        self.started()
+        self.push_report(more=UNFILLED)
+        self.push_report(subject="report: demo")
+        self.assert_closed(self.close_with_fake())
+        self.assertEqual(self.fills(), [])
+        self.started()
+        self.push_report(more=UNFILLED)
+        self.push_report(subject="report: demo")
+        self.push_report(more=UNFILLED)
+        self.assert_closed(self.close_with_fake())
+        self.assertEqual(self.fills(), ["jig demo lock"])
+
+    def test_a_failed_fill_refuses_and_no_fill_then_closes(self):
+        # jig report exits 1 with the last line x: jig close exits 1 with that line and
+        # the advice, and leaves the session, the lock and status.log. --no-fill then
+        # closes with no fill.
+        self.started()
+        before = self.push_report(more=UNFILLED)
+        result = self.close_with_fake(code=1, last="x")
+        self.assert_nothing_closed(result, "report", before)
+        line = result.stderr.strip().splitlines()[-1]
+        self.assertIn(": x;", line)
+        self.assertTrue(line.endswith("run jig report jig demo, then jig close jig demo "
+                                      "again; or close without the fill: jig close "
+                                      "--no-fill jig demo"), line)
+        self.assertNotIn(" demo end ", self.status_log())
+        self.assertEqual(self.fills(), ["jig demo lock"])
+        self.calls.unlink()
+        self.assert_closed(self.close_with_fake("--no-fill"))
+        self.assertEqual(self.fills(), [])
+
+    def test_dead_runs_no_fill(self):
+        # --dead has no report to fill: it refuses the run with a report, as before,
+        # and runs no jig report.
+        self.started()
+        before = self.push_report(more=UNFILLED)
+        self.assert_nothing_closed(self.close_with_fake("--dead"), "report", before)
+        self.assertEqual(self.fills(), [])
+
+    def test_the_usage_text_names_the_fill_and_no_fill(self):
+        result = run([JIG, "close", "--help"], env=self.base_env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = " ".join(result.stdout.split())
+        for words in ("[--no-fill]", "the report fill comes next",
+                      "refuses with the kind report", "--no-fill closes with the report"):
+            self.assertIn(words, text)
