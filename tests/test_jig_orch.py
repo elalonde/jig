@@ -2103,9 +2103,12 @@ class TestNextEvent(TempTestCase):
         self.wait = self.tmp / "jig-wait"
         self.wait.write_text(WAIT_DOUBLE, encoding="utf-8")
         self.wait.chmod(0o755)
-        # The account files of running batches, so that no test reads those of the host.
+        # The account files of running batches and the locks of running units, so that
+        # no test reads those of the host.
         self.batches = self.tmp / "batches"
         self.batches.mkdir()
+        self.locks = self.tmp / "lock"
+        self.locks.mkdir()
         # The prompts of the fixture rows: u1 and u2 run in the account a, u3 in b, as
         # jig batch reads the account of a row from the first line of its prompt.
         prompts = self.home / "ws" / "prompts" / PROJECT
@@ -2123,7 +2126,8 @@ class TestNextEvent(TempTestCase):
         """Start the watcher with its output on pipes; the cleanup ends it."""
         watcher = subprocess.Popen([str(ORCH), PROJECT, "events", "--next", *unit],
                                    env=self.env(JIG_ORCH_WAIT=str(self.wait),
-                                                JIG_BATCH_DIR=str(self.batches), **extra),
+                                                JIG_BATCH_DIR=str(self.batches),
+                                                JIG_LOCK_DIR=str(self.locks), **extra),
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
         def end():
@@ -2456,8 +2460,10 @@ class TestNextEvent(TempTestCase):
         # A wait that the watcher runs ends with the timeout code while a line is held:
         # the held line comes first, then the output of the wait, and the mark moves
         # past the held line. The clock tick before the held line moves the mark when
-        # the watcher has read the line, which tells the test that it holds it.
+        # the watcher has read the line, which tells the test that it holds it. u2 runs,
+        # so its lock is there and its wait starts at once.
         self.run_batch("u1", "u2")
+        self.lock("u2")
         self.append("start s1")
         watcher = self.start("u2")
         self.child_pid("u2")
@@ -2495,6 +2501,219 @@ class TestNextEvent(TempTestCase):
         self.assertIn("Held lines have no time limit", usage.stderr)
         for word in ("JIG_HOLD_MINUTES", "events.held", "minutes (30"):
             self.assertNotIn(word, usage.stderr)
+
+    def lock(self, unit, minutes_ago=0):
+        """Write a lock that names a running session of the unit, whose start is that
+        many minutes ago; a lock with another start is another run of the unit."""
+        started = datetime.datetime.now().astimezone() - datetime.timedelta(
+            minutes=minutes_ago)
+        (self.locks / f"{PROJECT}-acct-{unit}").write_text(
+            f"session={PROJECT}-impl-{unit}\nstart={started.isoformat(timespec='seconds')}\n",
+            encoding="utf-8")
+
+    def origin(self, *subjects):
+        """Push an empty commit for each subject, oldest first, to the fixture origin of
+        -dev, which the conf file names through the orchestrator's clone; the first call
+        makes both."""
+        clone = self.tmp / "dev-clone"
+        env = self.env()
+        if not clone.exists():
+            bare = self.tmp / "dev-origin.git"
+            git_ok(env, "init", "-q", "--bare", "-b", "0.1", bare)
+            git_ok(env, "clone", "-q", bare, clone)
+            conf = self.home / ".config" / "jig" / f"{PROJECT}.conf"
+            conf.parent.mkdir(parents=True, exist_ok=True)
+            conf.write_text(f"REPO={clone}\nBRANCH=0.1\n", encoding="utf-8")
+        for subject in subjects:
+            git_ok(env, "-C", clone, "commit", "-q", "--allow-empty", "-m", subject)
+        git_ok(env, "-C", clone, "push", "-q", "origin", "HEAD:0.1")
+
+    def wait_started(self, unit):
+        return (self.home / f"wait-args-{unit}").exists()
+
+    def test_a_row_that_has_not_started_gets_its_wait_when_its_lock_comes(self):
+        # u2 is a row of the running batch with no lock: no wait in 3 checks, and the
+        # run goes on. Its lock then starts the wait with the minutes given, and the end
+        # of that wait with exit 6 ends the run with its output and its line.
+        self.run_batch("u1", "u2", "u3")
+        self.append("start s1")
+        watcher = self.start("u2:40")
+        time.sleep(3 * 1.0 + QUIET)
+        self.assertFalse(self.wait_started("u2"))
+        self.assertIsNone(watcher.poll(), "the watcher ended")
+        self.lock("u2")
+        self.until(lambda: self.wait_started("u2"), "the wait of u2")
+        self.assertEqual((self.home / "wait-args-u2").read_text(encoding="utf-8"),
+                         f"{PROJECT} u2 --expected 40\n")
+        self.child_pid("u2")
+        (self.home / "wait-exit-u2").write_text("6\n", encoding="utf-8")
+        self.assertEqual(self.finished(watcher),
+                         ["jig wait: watching u2",
+                          "u2 runs past three times its expected minutes",
+                          "jig wait u2 exit 6: u2 runs past three times its expected "
+                          "minutes"])
+
+    def test_a_lock_of_a_reported_start_waits_for_the_lock_of_a_new_start(self):
+        # The lock of u1 belongs to a start whose report is on origin, a worker that
+        # the batch has not closed yet: no wait. The lock of the next start, with
+        # another start time, starts it.
+        self.run_batch("u1", "u2", "u3")
+        self.origin("status: u1 start", "log: u1")
+        self.lock("u1", minutes_ago=5)
+        self.append("start s1")
+        watcher = self.start("u1")
+        time.sleep(3 * 1.0 + QUIET)
+        self.assertFalse(self.wait_started("u1"))
+        self.lock("u1")
+        self.until(lambda: self.wait_started("u1"), "the wait of u1")
+        self.assertIsNone(watcher.poll(), "the watcher ended")
+
+    def test_a_batch_that_ends_before_the_row_starts_ends_the_watcher(self):
+        # u2 waits for its start while the report of u1 is held. The batch is killed
+        # with no line: the run prints the held line, then the line of u2, and the
+        # mark is past the held line. When the end line of the batch is there in the
+        # same look, it comes before the line of u2.
+        ended = "events --next: u2: the batch ended before this row started"
+        batch = self.run_batch("u1", "u2", "u3")
+        self.append("start s1")
+        watcher = self.start("u2")
+        self.append("hourly update", "report: u1 OK")
+        self.mark_is("2\n")
+        self.assert_still_waiting(watcher)
+        batch.kill()
+        batch.wait()
+        self.assertEqual(self.finished(watcher), ["report: u1 OK", ended])
+        self.assertEqual(self.mark.read_text(encoding="utf-8"), "3\n")
+        self.assertFalse(self.wait_started("u2"))
+        batch = self.run_batch("u1", "u2", "u3")
+        watcher = self.start("u2")
+        self.assert_still_waiting(watcher)
+        # The watcher is stopped while the batch ends and its line comes, so that its
+        # next look finds both.
+        watcher.send_signal(signal.SIGSTOP)
+        batch.kill()
+        batch.wait()
+        self.append("batch: rows.tsv ended: 0")
+        watcher.send_signal(signal.SIGCONT)
+        self.assertEqual(self.finished(watcher), ["batch: rows.tsv ended: 0", ended])
+
+    def test_an_id_that_is_no_row_gets_its_wait_at_once(self):
+        # u9 is no row of the batch and has no lock: its wait starts at once, and its
+        # refusal ends the run with its output and its line.
+        self.run_batch("u1", "u2", "u3")
+        self.append("start s1")
+        watcher = self.start("u9")
+        self.until(lambda: self.wait_started("u9"), "the wait of u9")
+        self.child_pid("u9")
+        (self.home / "wait-exit-u9").write_text("1\n", encoding="utf-8")
+        lines = self.finished(watcher)
+        self.assertEqual(lines[-1], "jig wait u9 exit 1: u9 runs past three times its "
+                                    "expected minutes")
+
+    def test_a_stopped_report_of_an_earlier_start_is_held(self):
+        # u1 runs a new start, its lock is there, and the newest commit of u1 on origin
+        # is the status of that start: the STOPPED report is of the start before, and
+        # comes out with the next line that is not held. With the newest log of u1
+        # last, the report is of the current start and ends the run at once.
+        self.run_batch("u1", "u2", "u3")
+        self.origin("status: u1 start", "log: u1", "status: u1 start")
+        self.lock("u1")
+        self.append("start s1")
+        watcher = self.start("u1")
+        self.append("hourly update", "report: u1 STOPPED: context")
+        self.mark_is("2\n")
+        self.assert_still_waiting(watcher)
+        self.append("report: u2 NEEDS SPEC: IQ-1")
+        self.assertEqual(self.finished(watcher), ["report: u1 STOPPED: context",
+                                                  "report: u2 NEEDS SPEC: IQ-1"])
+        self.origin("log: u1")
+        self.append("report: u1 STOPPED: context")
+        self.assertEqual(self.finished(self.start("u1")), ["report: u1 STOPPED: context"])
+
+    def test_a_stopped_report_with_no_lock_is_held_until_the_batch_ends(self):
+        # With no lock of u1 the report stays held, through 3 checks; a lock of a new
+        # start, with the status of that start newest on origin, keeps it held 3 more;
+        # the end of the batch with no line then ends the run with it.
+        batch = self.run_batch("u1", "u2", "u3")
+        self.origin("status: u1 start", "log: u1")
+        self.append("start s1")
+        watcher = self.start("u1")
+        self.append("hourly update", "report: u1 STOPPED: context")
+        self.mark_is("2\n")
+        time.sleep(3 * 1.0 + QUIET)
+        self.assertIsNone(watcher.poll(), "the watcher ended")
+        self.origin("status: u1 start")
+        self.lock("u1")
+        time.sleep(3 * 1.0 + QUIET)
+        self.assertIsNone(watcher.poll(), "the watcher ended")
+        batch.kill()
+        batch.wait()
+        self.assertEqual(self.finished(watcher), ["report: u1 STOPPED: context"])
+
+    def test_other_stopped_and_not_ok_reports_end_the_watcher_at_once(self):
+        # A STOPPED report of a unit that is not given ends the run at once, and so
+        # does NEEDS SPEC of a unit given with no lock. So does a report of a unit whose
+        # wait ended at its report in this run: NEEDS SPEC, and STOPPED too, with the
+        # status of a new start newest on origin.
+        self.run_batch("u1", "u2", "u3")
+        self.origin("status: u1 start", "log: u1", "status: u1 start")
+        self.lock("u1")
+        self.append("start s1", "report: u1 STOPPED: context")
+        self.assertEqual(self.finished(self.start()), ["report: u1 STOPPED: context"])
+        (self.locks / f"{PROJECT}-acct-u1").unlink()
+        self.append("report: u1 NEEDS SPEC: IQ-1")
+        self.assertEqual(self.finished(self.start("u1")), ["report: u1 NEEDS SPEC: IQ-1"])
+        for line in ("report: u1 NEEDS SPEC: IQ-1", "report: u1 STOPPED: context"):
+            with self.subTest(line=line):
+                self.lock("u1")
+                (self.home / "wait-exit-u1").unlink(missing_ok=True)
+                (self.home / "wait-pid-u1").unlink(missing_ok=True)
+                watcher = self.start("u1")
+                pid = self.child_pid("u1")
+                (self.home / "wait-exit-u1").write_text("0\n", encoding="utf-8")
+                self.child_gone(pid)
+                self.append(line)
+                self.assertEqual(self.finished(watcher), [line])
+
+    def test_a_sent_ctx_line_of_a_row_is_held(self):
+        # A soft and a hard line that reached u1 are held, and come out with the next
+        # line that is not held, or when the batch ends with no line.
+        soft = "ctx: u1 200000 tokens, at or above 200000: soft line sent"
+        hard = "ctx: u1 230000 tokens, at or above 230000: hard line sent"
+        batch = self.run_batch("u1", "u2", "u3")
+        self.append("start s1")
+        watcher = self.start()
+        self.append("hourly update", soft)
+        self.mark_is("2\n")
+        self.assert_still_waiting(watcher)
+        self.append(hard)
+        self.assert_still_waiting(watcher)
+        self.append("report: u2 NEEDS SPEC: IQ-1")
+        self.assertEqual(self.finished(watcher), [soft, hard, "report: u2 NEEDS SPEC: IQ-1"])
+        watcher = self.start()
+        self.append(soft)
+        self.assert_still_waiting(watcher)
+        batch.kill()
+        batch.wait()
+        self.assertEqual(self.finished(watcher), [soft])
+
+    def test_a_ctx_line_not_sent_or_of_no_row_ends_the_watcher_at_once(self):
+        # A line not sent needs the orchestrator, and so does a ctx line of u9, which is
+        # no row, and one of u1 with no running batch.
+        lines = ["ctx: u1 200000 tokens, at or above 200000: soft line not sent: the "
+                 "session is gone", "ctx: u9 200000 tokens, at or above 200000: soft line "
+                 "sent"]
+        batch = self.run_batch("u1", "u2", "u3")
+        self.append("start s1")
+        for line in lines:
+            with self.subTest(line=line):
+                self.append(line)
+                self.assertEqual(self.finished(self.start()), [line])
+        batch.kill()
+        batch.wait()
+        line = "ctx: u1 200000 tokens, at or above 200000: soft line sent"
+        self.append(line)
+        self.assertEqual(self.finished(self.start()), [line])
 
     def test_the_idle_line_of_an_account_ends_the_watcher_with_the_held_lines(self):
         # The report of u1 is held; the idle line of the account b then ends the run at

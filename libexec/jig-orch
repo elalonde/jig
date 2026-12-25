@@ -46,10 +46,24 @@ usage: jig orch <project> start | stop | status | events [--old | --next [<ID>[:
           wait, then "jig wait <ID> exit <code>: <the wait's last line of output>",
           and exits 0; at the report commit it prints nothing for that wait and goes
           on, because the report line of the event file tells the news. Each child
-          keeps its own output.
-          It holds a line "report: <ID> OK" (or "OK: <note>") when <ID> is a row of
-          a running jig batch of the project: it goes on, and the mark stays before
-          that line. It prints the held lines, in the order of the file, with the
+          keeps its own output. An <ID> may be a row of a running jig batch that
+          has not started: while no lock names a session of it, or the lock that
+          names one is of a start whose report is on origin (one fetch at the
+          start), no wait runs, and the wait starts within a second of a lock of a
+          new start. When the batch ends first, it prints "events --next: <ID>: the
+          batch ended before this row started" after the lines that end it in the
+          same look, and exits 0.
+          It holds a line "report: <ID> OK" (or "OK: <note>"), and a line "ctx:
+          <ID> ...: soft line sent" or "...: hard line sent", when <ID> is a row of
+          a running jig batch of the project. It also holds "report: <ID> STOPPED"
+          of an <ID> given that is such a row, when it is the report of an earlier
+          start that jig batch starts again: a lock names a session of <ID> and
+          origin has no "log: <ID>" after the newest "status: <ID> start" (one
+          fetch for each such line), or no lock names one yet; it prints that line
+          at its next end, not at once. A report with another status that is not
+          OK, a ctx line "... not sent: <reason>", and the reports of an <ID> whose
+          wait ended at its report in this run, end it as before. At a held line it
+          goes on, and the mark stays before that line. It prints the held lines, in the order of the file, with the
           next line that it does not hold, or with the output of a wait that ends
           other than at the report, or when the batch of a held line no longer
           runs; a held line stays after the mark when the command ends before.
@@ -451,9 +465,15 @@ HOURLY_LINE = b"hourly update"
 WAIT_REPORT = 0
 # The line that the loop appends for a report commit: the unit ID, then its status.
 REPORT_LINE = re.compile(rb"report: (\S+) (.*)")
+# The line that jig wait appends when its context line reached the unit; a line that
+# ends in "line not sent: <reason>" does not match.
+CTX_SENT = re.compile(rb"ctx: (\S+) [0-9]+ tokens, at or above [0-9]+: (?:soft|hard) "
+                      rb"line sent")
 # How often the watcher asks again whether the batch of a held report line still runs,
 # so that a batch killed before it wrote its end line still ends the watcher.
 HOLD_CHECK_SECONDS = 1.0
+# The line of events --next for a row that it waited on and whose batch ended first.
+ROW_ENDED = "events --next: {unit}: the batch ended before this row started"
 # Where each running jig batch keeps one file per account that it uses.
 BATCH_DIR = "/run/jig/batch"
 # How often the watcher looks for new lines, and whether its parent still runs.
@@ -3306,29 +3326,153 @@ def batch_rows(project):
     return rows
 
 
+def lock_starts(project):
+    """Return the start of the lock that names a session of each unit of the project.
+
+    A unit that jig batch starts again gets a new lock with a new start, so a start that
+    differs from one seen before is a new run of the unit.
+    """
+    return {found.unit: found.start for found in jig_units.running_units(project)}
+
+
+def reported_starts(project, units):
+    """Return the units, among these, whose current start has its report on origin, or
+    None when origin cannot be read.
+
+    The current start is the newest commit "status: <ID> start" on origin/<BRANCH>,
+    which jig start pushes before it takes the lock, and its report is a commit
+    "log: <ID>" after it, as jig wait reads the log. One fetch serves all the units; it
+    is cut off as the loop's own fetch is, so that a network that hangs does not hang
+    the watcher.
+    """
+    try:
+        conf = jig_units.read_conf(project)
+    except jig_units.Refused:
+        return None
+    clone, branch = conf["REPO"], conf["BRANCH"]
+    try:
+        fetched = subprocess.run(["git", "-C", str(clone), "fetch", "-q", "origin", branch],
+                                 stdin=subprocess.DEVNULL, capture_output=True,
+                                 timeout=FETCH_CAP_SECONDS, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if fetched.returncode != 0:
+        return None
+    subjects = jig_units.worker.git_out(clone, "log", "--format=%s",
+                                        f"refs/remotes/origin/{branch}", "--")
+    reported, seen = set(), set()
+    for subject in subjects.splitlines():
+        for unit in units:
+            if unit in seen:
+                continue
+            if subject == f"log: {unit}":
+                reported.add(unit)
+                seen.add(unit)
+            elif subject == f"status: {unit} start":
+                seen.add(unit)
+    return reported
+
+
+def waiting_starts(project, units):
+    """Return the units of events --next that wait for their start, each with its
+    minutes and the start of the lock that names it now, or None with no lock.
+
+    A row of a running batch that has not started has no lock yet, and jig wait would
+    refuse it; and a lock whose start already has its report on origin is a worker that
+    jig batch has not closed yet, so a wait on it would end at once at the old report.
+    The wait of such a row starts with its next start instead. A unit that is no row of
+    a running batch is not waited for: its wait starts at once, as for any unit.
+    """
+    rows = batch_rows(project) if units else set()
+    candidates = [(unit, minutes) for unit, minutes in units if unit in rows]
+    if not candidates:
+        return {}
+    starts = lock_starts(project)
+    waiting = {unit: (minutes, None) for unit, minutes in candidates if unit not in starts}
+    locked = [(unit, minutes) for unit, minutes in candidates if unit in starts]
+    if locked:
+        # Origin that cannot be read gives no wait: jig wait then reads it itself.
+        reported = reported_starts(project, [unit for unit, _ in locked]) or set()
+        for unit, minutes in locked:
+            if unit in reported:
+                waiting[unit] = (minutes, starts[unit])
+    return waiting
+
+
+class EarlierStarts:
+    """Tell whether a STOPPED report of a unit of events --next is the report of an
+    earlier start, which the watcher holds instead of ending at it.
+
+    jig batch starts a STOPPED row again as soon as its own jig wait reads the report,
+    and the loop's line of that report can come up to a minute later, after the
+    orchestrator has started the watcher again for the new start; ending at the old
+    report would leave the new start without a watcher. The report is of an earlier
+    start when a lock names a session of the unit and origin has no report of its
+    current start. With no lock, the status commit of the new start may not be on origin
+    yet, so the line stays held and is tested again at each look. Only a STOPPED report
+    is tested, because only a STOPPED row starts again; and not for a unit whose wait
+    ended at its report in this run, whose reports then wake the session as any report.
+    """
+
+    def __init__(self, project, units):
+        self.project, self.units = project, set(units)
+        # The units whose wait ended at the report commit in this run.
+        self.reported = set()
+        # For each line number of the event file that was tested with a lock: held or not.
+        self.decided = {}
+
+    def tests(self, unit):
+        return unit in self.units and unit not in self.reported
+
+    def holds(self, number, unit):
+        if number in self.decided:
+            return self.decided[number]
+        if unit not in lock_starts(self.project):
+            return True
+        reported = reported_starts(self.project, [unit])
+        # Origin that cannot be read decides nothing for good, and wakes the session.
+        if reported is None:
+            return False
+        self.decided[number] = unit not in reported
+        return self.decided[number]
+
+
 class HeldReports:
     """Tell which lines events --next holds back instead of ending at them.
 
-    It holds a report line whose status is OK, read as jig batch reads a status, of a
-    row of a running jig batch of the project: jig batch starts the next row itself,
-    so such a report needs no step from the session. The rows are read at most once per
-    look at the event file, and only when such a report line is there.
+    It holds three kinds of line of a row of a running jig batch of the project, each of
+    which needs no step from the session: a report whose status is OK, read as jig batch
+    reads a status, because jig batch starts the next row itself; a line of jig wait
+    that says its context line reached the unit, because the unit stops by itself and
+    jig batch starts a STOPPED row again; and a STOPPED report of an earlier start of a
+    unit that the watcher waits on (EarlierStarts). The rows are read at most once per
+    look at the event file, and only when such a line is there.
     """
 
-    def __init__(self, project):
+    def __init__(self, project, earlier=None):
         self.project = project
         self.rows = None
+        self.earlier = earlier
 
-    def holds(self, line):
+    def row(self, unit):
+        if self.rows is None:
+            self.rows = batch_rows(self.project)
+        return unit in self.rows
+
+    def holds(self, line, number=None):
+        sent = CTX_SENT.fullmatch(line.strip())
+        if sent:
+            return self.row(sent.group(1).decode("utf-8", "replace"))
         found = REPORT_LINE.fullmatch(line.strip())
         if not found:
             return False
+        unit = found.group(1).decode("utf-8", "replace")
         status = found.group(2).decode("utf-8", "replace").split(":", 1)[0].strip()
-        if status != "OK":
-            return False
-        if self.rows is None:
-            self.rows = batch_rows(self.project)
-        return found.group(1).decode("utf-8", "replace") in self.rows
+        if status == "OK":
+            return self.row(unit)
+        if status == "STOPPED" and self.earlier is not None and self.earlier.tests(unit):
+            return self.row(unit) and self.earlier.holds(number, unit)
+        return False
 
 
 def next_events(project, path, mark_path, out, units, poll=FOLLOW_SECONDS):
@@ -3341,10 +3485,16 @@ def next_events(project, path, mark_path, out, units, poll=FOLLOW_SECONDS):
     printed again by the next run, and a mark written with no line printed would lose
     it.
 
-    An OK report of a row of a running batch is held: the run goes on, and the mark
+    An OK report or a sent ctx line of a row of a running batch is held, and so is a
+    STOPPED report of an earlier start of a unit given: the run goes on, and the mark
     stays before that line. The held lines come out with the next line that is not
     held, or when the batch of one of them no longer runs. A run that ends while it
     holds lines leaves them after the mark, so the next run holds them again.
+
+    A unit given that is a row of a running batch and has not started gets its jig wait
+    only when a lock of a new start names it (waiting_starts). When its batch ends
+    first, the run prints the line ROW_ENDED for it after the lines that end the run in
+    the same look, and ends.
     """
 
     def finish(lines, new_mark):
@@ -3357,13 +3507,17 @@ def next_events(project, path, mark_path, out, units, poll=FOLLOW_SECONDS):
 
     parent = os.getppid()
     children = []
+    earlier = EarlierStarts(project, [unit for unit, _ in units])
     try:
+        pending = waiting_starts(project, units)
         for unit, minutes in units:
-            children.append(Child(project, unit, minutes))
+            if unit not in pending:
+                children.append(Child(project, unit, minutes))
         mark, seen = None, None
         # The held lines as last read, the length of the file at that read, and when
-        # the run last asked whether their batches still run.
-        holding, read_to, checked = [], 0, 0.0
+        # the run last asked whether their batches still run, or looked at the locks of
+        # the units that wait for their start.
+        holding, read_to, checked, looked = [], 0, 0.0, 0.0
         while os.getppid() == parent:
             try:
                 state = os.stat(path)
@@ -3373,32 +3527,55 @@ def next_events(project, path, mark_path, out, units, poll=FOLLOW_SECONDS):
             # A batch killed before its end line leaves no line to wake the run, so
             # held lines are tested again on a clock as well.
             due = holding and time.monotonic() - checked >= HOLD_CHECK_SECONDS
-            if mark is None or stamp != seen or due:
+            look = mark is None or stamp != seen or due
+            # The lines of the units whose batch ended before they started. They are
+            # tested at each look at the event file, so that the end line of the batch
+            # comes out with them, and on the clock, for a batch that wrote none.
+            ended = []
+            if pending and (look or time.monotonic() - looked >= HOLD_CHECK_SECONDS):
+                looked = time.monotonic()
+                starts = lock_starts(project)
+                for unit, (minutes, before) in list(pending.items()):
+                    if unit in starts and starts[unit] != before:
+                        del pending[unit]
+                        children.append(Child(project, unit, minutes))
+                if pending:
+                    rows = batch_rows(project)
+                    ended = [ROW_ENDED.format(unit=unit).encode("utf-8")
+                             for unit in pending if unit not in rows]
+            if look or ended:
                 lines = complete_lines(path)
                 if mark is None:
                     mark = read_mark(mark_path, lines)
                 elif mark > len(lines):
                     # The file was replaced or cut short: its lines are all new, after
-                    # its last start line.
+                    # its last start line, and the tests of its old lines no longer hold.
                     mark = mark_at_start(lines)
+                    earlier.decided.clear()
                 seen = stamp
                 checked = time.monotonic()
                 fresh = lines[mark:]
-                shown = [line for line in fresh if line.strip() != HOURLY_LINE]
+                numbered = [(mark + index, line) for index, line in enumerate(fresh)
+                            if line.strip() != HOURLY_LINE]
+                shown = [line for _, line in numbered]
                 holding = []
-                reports = HeldReports(project)
-                if shown and all(reports.holds(line) for line in shown):
+                reports = HeldReports(project, earlier)
+                if shown and all(reports.holds(line, number) for number, line in numbered):
                     # Only clock ticks before the first held line may go behind the mark.
-                    first = mark + next(index for index, line in enumerate(fresh)
-                                        if line.strip() != HOURLY_LINE)
+                    first = numbered[0][0]
                     if first != mark:
                         write_whole(mark_path, f"{first}\n")
                         mark = first
                     holding, read_to = shown, len(lines)
-                elif fresh:
-                    finish(shown, len(lines))
+                    if ended:
+                        # As at the end of a wait: the held lines first, the mark past
+                        # them.
+                        finish(holding + ended, read_to)
+                        return DONE
+                elif fresh or ended:
+                    finish(shown + ended, len(lines))
                     mark = len(lines)
-                    if shown:
+                    if shown or ended:
                         return DONE
             for child in list(children):
                 if child.process.poll() is None:
@@ -3412,6 +3589,7 @@ def next_events(project, path, mark_path, out, units, poll=FOLLOW_SECONDS):
                     finish(holding + child.lines(), read_to)
                     return DONE
                 # The report wakes the session by its own line in the event file.
+                earlier.reported.add(child.unit)
                 children.remove(child)
                 child.end()
             time.sleep(poll)
