@@ -2684,8 +2684,8 @@ class TestNextEvent(TempTestCase):
     def test_a_sent_ctx_line_of_a_row_is_held(self):
         # A soft and a hard line that reached u1 are held, and come out with the next
         # line that is not held, or when the batch ends with no line.
-        soft = "ctx: u1 200000 tokens, at or above 200000: soft line sent"
-        hard = "ctx: u1 230000 tokens, at or above 230000: hard line sent"
+        soft = "ctx: u1 400000 tokens, at or above 400000: soft line sent"
+        hard = "ctx: u1 430000 tokens, at or above 430000: hard line sent"
         batch = self.run_batch("u1", "u2", "u3")
         self.append("start s1")
         watcher = self.start()
@@ -2706,8 +2706,8 @@ class TestNextEvent(TempTestCase):
     def test_a_ctx_line_not_sent_or_of_no_row_ends_the_watcher_at_once(self):
         # A line not sent needs the orchestrator, and so does a ctx line of u9, which is
         # no row, and one of u1 with no running batch.
-        lines = ["ctx: u1 200000 tokens, at or above 200000: soft line not sent: the "
-                 "session is gone", "ctx: u9 200000 tokens, at or above 200000: soft line "
+        lines = ["ctx: u1 400000 tokens, at or above 400000: soft line not sent: the "
+                 "session is gone", "ctx: u9 400000 tokens, at or above 400000: soft line "
                  "sent"]
         batch = self.run_batch("u1", "u2", "u3")
         self.append("start s1")
@@ -2717,7 +2717,7 @@ class TestNextEvent(TempTestCase):
                 self.assertEqual(self.finished(self.start()), [line])
         batch.kill()
         batch.wait()
-        line = "ctx: u1 200000 tokens, at or above 200000: soft line sent"
+        line = "ctx: u1 400000 tokens, at or above 400000: soft line sent"
         self.append(line)
         self.assertEqual(self.finished(self.start()), [line])
 

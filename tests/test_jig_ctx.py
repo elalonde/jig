@@ -68,37 +68,51 @@ class JigCtxTest(TempTestCase):
         self.assertNotIn("Traceback", result.stderr)
 
     def test_below_the_soft_limit_prints_the_reading_and_exits_0(self):
-        # One token under the default soft limit of 200000: the session goes on.
-        self.write(199999)
-        self.assert_reads(self.ctx(SESSION), f"199999/{WINDOW}", 0)
+        # One token under the default soft limit of 400000, with no limit setting in the
+        # environment: the session goes on.
+        self.write(399999)
+        self.assert_reads(self.ctx(SESSION), f"399999/{WINDOW}", 0)
 
     def test_at_the_soft_limit_exits_3(self):
-        # 200000 tokens is the default soft limit itself: the session starts no new step.
-        self.write(200000)
+        # 400000 tokens is the default soft limit itself: the session starts no new step.
+        self.write(400000)
         result = self.ctx(SESSION)
-        self.assert_reads(result, f"200000/{WINDOW}", 3)
-        self.assertIn("soft limit of 200000", result.stderr)
+        self.assert_reads(result, f"400000/{WINDOW}", 3)
+        self.assertIn("soft limit of 400000", result.stderr)
 
     def test_just_under_the_hard_limit_still_exits_3(self):
-        self.write(229999)
-        self.assert_reads(self.ctx(SESSION), f"229999/{WINDOW}", 3)
+        self.write(429999)
+        self.assert_reads(self.ctx(SESSION), f"429999/{WINDOW}", 3)
 
     def test_at_the_hard_limit_exits_4(self):
-        # 230000 tokens is the default hard limit: the session stops.
-        self.write(230000)
+        # 430000 tokens is the default hard limit: the session stops.
+        self.write(430000)
         result = self.ctx(SESSION)
-        self.assert_reads(result, f"230000/{WINDOW}", 4)
-        self.assertIn("hard limit of 230000", result.stderr)
+        self.assert_reads(result, f"430000/{WINDOW}", 4)
+        self.assertIn("hard limit of 430000", result.stderr)
 
     def test_usage_text_gives_the_default_limits(self):
         # The help names both default limits, so a reader of it learns the numbers that
-        # the exit codes stand for.
+        # the exit codes stand for. It names none of the lower limits of earlier
+        # releases, neither as a default nor as a setting of the orchestrator account,
+        # because an orchestrator that reads such a number may set it back.
         result = self.ctx("--help")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("200000 tokens", result.stdout)
-        self.assertIn("230000 tokens", result.stdout)
-        self.assertNotIn("250000", result.stdout)
-        self.assertNotIn("280000", result.stdout)
+        self.assertIn("400000 tokens", result.stdout)
+        self.assertIn("430000 tokens", result.stdout)
+        for old in ("200000 tokens", "230000", "150000", "180000", "250000", "280000",
+                    "JIG_CTX_SOFT=", "JIG_CTX_HARD="):
+            self.assertNotIn(old, result.stdout)
+
+    def test_an_override_below_the_default_holds(self):
+        # JIG_CTX_SOFT=200000 with no base and no hard setting: 199999 tokens goes on and
+        # 200000 starts no new step, so a lower soft limit still replaces the default.
+        self.write(199999)
+        self.assert_reads(self.ctx(SESSION, JIG_CTX_SOFT="200000"), f"199999/{WINDOW}", 0)
+        self.write(200000)
+        result = self.ctx(SESSION, JIG_CTX_SOFT="200000")
+        self.assert_reads(result, f"200000/{WINDOW}", 3)
+        self.assertIn("soft limit of 200000 tokens: start", result.stderr)
 
     def test_limits_from_the_environment_replace_the_defaults(self):
         # With a soft limit of 100 and a hard one of 200, 150 tokens is between them.
@@ -127,9 +141,33 @@ class JigCtxTest(TempTestCase):
         return dev
 
     def orch_ctx(self, cwd):
-        """Run jig ctx in cwd with the limits that the orchestrator account sets."""
+        """Run jig ctx in cwd with overrides of 150000 and 180000 for its two limits.
+
+        Overrides below the defaults show that the base goes on top of a set limit too,
+        and not only on top of a default.
+        """
         return run([TOOL, SESSION], cwd=cwd,
                    env=self.base_env(JIG_CTX_SOFT="150000", JIG_CTX_HARD="180000"))
+
+    def test_the_harness_base_goes_on_top_of_the_default_limits(self):
+        # CTX_BASE=30000 and no limit setting, as in the orchestrator account: the soft
+        # limit is 430000 and the hard one 460000, and each line names the sum and the
+        # base.
+        dev = self.in_dev_clone(30000)
+        self.write(429999)
+        self.assert_reads(run([TOOL, SESSION], cwd=dev, env=self.base_env()),
+                          f"429999/{WINDOW}", 0)
+        self.write(430000)
+        result = run([TOOL, SESSION], cwd=dev, env=self.base_env())
+        self.assert_reads(result, f"430000/{WINDOW}", 3)
+        self.assertEqual(result.stderr, "jig ctx: at or above the soft limit of 430000 "
+                                        "tokens (base 30000 + 400000): start no new step\n")
+        self.write(460000)
+        result = run([TOOL, SESSION], cwd=dev, env=self.base_env())
+        self.assert_reads(result, f"460000/{WINDOW}", 4)
+        self.assertEqual(result.stderr, "jig ctx: at or above the hard limit of 460000 "
+                                        "tokens (base 30000 + 430000): exit after the "
+                                        "current tool call\n")
 
     def test_the_harness_base_of_the_project_is_added_to_both_limits(self):
         # CTX_BASE=30000 with limits of 150000 and 180000: the soft limit is 180000 and
@@ -339,15 +377,15 @@ class RolloverTest(OrchTestCase):
         self.assertEqual(self.orch("start").returncode, 0, self.log())
         self.until(lambda: "none (no file)" in self.read(self.home / "ctx-readings"),
                    what="the first session's reading")
-        # The status line of the first session writes 210000 tokens, over the default
-        # soft limit of 200000 and under the hard one.
-        context_file(ctx_dir, ORCH_SESSION, 210000, datetime.datetime.now().astimezone())
+        # The status line of the first session writes 410000 tokens, over the default
+        # soft limit of 400000 and under the hard one.
+        context_file(ctx_dir, ORCH_SESSION, 410000, datetime.datetime.now().astimezone())
         self.until(lambda: "none (before session start)" in
                    self.read(self.home / "ctx-readings"), what="the second session's reading")
         self.until(self.ready, what="the second session's input bar")
         readings = [line for line in self.read(self.home / "ctx-readings").splitlines()
                     if not line.endswith("none (no file)")]
-        self.assertEqual(readings, [f"3 210000/{WINDOW}", "2 none (before session start)"])
+        self.assertEqual(readings, [f"3 410000/{WINDOW}", "2 none (before session start)"])
         # The fresh session stays up: a few polls later there is still no third start.
         time.sleep(QUIET)
         self.assertTrue(self.alive())

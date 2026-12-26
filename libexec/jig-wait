@@ -69,7 +69,8 @@ minutes, in seconds (120), for all of these.
 At each poll of a live session, jig wait also reads the unit's context readout in the
 worker account, as jig ctx <tmux session> reads it there. The limits are those of the
 unit, not of the session that runs jig wait: JIG_UNIT_CTX_SOFT and JIG_UNIT_CTX_HARD,
-200000 and 230000 tokens by default; JIG_CTX_SOFT and JIG_CTX_HARD do not reach jig wait.
+400000 and 430000 tokens by default, so the watcher and jig batch need neither setting;
+JIG_CTX_SOFT and JIG_CTX_HARD do not reach jig wait.
 The first reading at or above the soft limit sends the unit a line, as jig send does, to
 start no new step; the first at or above the hard limit sends a line to stop after its
 last pushed commit; a first reading at both sends only the second. This is the fallback

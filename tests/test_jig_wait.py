@@ -862,10 +862,10 @@ HOME=$home exec bash -c "$2"
 """
 
 SESSION = "jig-impl-demo"
-SOFT_LINE = ("jig: your context is {} tokens, at or above the soft limit of 200000: start no "
+SOFT_LINE = ("jig: your context is {} tokens, at or above the soft limit of 400000: start no "
              "new step; finish the step in hand, push it, and report STOPPED if steps are "
              "left.")
-HARD_LINE = ("jig: your context is {} tokens, at or above the hard limit of 230000: stop "
+HARD_LINE = ("jig: your context is {} tokens, at or above the hard limit of 430000: stop "
              "after your last complete pushed commit, with a clean tree, and report STOPPED "
              "if steps are left.")
 
@@ -944,57 +944,62 @@ class WaitContextTest(WaitCase):
         self.assertEqual(process.returncode, REPORT, out + err)
 
     def test_a_reading_under_the_soft_limit_sends_nothing(self):
-        self.readout(199999)
+        # 399999 tokens with no unit setting in the environment is one under the default
+        # soft limit, so the unit gets no line.
+        self.readout(399999)
         process = self.start_wait()
         self.polled(process)
         self.ends_on_the_report(process)
         self.assertEqual((self.sent(), self.events()), ([], []))
 
     def test_each_line_goes_once_and_a_later_wait_on_the_same_start_sends_none_again(self):
-        # A wait at 200000 tokens sends the soft line once over many polls; a second wait
-        # on the same start sends nothing at the same reading; at 230000 it sends the hard
-        # line once. Each send is one event line, and the sends do not end the waits.
-        self.readout(200000)
+        # With the default limits, a wait at 400000 tokens sends the soft line once over
+        # many polls; a second wait on the same start sends nothing at the same reading;
+        # at 430000 it sends the hard line once. Each send is one event line, and the
+        # sends do not end the waits.
+        self.readout(400000)
         first = self.start_wait()
         self.polled(first)
         self.polled(first)
         self.stop(first)
-        self.assertEqual(self.sent(), [SOFT_LINE.format(200000)])
+        self.assertEqual(self.sent(), [SOFT_LINE.format(400000)])
         second = self.start_wait()
         self.polled(second)
-        self.assertEqual(self.sent(), [SOFT_LINE.format(200000)])
-        self.readout(230000)
+        self.assertEqual(self.sent(), [SOFT_LINE.format(400000)])
+        self.readout(430000)
         self.polled(second)
         self.polled(second)
         self.ends_on_the_report(second)
-        self.assertEqual(self.sent(), [SOFT_LINE.format(200000), HARD_LINE.format(230000)])
+        self.assertEqual(self.sent(), [SOFT_LINE.format(400000), HARD_LINE.format(430000)])
         self.assertEqual(self.events(), [
-            "ctx: demo 200000 tokens, at or above 200000: soft line sent",
-            "ctx: demo 230000 tokens, at or above 230000: hard line sent"])
+            "ctx: demo 400000 tokens, at or above 400000: soft line sent",
+            "ctx: demo 430000 tokens, at or above 430000: hard line sent"])
         self.assertEqual(self.mark(), [f"start={self.start.isoformat()}", "soft", "hard"])
 
     def test_a_first_reading_at_the_hard_limit_sends_only_the_hard_line(self):
-        self.readout(231000)
+        # The first reading, 430000 tokens, is at both default limits; a later reading
+        # back at the soft limit sends no soft line after the hard one.
+        self.readout(430000)
         process = self.start_wait()
         self.polled(process)
-        self.readout(200000)
+        self.readout(400000)
         self.polled(process)
         self.ends_on_the_report(process)
-        self.assertEqual(self.sent(), [HARD_LINE.format(231000)])
+        self.assertEqual(self.sent(), [HARD_LINE.format(430000)])
         self.assertEqual(self.events(),
-                         ["ctx: demo 231000 tokens, at or above 230000: hard line sent"])
+                         ["ctx: demo 430000 tokens, at or above 430000: hard line sent"])
 
     def test_a_refused_send_writes_its_not_sent_line_and_is_not_tried_again(self):
         (self.fake / "accounts" / "implementer" / "send-refused").write_text(
             "no input bar in the session\n", encoding="utf-8")
-        self.readout(200000)
+        self.readout(400000)
         process = self.start_wait()
         self.polled(process)
         self.polled(process)
         self.ends_on_the_report(process)
         self.assertEqual(self.sent(), [])
         self.assertEqual(self.events(), [
-            "ctx: demo 200000 tokens, at or above 200000: soft line not sent: "
+            "ctx: demo 400000 tokens, at or above 400000: soft line not sent: "
             "session: no input bar in the session"])
 
     def test_a_mark_of_another_start_counts_as_no_mark(self):
@@ -1003,11 +1008,11 @@ class WaitContextTest(WaitCase):
         earlier = self.start - datetime.timedelta(hours=2)
         (self.lock_dir / "jig-implementer.ctx").write_text(
             f"start={earlier.isoformat()}\nsoft\nhard\n", encoding="utf-8")
-        self.readout(200000)
+        self.readout(400000)
         process = self.start_wait()
         self.polled(process)
         self.ends_on_the_report(process)
-        self.assertEqual(self.sent(), [SOFT_LINE.format(200000)])
+        self.assertEqual(self.sent(), [SOFT_LINE.format(400000)])
         self.assertEqual(self.mark(), [f"start={self.start.isoformat()}", "soft"])
 
     def test_two_waits_at_once_on_one_start_send_each_line_once(self):
@@ -1017,19 +1022,19 @@ class WaitContextTest(WaitCase):
         # Under load a wait writes its event line a while after its send, so the test
         # looks until both are there, then lets each wait poll again: a second send of
         # a line would show by then.
-        self.readout(199999)
+        self.readout(399999)
         first, second = self.start_wait(), self.start_wait()
         self.polled(first, second)
-        self.readout(200000)
+        self.readout(400000)
         self.polled(first, second)
         self.arrived(lambda: self.sent() and len(self.events()) >= 1)
         self.polled(first, second)
-        self.assertEqual(self.sent(), [SOFT_LINE.format(200000)])
-        self.readout(230000)
+        self.assertEqual(self.sent(), [SOFT_LINE.format(400000)])
+        self.readout(430000)
         self.polled(first, second)
         self.arrived(lambda: len(self.sent()) >= 2 and len(self.events()) >= 2)
         self.polled(first, second)
-        self.assertEqual(self.sent(), [SOFT_LINE.format(200000), HARD_LINE.format(230000)])
+        self.assertEqual(self.sent(), [SOFT_LINE.format(400000), HARD_LINE.format(430000)])
         self.assertEqual(len(self.events()), 2, self.events())
 
     def test_a_limit_that_is_not_a_number_is_refused(self):
@@ -1040,9 +1045,10 @@ class WaitContextTest(WaitCase):
                 self.assertIn(name, result.stderr)
 
     def test_the_limits_of_jig_ctx_do_not_reach_jig_wait(self):
-        # The orchestrator's own lower limits are in the environment of each wait it
-        # starts; a unit at 199999 tokens is still under the unit limits.
-        self.readout(199999)
+        # Lower limits for jig ctx in the environment of a wait, as an orchestrator
+        # account may still set them, do not reach the unit: at 399999 tokens it is
+        # still under the unit limits.
+        self.readout(399999)
         process = self.start_wait(JIG_CTX_SOFT="150000", JIG_CTX_HARD="180000")
         self.polled(process)
         self.assertEqual(self.sent(), [])
@@ -1053,8 +1059,29 @@ class WaitContextTest(WaitCase):
         self.readout(160000)
         process = self.start_wait(JIG_UNIT_CTX_SOFT="150000", JIG_UNIT_CTX_HARD="170000")
         self.polled(process)
-        self.assertEqual(self.sent(), [SOFT_LINE.format(160000).replace("200000", "150000")])
+        self.assertEqual(self.sent(), [SOFT_LINE.format(160000).replace("400000", "150000")])
         self.ends_on_the_report(process)
+
+    def test_a_unit_soft_setting_below_the_default_holds(self):
+        # JIG_UNIT_CTX_SOFT=200000 alone: a reading of 200000 tokens, half the default
+        # soft limit, gets the soft line with 200000 as its limit.
+        self.readout(200000)
+        process = self.start_wait(JIG_UNIT_CTX_SOFT="200000")
+        self.polled(process)
+        self.ends_on_the_report(process)
+        self.assertEqual(self.sent(), [SOFT_LINE.format(200000).replace("400000", "200000")])
+        self.assertEqual(self.events(),
+                         ["ctx: demo 200000 tokens, at or above 200000: soft line sent"])
+
+    def test_usage_text_gives_the_default_unit_limits(self):
+        # The text of jig wait names 400000 and 430000 as the unit defaults and none of
+        # the lower limits of earlier releases, so that no reader of it adds a prefix of
+        # settings to the watcher or to jig batch.
+        text = " ".join(load_wait().__doc__.split())
+        self.assertIn("JIG_UNIT_CTX_SOFT and JIG_UNIT_CTX_HARD, 400000 and 430000 tokens by "
+                      "default", text)
+        for old in ("200000", "230000", "150000", "180000"):
+            self.assertNotIn(old, text)
 
 
 class Ended(Exception):

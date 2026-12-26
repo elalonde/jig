@@ -24,11 +24,13 @@ import time
 
 DEFAULT_DIR = "/run/jig/ctx"
 
-# The limits in tokens, for every session: at the soft one a session starts no new
-# step, at the hard one it stops. JIG_CTX_SOFT and JIG_CTX_HARD set others for jig ctx,
-# JIG_UNIT_CTX_SOFT and JIG_UNIT_CTX_HARD for jig wait.
-SOFT_LIMIT = 200000
-HARD_LIMIT = 230000
+# The default limits in tokens, the same for every role: at the soft one a session
+# starts no new step, at the hard one it stops after its last pushed commit. The
+# orchestrator gets its harness base on top of both (see harness_base), so its account
+# needs no limit settings of its own. JIG_CTX_SOFT and JIG_CTX_HARD override the defaults
+# for jig ctx, JIG_UNIT_CTX_SOFT and JIG_UNIT_CTX_HARD for jig wait.
+SOFT_LIMIT = 400000
+HARD_LIMIT = 430000
 # jig ctx adds the harness base of the project, CTX_BASE, to both of its limits. A larger
 # base than this is taken for a typing error, because it would let a session run on far
 # past the point where it should stop.
