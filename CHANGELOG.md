@@ -5,6 +5,65 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.27
+
+What changed: `jig ctx` and `jig wait` now have the default limits
+400000 tokens (start no new step) and 430000 tokens (stop after the
+last complete pushed commit) for every role: the orchestrator, the spec
+writer, the implementer and a reviewer. Up to jig 0.10.26 the defaults
+were 200000 and 230000. The orchestrator keeps its harness base: with
+`CTX_BASE` in the conf file of the project, its limits are the base
+plus 400000 and the base plus 430000, and its account needs no
+`JIG_CTX_SOFT` and no `JIG_CTX_HARD` settings. The four settings
+`JIG_CTX_SOFT`, `JIG_CTX_HARD`, `JIG_UNIT_CTX_SOFT` and
+`JIG_UNIT_CTX_HARD` stay as overrides, with the same names and the same
+meaning. Because `jig wait` now sends its lines at 400000 and 430000
+tokens by default, the watcher and `jig batch` need no prefix
+`JIG_UNIT_CTX_SOFT=... JIG_UNIT_CTX_HARD=...` any more. The templates
+of `jig new` say 400k and 430k: the unit rules of `CLAUDE.md`, and the
+text on the limits of `ORCHESTRATOR.md`, which no longer names a limit
+of the units. The bullet "Batches" of the `ORCHESTRATOR.md` template
+now sizes each task for a context of up to 400k tokens: the steps that
+read the same files go into one task, no work is split only to stay
+under the old limit of 200k, and each task gets its expected minutes
+for that size.
+
+Files and formats: no file, path, ledger format or config key changes.
+The usage texts of `jig ctx` and `jig wait` give the new defaults.
+Changed files: `lib/jig_context.py`, `libexec/jig-ctx`,
+`libexec/jig-wait`, `templates/new/dev/CLAUDE.md`,
+`templates/new/dev/impl/orch/ORCHESTRATOR.md`, and the tests
+`tests/test_jig_ctx.py`, `tests/test_jig_wait.py`,
+`tests/test_jig_new.py` and `tests/test_jig_orch.py`.
+
+Migration: the orchestrator of each running project does these steps
+at its upgrade to 0.10.27.
+1. It copies the new template text into its own files: the bullet of
+   the unit rules on `jig ctx` from the `CLAUDE.md` template into its
+   `CLAUDE.md`; and from the `ORCHESTRATOR.md` template into its
+   `ORCHESTRATOR.md`, the text on the limits in the part "Session
+   rules" (the exit codes of `jig ctx`, the limits of the orchestrator
+   and the measure of the base) and the bullet "Batches" of the part
+   "The job".
+2. It removes its own 400k lines: the lines on the limits in the
+   project parts of its `CLAUDE.md` and `ORCHESTRATOR.md`, the lines of
+   its ready prompts that only say the limit again, and the prefix
+   `JIG_UNIT_CTX_SOFT=... JIG_UNIT_CTX_HARD=...` of its starts of the
+   watcher and of `jig batch`.
+3. Settings of the orchestrator account with `JIG_CTX_SOFT=400000` and
+   `JIG_CTX_HARD=430000` can stay, because they equal the defaults. It
+   removes each other value of `JIG_CTX_SOFT` and `JIG_CTX_HARD` from
+   the settings of its account. A session reads the settings of the
+   account at its start, so the change takes effect in its next
+   session.
+4. A paused project does nothing until its resume, and then does these
+   steps with its upgrade.
+No restart of the loop is needed: each run of `jig ctx` and of `jig
+wait` reads its defaults at its start. A watcher or a `jig batch` that
+started before the upgrade can keep the environment and the defaults
+of its start until it exits, so the orchestrator removes the prefix at
+the next start of each.
+
 ## 0.10.26
 
 What changed: the loop now wakes the orchestrator when one worker account
