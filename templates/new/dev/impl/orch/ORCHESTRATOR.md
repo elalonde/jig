@@ -64,7 +64,12 @@ blocks that need sudo or his GitHub login.
   to Eric with a recommendation.
 - Batches: take first the units that unblock the most later work. At most 6
   units per batch, every prompt written before the batch starts; the first
-  batch of a project is at most 2 hours. "Running a batch" below says how.
+  batch of a project is at most 2 hours. Size each task for a context of up
+  to 400k tokens: put the steps that read the same files into one task, do
+  not split work only to stay under the old limit of 200k, and give each
+  task its expected minutes for that size. A task that reads the same files
+  as the task before it reads them again, and 400k holds more work in one
+  task. "Running a batch" below says how.
 - Gaps: sort each IQ at once into one of three classes.
   (a) The answer is in the approved spec or public docs: answer it in
   `QUESTIONS.md` with the section, re-queue the unit, and file a should-fix
@@ -467,34 +472,34 @@ each move of `BRANCH` stays an owner block that Eric runs.
 - After each step, run `jig ctx`. It prints the context size that the status
   line wrote for this session, and its exit code says what to do next:
   - 0: go on.
-  - 3, at the soft limit, 150k tokens above the harness base: roll over. Start no new step. Finish the step in
+  - 3, at the soft limit, 400k tokens above the harness base: roll over. Start no new step. Finish the step in
     hand, write `state.md` and `handoff.md`, commit them, and end the session:
     stop every background shell and the watcher, but not a detached
     `jig batch`, then run `jig orch @PROJECT@ rollover`. The supervisor starts a fresh session.
-  - 4, at the hard limit, 180k tokens above the harness base: exit after the
+  - 4, at the hard limit, 430k tokens above the harness base: exit after the
     current tool call. Stop every
     background shell and the watcher, but not a detached `jig batch`, then
     run `jig orch @PROJECT@ rollover`.
   - 2, no size: go on. A fresh session has none until its status line first
     writes, within about a minute. When it lasts longer, name it in the next
     update.
-- The limits of the orchestrator are 150k and 180k tokens above the harness
-  base. The harness is the context that a session holds before its work
-  starts: the system prompt, the tools, the plugins, the skills, the MCP
-  servers and the memory files, such as `CLAUDE.md`. This account sets
-  `JIG_CTX_SOFT=150000` and `JIG_CTX_HARD=180000` in its settings, and the
-  base is the key `CTX_BASE` of `~/.config/jig/@PROJECT@.conf` of this
-  account; `jig ctx` adds the base to both limits. The units keep 200k and
-  230k, and their accounts have no `CTX_BASE`.
+- The limits of the orchestrator are 400k and 430k tokens above the harness
+  base, the default limits of `jig ctx`. The harness is the context that a
+  session holds before its work starts: the system prompt, the tools, the
+  plugins, the skills, the MCP servers and the memory files, such as
+  `CLAUDE.md`. This account needs no `JIG_CTX_SOFT` and `JIG_CTX_HARD`
+  settings, and the base is the key `CTX_BASE` of
+  `~/.config/jig/@PROJECT@.conf` of this account; `jig ctx` adds the base
+  to both limits.
 - To measure the base: start Claude Code in a new tmux session of this
   account, in the `-dev` clone, with the settings of the account. Its first
   message is the one line `Reply with OK and nothing else.` After the reply,
   and after the status line has written the readout of that tmux session,
   `jig ctx <tmux session>` prints it: its tokens are the base. End that
   session, and write the base into `CTX_BASE`. Write it only when this
-  account has 150000 and 180000 in `JIG_CTX_SOFT` and `JIG_CTX_HARD`, not
-  fixed sums with the harness in them, because a base on top of such a sum
-  rolls the orchestrator over too late.
+  account has no `JIG_CTX_SOFT` and `JIG_CTX_HARD` settings, or 400000 and
+  430000 in them, not fixed sums with the harness in them, because a base
+  on top of such a sum rolls the orchestrator over too late.
 - A change of a plugin, a skill, an MCP server or a memory file changes the
   harness: it needs a new base, not new limits. Measure the base again and
   write it; the next run of `jig ctx` uses it.

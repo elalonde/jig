@@ -65,7 +65,7 @@ This section holds in a project with `reference` yes in the project profile.
 - After each step, write `~/ws/reviews/@PROJECT@/<ID>-progress.md`. A fresh
   session with the same prompt continues from the first step not marked done.
 - After each step, run `jig ctx`. At exit 0 or 2, go on. At exit 3 (about
-  200k tokens of context), start no new step. At exit 4 (about 230k), stop
+  400k tokens of context), start no new step. At exit 4 (about 430k), stop
   after the last complete pushed commit, with a clean tree. At exit 3 or 4,
   still write, commit and push the report: the report is no new step.
 - `OK` in a report means that every step of the prompt is done. A unit that

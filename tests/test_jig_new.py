@@ -454,14 +454,15 @@ class JigNewTest(JigNewCase):
         self.assertNotIn("each other end gives the line", text)
 
     def test_made_claude_md_has_the_context_limits_and_the_run_of_jig_ctx_after_each_step(self):
-        # A unit of a new project learns its limits, 200k and 230k, what each exit code of
+        # A unit of a new project learns its limits, 400k and 430k, what each exit code of
         # jig ctx asks of it, that the report is still written at a limit, and what OK and
-        # STOPPED mean, each rule said once in two bullets; the old limits of 250k and
-        # 280k, and the longer bullets that said the limits twice, are gone.
+        # STOPPED mean, each rule said once in two bullets; the old limits of 200k and
+        # 230k, and of 250k and 280k before them, and the longer bullets that said the
+        # limits twice, are gone.
         text = self.made_text("CLAUDE.md")
         for rule in ("- After each step, run `jig ctx`. At exit 0 or 2, go on. At exit 3 "
-                     "(about 200k tokens of context), start no new step. At exit 4 (about "
-                     "230k), stop after the last complete pushed commit, with a clean tree. "
+                     "(about 400k tokens of context), start no new step. At exit 4 (about "
+                     "430k), stop after the last complete pushed commit, with a clean tree. "
                      "At exit 3 or 4, still write, commit and push the report: the report is "
                      "no new step.",
                      "- `OK` in a report means that every step of the prompt is done. A unit "
@@ -476,7 +477,7 @@ class JigNewTest(JigNewCase):
                     "the limits above still hold",
                     "the unit still writes, commits and pushes its report",
                     "takes any `OK` for done",
-                    "250k", "280k"):
+                    "200k", "230k", "250k", "280k"):
             self.assertNotIn(old, text)
 
     def test_made_orchestrator_md_gives_no_old_context_limit(self):
@@ -954,25 +955,53 @@ class JigNewTest(JigNewCase):
         self.assertNotIn("has no option for this rule", policy)
 
     def test_standing_prompt_counts_the_orchestrator_limits_above_the_harness_base(self):
-        # The orchestrator's limits are 150k and 180k above the harness base, set in two
-        # settings of the account, with the base in the conf file of the project; the
-        # prompt says how to measure the base, and that a change of the harness needs a
-        # new base, not new limits.
+        # The orchestrator's limits are the defaults of jig ctx, 400k and 430k above the
+        # harness base, with no limit settings in the account and the base in the conf
+        # file of the project; the prompt says how to measure the base, and that a change
+        # of the harness needs a new base, not new limits. It names no limit of the
+        # units, which have the same defaults.
         flat = self.made_text("impl/orch/ORCHESTRATOR.md")
-        for rule in ("The limits of the orchestrator are 150k and 180k tokens above the "
-                     "harness base.",
-                     "This account sets `JIG_CTX_SOFT=150000` and `JIG_CTX_HARD=180000` in "
-                     "its settings, and the base is the key `CTX_BASE` of "
-                     "`~/.config/jig/demo.conf` of this account",
-                     "The units keep 200k and 230k",
+        for rule in ("The limits of the orchestrator are 400k and 430k tokens above the "
+                     "harness base, the default limits of `jig ctx`.",
+                     "This account needs no `JIG_CTX_SOFT` and `JIG_CTX_HARD` settings, and "
+                     "the base is the key `CTX_BASE` of `~/.config/jig/demo.conf` of this "
+                     "account",
                      "Its first message is the one line `Reply with OK and nothing else.`",
                      "`jig ctx <tmux session>` prints it: its tokens are the base.",
-                     "Write it only when this account has 150000 and 180000 in "
-                     "`JIG_CTX_SOFT` and `JIG_CTX_HARD`, not fixed sums",
+                     "Write it only when this account has no `JIG_CTX_SOFT` and "
+                     "`JIG_CTX_HARD` settings, or 400000 and 430000 in them, not fixed sums",
                      "A change of a plugin, a skill, an MCP server or a memory file changes "
                      "the harness: it needs a new base, not new limits."):
             self.assertIn(rule, flat)
-        self.assertNotIn("at about 200k tokens: roll over", flat)
+        for old in ("at about 200k tokens: roll over", "The units keep",
+                    "This account sets `JIG_CTX_SOFT"):
+            self.assertNotIn(old, flat)
+
+    def test_made_files_give_one_limit_for_every_role_and_size_each_task_for_it(self):
+        # A new project's CLAUDE.md and ORCHESTRATOR.md say 400k and 430k, and name none
+        # of the older figures 200k, 230k, 150k and 180k as a limit, because an
+        # orchestrator that reads one of them may set its account back to it. The one
+        # 200k left is the old limit that the planning rule of the bullet "Batches"
+        # names. Neither file gives a limit setting to put in front of the watcher or
+        # jig batch.
+        claude = self.made_text("CLAUDE.md")
+        path = self.home / "ws/src/demo-dev/impl/orch/ORCHESTRATOR.md"
+        orchestrator = " ".join(path.read_text(encoding="utf-8").split())
+        for text in (claude, orchestrator):
+            self.assertIn("400k", text)
+            self.assertIn("430k", text)
+            for old in ("230k", "150k", "180k", "200000", "230000", "150000", "180000",
+                        "JIG_UNIT_CTX", "JIG_CTX_SOFT=", "JIG_CTX_HARD="):
+                self.assertNotIn(old, text)
+        self.assertNotIn("200k", claude)
+        planning = ("- Batches: take first the units that unblock the most later work. At "
+                    "most 6 units per batch, every prompt written before the batch starts; "
+                    "the first batch of a project is at most 2 hours. Size each task for a "
+                    "context of up to 400k tokens: put the steps that read the same files "
+                    "into one task, do not split work only to stay under the old limit of "
+                    "200k, and give each task its expected minutes for that size.")
+        self.assertEqual(orchestrator.count(planning), 1)
+        self.assertEqual(orchestrator.count("200k"), 1)
 
     def test_standing_prompt_keeps_only_defects_likely_to_fail_as_must_fix(self):
         # A must-fix finding stops the loop for a fix unit, so a code defect earns it
@@ -1159,11 +1188,11 @@ class JigNewTest(JigNewCase):
         # the rollover there out.
         flat = self.made_text("impl/orch/ORCHESTRATOR.md")
         only = "Roll over only when `jig ctx` exits 3 or 4, never at a batch boundary."
-        for rule in ("3, at the soft limit, 150k tokens above the harness base: roll over. "
+        for rule in ("3, at the soft limit, 400k tokens above the harness base: roll over. "
                      "Start no new step. Finish the step "
                      "in hand, write `state.md` and `handoff.md`, commit them, and end the "
                      "session",
-                     "4, at the hard limit, 180k tokens above the harness base: exit after "
+                     "4, at the hard limit, 430k tokens above the harness base: exit after "
                      "the current tool call. Stop every "
                      "background shell and the watcher, but not a detached `jig batch`, then "
                      "run `jig orch demo rollover`.", only):
@@ -1312,8 +1341,8 @@ class JigNewTest(JigNewCase):
         self.assertNotIn("will be in `prefs.md`", orchestrator)
         flat = " ".join(orchestrator.split())
         for rule in ("After each step, run `jig ctx`.",
-                     "3, at the soft limit, 150k tokens above the harness base: roll over.",
-                     "4, at the hard limit, 180k tokens above the harness base: exit after "
+                     "3, at the soft limit, 400k tokens above the harness base: roll over.",
+                     "4, at the hard limit, 430k tokens above the harness base: exit after "
                      "the current tool call.",
                      "a rollover does not affect it",
                      "Its first message to the console is its first update: a summary of "
@@ -1321,7 +1350,6 @@ class JigNewTest(JigNewCase):
                      "`handoff.md`."):
             self.assertIn(rule, flat)
         self.assertNotIn("120k", orchestrator)
-        # 150k is now the soft limit above the harness base, never a limit of its own.
         self.assertNotIn("about 150k", orchestrator)
 
     def test_made_claude_md_has_the_comment_standard_with_rules_a_to_g(self):
