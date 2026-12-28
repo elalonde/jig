@@ -173,11 +173,22 @@ class JigWaitTest(WaitCase):
     def wait(self, settings=FAST, unit="demo"):
         return self.tool("wait", "jig", unit, **settings)
 
-    def test_wait_ends_on_the_report_commit(self):
+    def reported_unit(self):
+        """Run the unit demo in the implementer account, with its report already on origin."""
         self.write_lock()
         self.set_screen("implementer", NORMAL_SCREEN)
         self.push_subject("status: demo start")
         self.push_subject("log: demo")
+
+    def spec_session_with_reference_text(self):
+        """Run a session of the spec writer whose screen shows text of the reference."""
+        self.write_lock(account="specwriter", session="jig-spec-demo")
+        self.set_screen("specwriter", "REFERENCE TEXT\n" + NORMAL_SCREEN)
+        # A state file that does not parse ends the wait with the screen.
+        self.set_state("specwriter", "not a state line\n")
+
+    def test_wait_ends_on_the_report_commit(self):
+        self.reported_unit()
         result = self.wait(FAST)
         self.assertEqual(result.returncode, REPORT, result.stdout + result.stderr)
         self.assertIn("report commit", result.stdout)
@@ -209,10 +220,7 @@ class JigWaitTest(WaitCase):
         # or two fetches at once make the command fail. So after a wait that ends on the
         # report, the clone's view of origin is still the one from before the report.
         before = self.clone_ref("refs/remotes/origin/master")
-        self.write_lock()
-        self.set_screen("implementer", NORMAL_SCREEN)
-        self.push_subject("status: demo start")
-        self.push_subject("log: demo")
+        self.reported_unit()
         result = self.wait(FAST)
         self.assertEqual(result.returncode, REPORT, result.stdout + result.stderr)
         self.assertEqual(self.clone_ref("refs/remotes/origin/master"), before)
@@ -342,10 +350,7 @@ class JigWaitTest(WaitCase):
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
     def test_wait_prints_no_screen_for_the_specwriter_account(self):
-        self.write_lock(account="specwriter", session="jig-spec-demo")
-        self.set_screen("specwriter", "REFERENCE TEXT\n" + NORMAL_SCREEN)
-        # A state file that does not parse ends the wait with the screen.
-        self.set_state("specwriter", "not a state line\n")
+        self.spec_session_with_reference_text()
         result = self.wait()
         self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
         self.assertNotIn("REFERENCE TEXT", result.stdout + result.stderr)
@@ -372,10 +377,7 @@ class JigWaitTest(WaitCase):
 
     def test_wait_prints_no_screen_for_the_specwriter_account_with_the_clean_room_on(self):
         self.set_profile("clean room: on")
-        self.write_lock(account="specwriter", session="jig-spec-demo")
-        self.set_screen("specwriter", "REFERENCE TEXT\n" + NORMAL_SCREEN)
-        # A state file that does not parse ends the wait with the screen.
-        self.set_state("specwriter", "not a state line\n")
+        self.spec_session_with_reference_text()
         result = self.wait()
         self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
         self.assertNotIn("REFERENCE TEXT", result.stdout + result.stderr)
@@ -384,10 +386,7 @@ class JigWaitTest(WaitCase):
 
     def test_wait_prints_the_specwriter_screen_with_the_clean_room_off(self):
         self.set_profile("clean room: off")
-        self.write_lock(account="specwriter", session="jig-spec-demo")
-        self.set_screen("specwriter", "REFERENCE TEXT\n" + NORMAL_SCREEN)
-        # A state file that does not parse ends the wait with the screen.
-        self.set_state("specwriter", "not a state line\n")
+        self.spec_session_with_reference_text()
         result = self.wait()
         self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
         self.assertIn("REFERENCE TEXT", result.stdout)
@@ -400,10 +399,7 @@ class JigWaitTest(WaitCase):
             with self.subTest(lines):
                 if lines:
                     self.set_profile(*lines)
-                self.write_lock(account="specwriter", session="jig-spec-demo")
-                self.set_screen("specwriter", "REFERENCE TEXT\n" + NORMAL_SCREEN)
-                # A state file that does not parse ends the wait with the screen.
-                self.set_state("specwriter", "not a state line\n")
+                self.spec_session_with_reference_text()
                 result = self.wait()
                 self.assertEqual(result.returncode, STATE_FAULT, result.stdout + result.stderr)
                 self.assertNotIn("REFERENCE TEXT", result.stdout + result.stderr)
