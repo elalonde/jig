@@ -55,7 +55,13 @@ trusted in Claude Code before the session starts, so that no session waits at a
 dialog that nobody answers. Before it starts the session, the worker writes the line
 "starting <time>" to the unit's state file, ~/ws/reviews/<project>/<ID>-state, in place
 of an old one, and passes its path to Claude Code as JIG_UNIT_STATE, so that the hooks
-write the state of the session there. JIG_SSH holds the ssh command, and tests set it. Exits 1 on a refusal; 2 on a usage error.
+write the state of the session there. JIG_SSH holds the ssh command, and tests set it.
+
+IMPL_ACCOUNT of the conf file may name more than one implementer account, split by
+spaces, so that two implementer units of one project run at once, one in each; each
+has its own lock, clones and approved worktree. A line "implementer: <folder>" of the
+section Directories holds for each of them, with ~/ read in the home of the account
+of the session. Exits 1 on a refusal; 2 on a usage error.
 """
 
 import argparse
@@ -221,10 +227,12 @@ def session_folders(conf, project, account, role):
     the kickoff record. Each line of that section that jig cannot read is reported on
     stderr. A folder outside the approved list of the account is refused.
     """
-    homes = jig_dirs.homes_of(conf)
+    # With two implementer accounts, a line of the word implementer gives each of them
+    # the folder in its own home, so ~/ is read in the home of this account.
+    homes = jig_dirs.homes_of(conf, account)
     word = jig_dirs.word_of(conf, account)
     found, problems = jig_dirs.read_directories(jig_profile.read_record(conf["REPO"]),
-                                                homes, project)
+                                                homes, project, jig_dirs.every_home(conf))
     for line in problems:
         print(line, file=sys.stderr, flush=True)
     extra = found.get(word, [])

@@ -501,6 +501,51 @@ class DirectoriesTest(DirectoriesCase):
         self.assertEqual(problems, [jig_dirs.UNREADABLE.format(number=6)])
 
 
+class TwoImplementerHomesTest(DirectoriesCase):
+    """IMPL_ACCOUNT names two accounts, each with a fixture home of its own."""
+
+    conf = {"ORCH_ACCOUNT": "boss", "SPEC_ACCOUNT": "writer", "IMPL_ACCOUNT": "first second"}
+    database = {"boss": "/h/orch", "writer": "/h/spec", "first": "/h/first",
+                "second": "/h/second"}
+
+    def setUp(self):
+        def getpwnam(name):
+            if name not in self.database:
+                raise KeyError(name)
+            return mock.Mock(pw_dir=self.database[name])
+
+        patcher = mock.patch("pwd.getpwnam", getpwnam)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_line_of_the_implementer_reads_the_home_of_the_account_of_the_session(self):
+        # A session of the second account reads ~/ in its own home, and a session of
+        # the first in the home of the first.
+        homes = jig_dirs.homes_of(self.conf, "second")
+        folders, problems = self.read("implementer: ~/x", homes=homes)
+        self.assertEqual((folders["implementer"], problems), (["/h/second/x"], []))
+        homes = jig_dirs.homes_of(self.conf, "first")
+        folders, _ = self.read("implementer: ~/x", homes=homes)
+        self.assertEqual(folders["implementer"], ["/h/first/x"])
+
+    def test_without_an_account_each_word_reads_the_home_of_the_first_account_of_its_key(self):
+        self.assertEqual(jig_dirs.homes_of(self.conf),
+                         {"orchestrator": "/h/orch", "specwriter": "/h/spec",
+                          "implementer": "/h/first"})
+
+    def test_the_reference_of_the_other_implementer_is_kept_from_a_session_of_one(self):
+        # The home of the first account is not the home of the session, yet a line that
+        # names its reference by path gives nothing, as in every home of the project.
+        homes = jig_dirs.homes_of(self.conf, "second")
+        text = "\n".join(["## Directories", "implementer: /h/first/ws/ref/demo", ""])
+        folders, problems = jig_dirs.read_directories(text, homes, PROJECT,
+                                                      jig_dirs.every_home(self.conf))
+        self.assertEqual(folders["implementer"], [])
+        self.assertEqual(problems, [jig_dirs.UNREADABLE.format(number=2)])
+        self.assertEqual(jig_dirs.every_home(self.conf),
+                         ["/h/orch", "/h/spec", "/h/first", "/h/second"])
+
+
 class ApprovedListTest(unittest.TestCase):
     conf = {"ORCH_ACCOUNT": "orchestrator", "SPEC_ACCOUNT": "specwriter",
             "IMPL_ACCOUNT": "implementer", "REV_ACCOUNT": "specwriter implementer"}

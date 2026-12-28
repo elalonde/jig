@@ -139,10 +139,12 @@ lets a release pass with CI not green, and it covers the row too.
     all exit 0. jig terms check reads an archive as its compressed bytes, so a term
     in a file that only the package holds is found only in the unpacked copy.
   the rows of checks.tsv: every row must have the form that jig run-check reads,
-    its cap and weight included, also a row of another account. A row of the
-    implementer account runs through jig run-check and must exit 0; a heavy row may
-    first wait there for a heavy slot of the host, and jig run-check's lines about
-    the wait are printed as they come. A row of the implementer account that only
+    its cap and weight included, also a row of another account. A row of an
+    implementer account, any account that IMPL_ACCOUNT of the conf file names (it
+    may name more than one, split by spaces; implementer when it names none), runs
+    here through jig run-check and must exit 0, whichever of them it names; a heavy
+    row may first wait there for a heavy slot of the host, and jig run-check's lines
+    about the wait are printed as they come. A row of an implementer account that only
     makes targets of the clean-clone proof does not run and gets no exit file. Its
     command, split into words at each run of spaces with no shell quoting and no
     expansion, is make, -C, ../<project> and one or more targets that the proof
@@ -388,7 +390,6 @@ DEFAULT_CI_WAIT = 1800
 CI_RUN_WAIT_SECONDS = 20 * 60
 CI_RUN_POLL_SECONDS = 30
 SRV_ROOT = "/srv/jig"
-DEFAULT_IMPL_ACCOUNT = "implementer"
 GITHUB_API = "https://api.github.com"
 GITHUB_WEB = "https://github.com"
 VERSION_FORM = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
@@ -884,7 +885,9 @@ class Prepare:
         self.dev = pathlib.Path(conf["REPO"])
         self.product = product_clone(self.dev)
         self.line = conf["BRANCH"]
-        self.impl_account = conf.get("IMPL_ACCOUNT") or DEFAULT_IMPL_ACCOUNT
+        # Each implementer account runs the rows of every one of them, so a row of any
+        # of them runs here and has no copy of its exit file to read.
+        self.implementers = jig_units.implementer_accounts(conf)
         self.releases = pathlib.Path(os.path.expanduser(f"~/ws/reviews/{project}/release"))
         self.scratch_root = scratch_root(project, conf)
         self.build_folder = self.scratch_root / BUILD_FOLDER.format(project=project)
@@ -1582,9 +1585,9 @@ class Prepare:
         # The copies cost nothing to read, so a stale one stops the release before the
         # long rows run.
         for name, account, _ in rows:
-            if name == self.skip_check and account != self.impl_account:
+            if name == self.skip_check and account not in self.implementers:
                 self.say_skipped()
-            elif account != self.impl_account:
+            elif account not in self.implementers:
                 problem = copy_problem(srv / "checks" / self.project / f"{name}.exit",
                                        self.dev, self.line)
                 if problem:
@@ -1593,12 +1596,12 @@ class Prepare:
         # on the release commit, in a new clone, and passed, so a row that only makes
         # those targets in the product clone would take its long time again for nothing.
         for name, account, command in rows:
-            if name == self.skip_check and account == self.impl_account:
+            if name == self.skip_check and account in self.implementers:
                 self.say_skipped()
-            elif account == self.impl_account and covered_by_proof(command, self.project):
+            elif account in self.implementers and covered_by_proof(command, self.project):
                 print(f"jig release: the row {name}: covered by the clean-clone proof of "
                       f"{self.commit}", flush=True)
-            elif account == self.impl_account:
+            elif account in self.implementers:
                 # A heavy row may wait for a slot of the host; its wait lines show here
                 # while it waits, not only in the log.
                 code, output = self.logged([ROOT / "libexec" / "jig-run-check", self.project,

@@ -320,7 +320,8 @@ def section_folders(project, account, working_directory):
     if word is None:
         return []
     found, _ = jig_dirs.read_directories(jig_profile.read_record(conf["REPO"]),
-                                         jig_dirs.homes_of(conf), project)
+                                         jig_dirs.homes_of(conf, account), project,
+                                         jig_dirs.every_home(conf))
     return [from_home(folder, account, working_directory) for folder in found[word]]
 
 

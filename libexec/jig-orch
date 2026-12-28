@@ -1774,9 +1774,10 @@ class Orch:
         that the session does not wait at a dialog, with a line to say for each mark
         set or not set, and the result is the folders to pass and None.
         """
-        homes = jig_dirs.homes_of(self.conf)
+        homes = jig_dirs.homes_of(self.conf, self.account)
         found, problems = jig_dirs.read_directories(jig_profile.read_record(self.clone),
-                                                    homes, self.project)
+                                                    homes, self.project,
+                                                    jig_dirs.every_home(self.conf))
         for line in [] if quiet else problems:
             warn(line)
         extra = found["orchestrator"]

@@ -549,6 +549,45 @@ class RunCheckCopyTest(RunCheckCase):
         self.assertEqual(list(self.checks.iterdir()), [])
 
 
+class RunCheckTwoImplementersTest(RunCheckCase):
+    """The conf names two implementer accounts: another one first, then the account of the tests."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_conf(f"someone-else {ACCOUNT}")
+        self.git_init(self.dev)
+        self.git_commit_all(self.dev)
+        self.checks = self.srv / "checks" / "jig"
+        self.checks.mkdir(parents=True)
+
+    def test_row_of_the_other_implementer_runs_here_and_writes_no_copy(self):
+        # The row names the first implementer account; the second one runs it, records
+        # its result like a row of its own, and leaves no copy for a release to read.
+        result = self.in_session("jig-impl-demo", "jig", "elsewhere")
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(self.recorded("elsewhere"), "0\n")
+        self.assertTrue((self.dev / "ran.txt").exists())
+        self.assertEqual(list(self.checks.iterdir()), [])
+
+    def test_row_of_this_account_writes_no_copy_when_it_is_named_second(self):
+        # The account of the tests is the second word of the key, not its whole value:
+        # its own row still counts as an implementer row and leaves no copy.
+        result = self.in_session("jig-impl-demo", "jig", "passes")
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(self.recorded("passes"), "0\n")
+        self.assertEqual(list(self.checks.iterdir()), [])
+
+    def test_row_of_an_account_outside_the_implementers_is_still_refused(self):
+        # Only the implementer accounts share their rows: when someone-else is not one of
+        # them, its row is refused for the account, runs nothing and records nothing.
+        self.write_conf(f"third {ACCOUNT}")
+        result = self.in_session("jig-impl-demo", "jig", "elsewhere")
+        self.assert_refused(result)
+        self.assertIn("refused: account:", result[2])
+        self.assertFalse((self.dev / "ran.txt").exists())
+        self.assertEqual(list(self.checks.iterdir()), [])
+
+
 class RunCheckTermsTest(RunCheckCase):
     """The row terms names an implementer account that is not the account of the tests."""
 
@@ -582,6 +621,15 @@ class RunCheckTermsTest(RunCheckCase):
         result = self.in_session("jig-spec-demo", "jig", "other")
         self.assert_refused(result)
         self.assertFalse((self.dev / "ran.txt").exists())
+
+    def test_terms_runs_in_the_second_implementer_account_and_writes_no_copy(self):
+        # The conf names the account of the tests as the second of two implementer
+        # accounts: the row terms runs here, records 0, and leaves no copy.
+        self.write_accounts("the-spec-writer", f"the-implementer {ACCOUNT}")
+        result = self.in_session("jig-impl-demo", "jig", "terms")
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(self.recorded("terms"), "0\n")
+        self.assertEqual(list(self.checks.iterdir()), [])
 
     def test_terms_is_refused_in_an_account_of_neither_role(self):
         # The account names come from the conf file: when it names other accounts for

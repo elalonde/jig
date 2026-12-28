@@ -11,11 +11,15 @@ appended, so that a unit can narrow a check to the parts it touched.
 
 A unit is a tmux session named <project>-<role>-<ID>, and the ID comes from that name,
 so this runs only inside such a session of the same project, and only a row of the
-account that runs it. The row terms is the one exception: the term check, which looks
-for the project's private terms in the product, guards every commit to the product,
-and a spec writer who copies vectors commits to the product too. So that row runs in
-the account that runs it when that account is IMPL_ACCOUNT or SPEC_ACCOUNT of the
-conf file, whatever account the row names.
+account that runs it. IMPL_ACCOUNT of the conf file may name more than one implementer
+account, split by spaces, so that two implementer units of one project run at once; a
+row of any of them runs in each of them, since they share the implementer's work. A
+conf file without the key has the one implementer account implementer. The row terms
+is the other exception: the term check, which looks for the project's private terms in
+the product, guards every commit to the product, and a spec writer who copies vectors
+commits to the product too. So that row runs in the account that runs it when that
+account is one of IMPL_ACCOUNT or SPEC_ACCOUNT of the conf file, whatever account the
+row names.
 
 The output goes to ~/ws/reviews/<project>/<ID>-<name>.txt, with the wall time of
 the run as its last line, and the exit code alone to
@@ -23,9 +27,9 @@ the run as its last line, and the exit code alone to
 cap is killed with its process group and records 124. This exits with the recorded
 code; a refusal writes no exit file and exits 1, or 2 for a usage error.
 
-A row of an account other than IMPL_ACCOUNT of the conf file (implementer when the file
-names none) also leaves a copy of its exit file in <root>/checks/<project>/<name>.exit,
-where the implementer, who does not run that row, reads it before a release. <root> is
+A row of an account that IMPL_ACCOUNT does not name also leaves a copy of its exit file
+in <root>/checks/<project>/<name>.exit, where the implementer, who does not run that
+row, reads it before a release; a row of an implementer account leaves none. <root> is
 JIG_SRV, or /srv/jig. The copy holds two lines: the exit code, and the commit that HEAD
 of the -dev clone named when the check started, as 40 hex digits, so that the reader can
 tell whether the result still stands for the tree it releases. The copy of an earlier
@@ -108,8 +112,6 @@ clock = time.monotonic
 # The process table that group_runs reads; tests point it at a fixture folder.
 PROC = pathlib.Path("/proc")
 SRV_ROOT = "/srv/jig"
-# The account the conf template names; a conf file that names none means it.
-DEFAULT_IMPL_ACCOUNT = "implementer"
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 TERMS_ROW = "terms"
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
@@ -325,9 +327,12 @@ def run_check(project, name, words):
     repo = conf["REPO"]
     command, account, cap, weight = read_row(repo, name)
     current = pwd.getpwuid(os.getuid()).pw_name
+    implementers = jig_units.implementer_accounts(conf)
     allowed = {account}
+    if account in implementers:
+        allowed.update(implementers)
     if name == TERMS_ROW:
-        allowed.update(conf.get("IMPL_ACCOUNT", "").split())
+        allowed.update(implementers)
         allowed.update(conf.get("SPEC_ACCOUNT", "").split())
     if current not in allowed:
         jig_units.refuse("account", f"the row {name} runs in the account {account}, "
@@ -358,7 +363,7 @@ def run_check(project, name, words):
             env = dict(os.environ, **{jig_checks.HELD: str(slot.number)})
 
     copy, commit = None, None
-    if account != (conf.get("IMPL_ACCOUNT") or DEFAULT_IMPL_ACCOUNT):
+    if account not in implementers:
         root = pathlib.Path(os.environ.get("JIG_SRV") or SRV_ROOT)
         copy = root / "checks" / project / f"{name}.exit"
         commit = head_commit(repo)

@@ -30,6 +30,8 @@ LINE = "0.7"
 TOKEN = "planted-token-value"
 TERM = "zorblaxian"
 OTHER_ACCOUNT = "spec-fixture-account"
+# A second implementer account beside the account of the tests; no such account exists.
+SECOND_IMPLEMENTER = "impl-fixture-account"
 
 # The module itself, for the parts that are pure functions of git state.
 release = load_tool(RELEASE, "jig_release")
@@ -1661,6 +1663,38 @@ def process_runs(pid):
     except OSError:
         return False
     return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+class PrepareTwoImplementersTest(ReleaseCase):
+    """IMPL_ACCOUNT names two implementer accounts: another one, then the account of the tests."""
+
+    def setUp(self):
+        super().setUp()
+        write_conf_file(self.home, self.project, self.dev, LINE,
+                        IMPL_ACCOUNT=f"{SECOND_IMPLEMENTER} {ACCOUNT}")
+        self.add_rows(f"second\techo the second implementer row ran\t{SECOND_IMPLEMENTER}\t60")
+
+    def exit_file(self, name):
+        return self.home / "ws" / "reviews" / PROJECT / f"r{self.runs}-{name}.exit"
+
+    def test_prepare_runs_the_rows_of_both_implementers_and_reads_no_copy_of_them(self):
+        # No copy of an exit file exists for the row of the other implementer account:
+        # prepare passes all the same, having run that row itself beside the row of the
+        # account of the tests, and the recompute row of a third account keeps its copy.
+        result = self.prepare()
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(self.exit_file("passes").read_text(encoding="utf-8"), "0\n")
+        self.assertEqual(self.exit_file("second").read_text(encoding="utf-8"), "0\n")
+        copies = sorted(path.name for path in (self.srv / "checks" / PROJECT).iterdir())
+        self.assertEqual(copies, ["recompute.exit"])
+
+    def test_a_row_of_a_third_account_still_needs_its_copy(self):
+        # The copy of the recompute row, whose account neither key names, is missing:
+        # prepare fails at the rows and names that row, before it runs any of them.
+        (self.srv / "checks" / PROJECT / "recompute.exit").unlink()
+        self.assert_failed_at(self.prepare(), "the rows of checks.tsv",
+                              f"the row recompute of the account {OTHER_ACCOUNT}")
+        self.assertFalse(self.exit_file("second").exists())
 
 
 class PrepareSkipCheckTest(ReleaseCase):

@@ -39,6 +39,8 @@ UNIT_ID = worker.UNIT_ID
 # the reference. A conf file may name another spec account; this one is refused in
 # every project all the same.
 SPEC_ACCOUNT = "specwriter"
+# The implementer account of a conf file that names none, as the conf template writes it.
+DEFAULT_IMPL_ACCOUNT = "implementer"
 
 SSH_TIMEOUT_SECONDS = 60
 
@@ -90,6 +92,16 @@ def accounts(conf):
     for key in worker.ROLE_KEYS.values():
         named.extend(conf.get(key, "").split())
     return list(dict.fromkeys(named))
+
+
+def implementer_accounts(conf):
+    """Return the implementer accounts of a project, in the order of IMPL_ACCOUNT.
+
+    The key may name more than one account, so that two implementer units of one
+    project run at once, one in each. A conf file without the key means the one
+    account implementer, the name that the conf template gives.
+    """
+    return worker.role_accounts(conf, "impl") or [DEFAULT_IMPL_ACCOUNT]
 
 
 def is_spec_account(conf, account):

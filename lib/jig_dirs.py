@@ -79,15 +79,17 @@ def holds(outer, inner):
     return inner == outer or inner.startswith(outer.rstrip("/") + "/")
 
 
-def kept_from(account, homes, project):
+def kept_from(account, homes, project, others=()):
     """Return the folders that no line may give an account, in every home.
 
     The reference, ~/ws/ref, stays with the spec writer, and the product clone stays
     away from the orchestrator, who reads only the -dev repo. Each holds in the home
-    of every account, so that no line reaches another account's copy by its path.
+    of every account, the homes of homes and the homes in others, so that no line
+    reaches another account's copy by its path.
     """
     kept = []
-    for home in (home for home in homes.values() if home):
+    every = dict.fromkeys(home for home in (*homes.values(), *others) if home)
+    for home in every:
         if account != "specwriter":
             kept.append(absolute("~/" + REFERENCE_ROOT[2:], home))
         if account == "orchestrator":
@@ -95,7 +97,7 @@ def kept_from(account, homes, project):
     return kept
 
 
-def read_line_folder(account, folder, homes, project):
+def read_line_folder(account, folder, homes, project, others=()):
     """Return the absolute folder of one line, or None when jig cannot read it."""
     if not folder.startswith(("/", "~/")):
         return None
@@ -108,16 +110,18 @@ def read_line_folder(account, folder, homes, project):
     found = absolute(folder, home)
     # A folder above a kept one would give the kept one through its parent.
     if any(holds(kept, found) or holds(found, kept)
-           for kept in kept_from(account, homes, project)):
+           for kept in kept_from(account, homes, project, others)):
         return None
     return found
 
 
-def read_directories(text, homes, project):
+def read_directories(text, homes, project, others=()):
     """Read the section Directories of a kickoff record.
 
     text is the record, or None when there is none to read; homes maps each account
-    word of ACCOUNTS to its home, or to None when it has none. Return the folders of
+    word of ACCOUNTS to its home, or to None when it has none, as homes_of gives it
+    for the account of the session. others holds more homes, every_home of the conf
+    file, where the folders that no line may give hold too. Return the folders of
     each account, absolute and each once, in the order of the lines, and one
     UNREADABLE line for each line of the form that jig cannot read. jig follows no
     symbolic link here: the owner's approval of the record covers a link.
@@ -134,7 +138,7 @@ def read_directories(text, homes, project):
         account, colon, folder = line.partition(":")
         if not inside or not colon or account not in ACCOUNTS:
             continue
-        found = read_line_folder(account, folder.strip(), homes, project)
+        found = read_line_folder(account, folder.strip(), homes, project, others)
         if found is None:
             problems.append(UNREADABLE.format(number=number))
         elif found not in folders[account]:
@@ -142,20 +146,44 @@ def read_directories(text, homes, project):
     return folders, problems
 
 
-def homes_of(conf):
-    """Map each account word to the home of the account that the conf file names for it.
-
-    The account database gives the home; an account that it does not know has None.
-    """
+def home_of(name):
+    """Return the home of an account from the account database, or None when it has none."""
     import pwd  # only the readers of the section need it
 
+    try:
+        return pwd.getpwnam(name).pw_dir
+    except KeyError:
+        return None
+
+
+def homes_of(conf, account=None):
+    """Map each account word to the home of the account that the conf file names for it.
+
+    A key may name more than one account: IMPL_ACCOUNT does when a project has two
+    implementer accounts, and the lines of the word implementer then hold for each of
+    them. So the word whose key names account, the account of the session, reads ~/
+    in the home of that account; any other word reads it in the home of the first
+    account of its key. An account that the account database does not know has None.
+    """
     homes = {}
-    for account, key in ACCOUNT_KEYS.items():
-        name = (conf.get(key) or account).split()[0]
-        try:
-            homes[account] = pwd.getpwnam(name).pw_dir
-        except KeyError:
-            homes[account] = None
+    for word, key in ACCOUNT_KEYS.items():
+        names = (conf.get(key) or word).split()
+        homes[word] = home_of(account if account in names else names[0])
+    return homes
+
+
+def every_home(conf):
+    """Return the home of each account that the keys of the three words name, once each.
+
+    A folder that no line may give holds in each of them, also in the home of an
+    implementer account that is not the one of the session.
+    """
+    homes = []
+    for word, key in ACCOUNT_KEYS.items():
+        for name in (conf.get(key) or word).split():
+            home = home_of(name)
+            if home and home not in homes:
+                homes.append(home)
     return homes
 
 

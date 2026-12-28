@@ -1287,6 +1287,28 @@ class StartFolderTrustTest(StartCase):
         self.assertIn(f"trust implementer {data}: trusted", result.stdout)
         self.assertNotIn("missing", result.stdout)
 
+    def test_start_reads_a_line_of_the_implementer_in_the_home_of_the_second_account(self):
+        # IMPL_ACCOUNT names another account first and the account of the prompt
+        # second, each with a fixture home. The line "implementer: ~/x" gives the
+        # session of the second account x in its own home, not in the home of the first.
+        self.push_directories("implementer: ~/x")
+        self.write_conf(self.home, IMPL_ACCOUNT="first implementer")
+        first = self.tmp / "first"
+        database = {"first": str(first), "implementer": str(self.worker_home)}
+
+        def getpwnam(name):
+            if name not in database:
+                raise KeyError(name)
+            return mock.Mock(pw_dir=database[name])
+
+        start = load_start()
+        with mock.patch.dict(os.environ, self.base_env(), clear=True), \
+                mock.patch("pwd.getpwnam", getpwnam):
+            conf = start.worker.read_conf("jig")
+            folders = start.session_folders(conf, "jig", "implementer", "impl")
+        self.assertIn(str(self.worker_home / "x"), folders)
+        self.assertNotIn(str(first / "x"), folders)
+
     def test_start_refuses_a_folder_outside_the_approved_list_and_starts_nothing(self):
         # The lists give no such folder, so the approved list here lacks the role's
         # reviews folder, which the start would pass.
