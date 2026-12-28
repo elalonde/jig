@@ -1,7 +1,5 @@
 import contextlib
 import datetime
-import importlib.machinery
-import importlib.util
 import io
 import os
 import shutil
@@ -13,7 +11,7 @@ import unittest
 from unittest import mock
 
 from tests.support import (BUSY_DELAY, FIXTURE_POLL, FIXTURE_POLLS, LIMIT, NO_CLEAN_ROOM,
-                           POLL, QUIET, ROOT, wait_for)
+                           POLL, QUIET, ROOT, load_tool, wait_for)
 from tests.test_jig_ctx import context_file
 from tests.units_support import DIALOG_SCREEN, NORMAL_SCREEN, TMUX_DOUBLE, UnitsTestCase
 
@@ -1171,12 +1169,7 @@ class SteppedTime:
 
 def load_wait():
     """Load a fresh copy of jig wait as a module, so that a test can give it a clock."""
-    path = ROOT / "libexec" / "jig-wait"
-    loader = importlib.machinery.SourceFileLoader("jig_wait_under_test", str(path))
-    module = importlib.util.module_from_spec(
-        importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(module)
-    return module
+    return load_tool(ROOT / "libexec" / "jig-wait")
 
 
 class WaitFreezeTest(WaitCase):

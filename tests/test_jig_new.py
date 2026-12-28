@@ -1,8 +1,6 @@
 """jig new: a test project in a temporary root, with doubles for ssh and the other accounts."""
 
 import hashlib
-import importlib.machinery
-import importlib.util
 import json
 import os
 import re
@@ -11,7 +9,7 @@ import stat
 import sys
 import unittest
 
-from tests.support import ROOT, TempTestCase, run
+from tests.support import ROOT, TempTestCase, load_tool, run
 from tests.units_support import SSH_DOUBLE
 
 sys.path.insert(0, str(ROOT / "lib"))
@@ -42,11 +40,7 @@ PROCESS_WORD = re.compile(
 
 def lint_files():
     """Return LINT_FILES of jig new, the files of jig that it copies into a product."""
-    loader = importlib.machinery.SourceFileLoader("jig_new_under_test", str(TOOL))
-    module = importlib.util.module_from_spec(
-        importlib.util.spec_from_loader("jig_new_under_test", loader))
-    loader.exec_module(module)
-    return module.LINT_FILES
+    return load_tool(TOOL).LINT_FILES
 
 
 def lines_with(regex, path):

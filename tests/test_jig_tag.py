@@ -7,12 +7,9 @@ given in the environment, and the account that runs jig tag has an invented git
 identity, so that the tests can tell its tags from the fixture's own.
 """
 
-import importlib.machinery
-import importlib.util
-import sys
 import unittest
 
-from tests.support import ROOT, TempTestCase, run
+from tests.support import ROOT, TempTestCase, load_tool, run
 
 TAG = ROOT / "libexec" / "jig-tag"
 LINE = "0.9"
@@ -63,12 +60,7 @@ def needs_spec_line():
 
 
 def load_tag_module():
-    sys.dont_write_bytecode = True
-    loader = importlib.machinery.SourceFileLoader("jig_tag_under_test", str(TAG))
-    module = importlib.util.module_from_spec(
-        importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(module)
-    return module
+    return load_tool(TAG)
 
 
 class LoopRowsTest(unittest.TestCase):

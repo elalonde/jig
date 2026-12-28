@@ -1,11 +1,9 @@
-import importlib.machinery
-import importlib.util
 import pathlib
 import subprocess
 import types
 import unittest
 
-from tests.support import ROOT, TempTestCase, run
+from tests.support import ROOT, TempTestCase, load_tool, run
 
 RUNNER = ROOT / "tools" / "run-mutants"
 
@@ -167,10 +165,7 @@ class TestTimeLimitTest(unittest.TestCase):
     def test_a_module_past_its_time_limit_fails_with_the_limit_of_900_s(self):
         # The run of the module stands in for one that never finishes: it records the
         # time limit it was given and raises as the end of that limit does.
-        loader = importlib.machinery.SourceFileLoader("run_mutants_under_test", str(RUNNER))
-        module = importlib.util.module_from_spec(
-            importlib.util.spec_from_loader(loader.name, loader))
-        loader.exec_module(module)
+        module = load_tool(RUNNER)
         given = []
 
         def never_finishes(command, **options):

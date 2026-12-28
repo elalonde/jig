@@ -1,5 +1,3 @@
-import importlib.machinery
-import importlib.util
 import os
 import pathlib
 import pwd
@@ -8,7 +6,7 @@ import sys
 import unittest
 from unittest import mock
 
-from tests.support import POLL, ROOT, TempTestCase
+from tests.support import POLL, ROOT, TempTestCase, load_tool
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -33,11 +31,7 @@ ROWS = [
 
 def load_hook():
     """Load the pre-commit hook as a module; it runs nothing until main is called."""
-    loader = importlib.machinery.SourceFileLoader("jig_pre_commit_hook", str(HOOK))
-    spec = importlib.util.spec_from_loader("jig_pre_commit_hook", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return load_tool(HOOK, "jig_pre_commit_hook")
 
 
 def outcome(parse, error, line):

@@ -6,13 +6,11 @@ moves the current version, and these tests hold each line in the form that jig w
 of this version accepts.
 """
 
-import importlib.machinery
-import importlib.util
 import json
 import sys
 import time
 
-from tests.support import ROOT, TempTestCase, run, wait_for
+from tests.support import ROOT, TempTestCase, load_tool, run, wait_for
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -20,19 +18,7 @@ import jig_unit_state  # noqa: E402
 
 HOOK = ROOT / "lib" / "jig_unit_state.py"
 TIME = "2026-11-30T16:00:00-08:00"
-
-
-def load_wait():
-    sys.dont_write_bytecode = True
-    loader = importlib.machinery.SourceFileLoader("jig_wait_under_test",
-                                                  str(ROOT / "libexec" / "jig-wait"))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name,
-                                                                             loader))
-    loader.exec_module(module)
-    return module
-
-
-WAIT = load_wait()
+WAIT = load_tool(ROOT / "libexec" / "jig-wait")
 
 # Each hook word with the input Claude Code gives it, the exact line it must write,
 # and the state word and tool that jig wait must read from that line.

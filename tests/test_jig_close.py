@@ -1,23 +1,13 @@
-import importlib.machinery
-import importlib.util
 import json
 import os
 import sys
 import unittest.mock
 
-from tests.support import CO_AUTHOR_ADDRESS, LIMIT, ROOT, run
+from tests.support import CO_AUTHOR_ADDRESS, LIMIT, ROOT, load_tool, run
 from tests.test_start import DIALOG, JIG, SESSION, StartCase
 
 CLOSE_WORKER = ROOT / "libexec" / "jig-close-worker"
 START_WORKER = ROOT / "libexec" / "jig-start-worker"
-
-
-def load(path, name):
-    sys.dont_write_bytecode = True
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
-    loader.exec_module(module)
-    return module
 
 
 def person(text):
@@ -456,7 +446,8 @@ class CloseWorkerAloneTest(CloseCase):
 
     def test_close_worker_agrees_with_the_start_worker(self):
         # Both parts must name the same lock and accept the same IDs and roles.
-        close_part, start_part = load(CLOSE_WORKER, "close_part"), load(START_WORKER, "start_part")
+        close_part = load_tool(CLOSE_WORKER, "close_part")
+        start_part = load_tool(START_WORKER, "start_part")
         self.assertEqual(close_part.UNIT_ID.pattern, start_part.UNIT_ID.pattern)
         self.assertEqual(close_part.PROJECT.pattern, start_part.PROJECT.pattern)
         self.assertEqual(close_part.ROLE_KEYS, start_part.ROLE_KEYS)

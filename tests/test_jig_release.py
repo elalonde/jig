@@ -1,8 +1,6 @@
 import fcntl
 import hashlib
 import http.server
-import importlib.machinery
-import importlib.util
 import json
 import os
 import pathlib
@@ -22,7 +20,7 @@ import urllib.parse
 from unittest import mock
 
 from tests.support import (BUSY_DELAY, COMMAND_LIMIT, LIMIT, POLL, ROOT, SHORT_CAP,
-                           TempTestCase, git_ok, run, wait_for)
+                           TempTestCase, git_ok, load_tool, run, wait_for)
 from tests.test_ci_green import SUCCESS, FakeApi, FakeApiHandler, loopback_works
 
 RELEASE = ROOT / "libexec" / "jig-release"
@@ -34,10 +32,7 @@ TERM = "zorblaxian"
 OTHER_ACCOUNT = "spec-fixture-account"
 
 # The module itself, for the parts that are pure functions of git state.
-_loader = importlib.machinery.SourceFileLoader("jig_release", str(RELEASE))
-_spec = importlib.util.spec_from_loader("jig_release", _loader)
-release = importlib.util.module_from_spec(_spec)
-_loader.exec_module(release)
+release = load_tool(RELEASE, "jig_release")
 
 # The four release targets of a product, made to run in moments. check fails when the
 # tree holds a file named break-check, so that a test can break the clean-clone proof.

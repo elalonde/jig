@@ -11,8 +11,6 @@ touches the account's own files, window or context file.
 import ast
 import contextlib
 import fcntl
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -26,16 +24,13 @@ import sys
 import time
 import unittest.mock
 
-from tests.support import BUSY_DELAY, LIMIT, QUIET, ROOT, TempTestCase, run
+from tests.support import BUSY_DELAY, LIMIT, QUIET, ROOT, TempTestCase, load_tool, run
 
 TOOL = ROOT / "libexec" / "jig-statusline"
 CTX_TOOL = ROOT / "libexec" / "jig-ctx"
 INSTALL = ROOT / "tools" / "install.sh"
 
-_loader = importlib.machinery.SourceFileLoader("jig_statusline", str(TOOL))
-_spec = importlib.util.spec_from_loader("jig_statusline", _loader)
-statusline = importlib.util.module_from_spec(_spec)
-_loader.exec_module(statusline)
+statusline = load_tool(TOOL, "jig_statusline")
 
 # A zone given by its rules rather than by a zone file, so the tests read the same
 # clock on a host without zone data, as the CI container is. It has a summer time,

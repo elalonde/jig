@@ -1,8 +1,6 @@
 import contextlib
 import grp
-import importlib.machinery
 import io
-import importlib.util
 import json
 import os
 import pwd
@@ -15,7 +13,7 @@ import unittest
 from unittest import mock
 
 from tests.support import (BUSY_DELAY, CO_AUTHOR_ADDRESS, LIMIT, ROOT, SHORT_SETTLE, START_SETTLE,
-                           TempTestCase, run, wait_for)
+                           TempTestCase, load_tool, run, wait_for)
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -97,11 +95,7 @@ After an empty line.
 
 def load_start():
     """Load jig start, which has no .py name, as a module."""
-    sys.dont_write_bytecode = True
-    loader = importlib.machinery.SourceFileLoader("jig_start", str(START))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(module)
-    return module
+    return load_tool(START, "jig_start")
 
 
 class StartCase(TempTestCase):

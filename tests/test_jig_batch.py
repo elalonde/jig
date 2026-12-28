@@ -10,8 +10,6 @@ the end line. What each double does next is set by files in the fake directory.
 """
 
 import datetime
-import importlib.machinery
-import importlib.util
 import os
 import re
 import shutil
@@ -21,7 +19,7 @@ import time
 import unittest
 from unittest import mock
 
-from tests.support import BUSY_DELAY, LIMIT, POLL, QUIET, ROOT, run, wait_for
+from tests.support import BUSY_DELAY, LIMIT, POLL, QUIET, ROOT, load_tool, run, wait_for
 from tests.units_support import NORMAL_SCREEN, UnitsTestCase
 
 # The close delay that the tests of the close set, in whole seconds: short, so that the
@@ -434,12 +432,7 @@ class BatchStopTest(BatchCase):
 
 def load_batch():
     """Load jig batch as a module, for the tests of its plain functions."""
-    loader = importlib.machinery.SourceFileLoader("jig_batch_under_test",
-                                                  str(ROOT / "libexec" / "jig-batch"))
-    spec = importlib.util.spec_from_loader("jig_batch_under_test", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return load_tool(ROOT / "libexec" / "jig-batch")
 
 
 def said_at(output, text):

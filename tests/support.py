@@ -1,9 +1,12 @@
 """What the test modules share: the tree's location and a clean environment."""
 
+import importlib.machinery
+import importlib.util
 import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -212,6 +215,24 @@ def run(command, env=None, cwd=None, stdin=None):
     return subprocess.run([str(part) for part in command], capture_output=True, text=True,
                           env=clean_env() if env is None else env, cwd=cwd, input=stdin,
                           timeout=COMMAND_LIMIT, check=False)
+
+
+def load_tool(path, name=None):
+    """Load a script of jig, which has no .py name, as a new module and return it.
+
+    Each call runs the file again, so a test that changes a name in the module changes
+    it in its own copy only. The module is named name, by default the file name with
+    "-" read as "_" and "_under_test" after it. No bytecode is written, because the
+    cache would land in the tree beside the script.
+    """
+    sys.dont_write_bytecode = True
+    path = pathlib.Path(path)
+    if name is None:
+        name = path.name.replace("-", "_") + "_under_test"
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(module)
+    return module
 
 
 # The line jig wait, jig cat and jig validate prompt print when a project profile gives

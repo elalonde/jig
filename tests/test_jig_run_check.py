@@ -1,6 +1,4 @@
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import os
 import pathlib
@@ -15,7 +13,7 @@ import time
 import unittest
 
 from tests.support import (LIMIT, POLL, QUIET, ROOT, SHORT_CAP, SteppedClock,
-                           TempTestCase, group_members, run, wait_for)
+                           TempTestCase, group_members, load_tool, run, wait_for)
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -99,12 +97,7 @@ time.sleep(60)
 
 
 def load_run_check():
-    sys.dont_write_bytecode = True
-    loader = importlib.machinery.SourceFileLoader("jig_run_check_under_test", str(RUN_CHECK))
-    module = importlib.util.module_from_spec(
-        importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(module)
-    return module
+    return load_tool(RUN_CHECK)
 
 
 class KillGroupTest(TempTestCase):

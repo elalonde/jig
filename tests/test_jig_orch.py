@@ -13,8 +13,6 @@ from tests/support.py, which jig send's tests share.
 import datetime
 import fcntl
 import hashlib
-import importlib.machinery
-import importlib.util
 import json
 import os
 import pathlib
@@ -32,7 +30,7 @@ from unittest import mock
 
 from tests import support
 from tests.support import (BUSY_DELAY, CLAUDE_DOUBLE, COMMAND_LIMIT, LIMIT, QUIET, ROOT,
-                           TempTestCase, git_ok, push_kickoff, run, wait_for)
+                           TempTestCase, git_ok, load_tool, push_kickoff, run, wait_for)
 from tests.units_support import DIALOG_SCREEN
 
 sys.path.insert(0, str(ROOT / "lib"))
@@ -2819,11 +2817,7 @@ IDLE = "hourly: nothing changed"
 
 def load_orch():
     """Load the supervisor script as a module, for the tests of its plain functions."""
-    loader = importlib.machinery.SourceFileLoader("jig_orch_under_test", str(ORCH))
-    spec = importlib.util.spec_from_loader("jig_orch_under_test", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return load_tool(ORCH)
 
 
 class HourlyChecks:

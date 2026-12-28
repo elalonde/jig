@@ -1,6 +1,4 @@
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import os
 import pathlib
@@ -16,7 +14,7 @@ import unittest
 
 from tests import clone_cases
 from tests.support import (COMMAND_LIMIT, LIMIT, POLL, ROOT, SHORT_CAP, SteppedClock,
-                           TempTestCase, group_members, run, wait_for)
+                           TempTestCase, group_members, load_tool, run, wait_for)
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -175,12 +173,7 @@ class PreCommitTest(PreCommitCase):
 
 def load_hook(path):
     """Load a hook file as a module, so that a test can give it a clock of its own."""
-    sys.dont_write_bytecode = True
-    loader = importlib.machinery.SourceFileLoader(f"hook_under_test_{path.stem}", str(path))
-    module = importlib.util.module_from_spec(
-        importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(module)
-    return module
+    return load_tool(path, f"hook_under_test_{path.stem}")
 
 
 class HookFreezeTest(TempTestCase):

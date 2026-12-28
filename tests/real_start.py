@@ -26,8 +26,6 @@ entry of a folder of the run. Each test registers its sessions and folders there
 
 import getpass
 import grp
-import importlib.machinery
-import importlib.util
 import json
 import os
 import pathlib
@@ -35,12 +33,11 @@ import re
 import shlex
 import shutil
 import subprocess
-import sys
 import time
 import unittest
 
 from tests import real_start_end
-from tests.support import ROOT
+from tests.support import ROOT, load_tool
 
 START = ROOT / "libexec" / "jig-start"
 WORKER = ROOT / "libexec" / "jig-start-worker"
@@ -89,11 +86,7 @@ setUpModule, tearDownModule = real_start_end.module_hooks(END)
 
 def load_script(name, path):
     """Load a script of libexec, which has no .py name, as a module."""
-    sys.dont_write_bytecode = True
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(module)
-    return module
+    return load_tool(path, name)
 
 
 def load_start_worker():

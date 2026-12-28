@@ -5,8 +5,6 @@ that runs the tests. The kickoff records are text, with fixture homes for the ac
 """
 
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -14,7 +12,7 @@ import sys
 import unittest
 from unittest import mock
 
-from tests.support import ROOT, TempTestCase
+from tests.support import ROOT, TempTestCase, load_tool
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -403,12 +401,7 @@ class RemoveEntriesTest(TrustMarkCase):
 
 def load_worker():
     """Load the worker part of jig start, which has no .py name, as a module."""
-    loader = importlib.machinery.SourceFileLoader("jig_start_worker_under_test",
-                                                  str(ROOT / "libexec" / "jig-start-worker"))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name,
-                                                                             loader))
-    loader.exec_module(module)
-    return module
+    return load_tool(ROOT / "libexec" / "jig-start-worker")
 
 
 class DirectoriesCase(unittest.TestCase):
