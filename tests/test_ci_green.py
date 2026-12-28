@@ -1,4 +1,3 @@
-import http.server
 import json
 import socket
 import threading
@@ -6,8 +5,8 @@ import time
 import unittest
 import urllib.parse
 
-from tests.support import (COMMAND_LIMIT, LIMIT, POLL, ROOT, SHORT_CAP, TempTestCase, run,
-                           wait_for)
+from tests.support import (COMMAND_LIMIT, LIMIT, POLL, ROOT, SHORT_CAP, LoopbackServer,
+                           QuietHandler, TempTestCase, loopback_works, run, serve, wait_for)
 
 CI_GREEN = ROOT / "tools" / "ci-green"
 TOKEN = "planted-token-value"
@@ -15,23 +14,6 @@ SUCCESS = {"name": "build", "conclusion": "success"}
 # A run that proves its commit on a line, as the API lists it, once its jobs are green.
 LINE_RUN = {"path": ".github/workflows/ci.yml", "event": "push", "head_branch": "0.10",
             "status": "completed"}
-
-
-def loopback_works():
-    """Tell whether a connection to the loopback address gets through.
-
-    The offline build of an unpacked source archive may run with no network at
-    all, not even loopback, and these tests talk to a fake API server over it.
-    Anywhere else loopback works and the tests run.
-    """
-    with socket.socket() as server:
-        try:
-            server.bind(("127.0.0.1", 0))
-            server.listen(1)
-            with socket.create_connection(server.getsockname(), timeout=SHORT_CAP):
-                return True
-        except OSError:
-            return False
 
 
 # The least time after which a fixture CI changes in a test of the wait: long against
@@ -43,11 +25,11 @@ CHANGE_AFTER = 1
 NEVER = 2 * COMMAND_LIMIT
 
 
-class FakeApi(http.server.ThreadingHTTPServer):
+class FakeApi(LoopbackServer):
     """Answer the two endpoints the tool reads, one page at a time."""
 
     def __init__(self):
-        super().__init__(("127.0.0.1", 0), FakeApiHandler)
+        super().__init__(FakeApiHandler)
         self.runs = []
         self.jobs = {}
         self.status = 200
@@ -57,15 +39,8 @@ class FakeApi(http.server.ThreadingHTTPServer):
         # tool has read it, however late a busy host lets the tool start.
         self.answers = 0
 
-    @property
-    def url(self):
-        return f"http://127.0.0.1:{self.server_address[1]}"
 
-
-class FakeApiHandler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
+class FakeApiHandler(QuietHandler):
     def do_GET(self):
         api = self.server
         api.seen_auth.add(self.headers.get("Authorization"))
@@ -85,11 +60,7 @@ class FakeApiHandler(http.server.BaseHTTPRequestHandler):
         if api.status != 200:
             self.send_error(api.status)
             return
-        data = json.dumps(body).encode()
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self.send_body(200, json.dumps(body).encode())
         api.answers += 1
 
 
@@ -105,11 +76,7 @@ class CiGreenTest(TempTestCase):
         self.token = self.tmp / "token"
         self.token.write_text(f"{TOKEN}\n")
 
-        self.api = FakeApi()
-        thread = threading.Thread(target=self.api.serve_forever, args=(POLL,), daemon=True)
-        thread.start()
-        self.addCleanup(self.api.server_close)
-        self.addCleanup(self.api.shutdown)
+        self.api = serve(self, FakeApi())
 
     def tool(self, *extra, wait=None):
         options = [] if wait is None else ["--wait", str(wait)]

@@ -1,13 +1,16 @@
 """What the test modules share: the tree's location and a clean environment."""
 
+import http.server
 import importlib.machinery
 import importlib.util
 import os
 import pathlib
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -233,6 +236,62 @@ def load_tool(path, name=None):
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
     loader.exec_module(module)
     return module
+
+
+def loopback_works():
+    """Tell whether a connection to the loopback address gets through.
+
+    The offline build of an unpacked source archive may run with no network at
+    all, not even loopback, and the tests of a fake API server talk to it over
+    loopback. Anywhere else loopback works and those tests run.
+    """
+    with socket.socket() as server:
+        try:
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+            with socket.create_connection(server.getsockname(), timeout=SHORT_CAP):
+                return True
+        except OSError:
+            return False
+
+
+class LoopbackServer(http.server.ThreadingHTTPServer):
+    """A fake web server on a free port of the loopback address, for one test."""
+
+    def __init__(self, handler):
+        super().__init__(("127.0.0.1", 0), handler)
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server_address[1]}"
+
+
+class QuietHandler(http.server.BaseHTTPRequestHandler):
+    """A request handler of a fake server that keeps the test output free of its log."""
+
+    def log_message(self, *args):
+        pass
+
+    def send_body(self, status, data, content_type=None):
+        """Answer with the bytes data; with no content_type the answer names none."""
+        self.send_response(status)
+        if content_type is not None:
+            self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def serve(case, server):
+    """Run a fake server in the background for the length of the test case, and return it.
+
+    The thread is a daemon, so a test that fails before its cleanups cannot hold up
+    the end of the run. The cleanups stop the loop first and then close the socket.
+    """
+    threading.Thread(target=server.serve_forever, args=(POLL,), daemon=True).start()
+    case.addCleanup(server.server_close)
+    case.addCleanup(server.shutdown)
+    return server
 
 
 # The line jig wait, jig cat and jig validate prompt print when a project profile gives

@@ -1,17 +1,15 @@
 import hashlib
-import http.server
 import io
 import json
 import os
 import shutil
 import tarfile
 import sys
-import threading
 import unittest
 import urllib.parse
 
-from tests.support import ROOT, TempTestCase, run
-from tests.test_ci_green import loopback_works
+from tests.support import (ROOT, LoopbackServer, QuietHandler, TempTestCase, loopback_works,
+                           run, serve)
 from tests.units_support import SSH_DOUBLE
 
 sys.path.insert(0, str(ROOT / "lib"))
@@ -49,18 +47,14 @@ def sums_text(files):
                    for name, data in sorted(files.items()))
 
 
-class FakeReleases(http.server.ThreadingHTTPServer):
+class FakeReleases(LoopbackServer):
     """Answer the release by tag and the asset endpoint of the API, for one repo."""
 
     def __init__(self):
-        super().__init__(("127.0.0.1", 0), FakeReleasesHandler)
+        super().__init__(FakeReleasesHandler)
         self.slug = SLUG
         self.releases = {}
         self.requests = []
-
-    @property
-    def url(self):
-        return f"http://127.0.0.1:{self.server_address[1]}"
 
     def publish(self, version, marker="first", served=None):
         """Make the release v<version>; served replaces a file's bytes after the sums."""
@@ -72,17 +66,7 @@ class FakeReleases(http.server.ThreadingHTTPServer):
         self.releases[version] = files
 
 
-class FakeReleasesHandler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def answer(self, data, kind):
-        self.send_response(200)
-        self.send_header("Content-Type", kind)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
+class FakeReleasesHandler(QuietHandler):
     def do_GET(self):
         api = self.server
         path = urllib.parse.urlparse(self.path).path
@@ -97,16 +81,16 @@ class FakeReleasesHandler(http.server.BaseHTTPRequestHandler):
             body = {"tag_name": f"v{version}", "assets": [
                 {"id": number, "name": name, "url": f"{api.url}{asset_prefix}{number}"}
                 for number, (owner, name) in enumerate(assets) if owner == version]}
-            self.answer(json.dumps(body).encode(), "application/json")
+            self.send_body(200, json.dumps(body).encode(), "application/json")
         elif path.startswith(asset_prefix) and path[len(asset_prefix):].isdigit() \
                 and int(path[len(asset_prefix):]) < len(assets):
             version, name = assets[int(path[len(asset_prefix):])]
             # The real endpoint answers the bytes only to this Accept, and the
             # asset's description otherwise.
             if self.headers.get("Accept") != "application/octet-stream":
-                self.answer(json.dumps({"name": name}).encode(), "application/json")
+                self.send_body(200, json.dumps({"name": name}).encode(), "application/json")
                 return
-            self.answer(api.releases[version][name], "application/octet-stream")
+            self.send_body(200, api.releases[version][name], "application/octet-stream")
         else:
             self.send_error(404)
 
@@ -115,11 +99,7 @@ class FakeReleasesHandler(http.server.BaseHTTPRequestHandler):
 class UpgradeTest(TempTestCase):
     def setUp(self):
         super().setUp()
-        self.api = FakeReleases()
-        thread = threading.Thread(target=self.api.serve_forever, args=(0.05,), daemon=True)
-        thread.start()
-        self.addCleanup(self.api.server_close)
-        self.addCleanup(self.api.shutdown)
+        self.api = serve(self, FakeReleases())
         self.root = self.tmp / "opt"
         self.locks = self.tmp / "lock"
         self.locks.mkdir()

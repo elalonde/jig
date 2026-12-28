@@ -1,6 +1,5 @@
 import fcntl
 import hashlib
-import http.server
 import json
 import os
 import pathlib
@@ -20,8 +19,9 @@ import urllib.parse
 from unittest import mock
 
 from tests.support import (BUSY_DELAY, COMMAND_LIMIT, LIMIT, POLL, ROOT, SHORT_CAP,
-                           TempTestCase, git_ok, load_tool, run, wait_for)
-from tests.test_ci_green import SUCCESS, FakeApi, FakeApiHandler, loopback_works
+                           LoopbackServer, QuietHandler, TempTestCase, git_ok, load_tool,
+                           loopback_works, run, serve, wait_for)
+from tests.test_ci_green import SUCCESS, FakeApi, FakeApiHandler
 
 RELEASE = ROOT / "libexec" / "jig-release"
 ACCOUNT = pwd.getpwuid(os.getuid()).pw_name
@@ -157,12 +157,9 @@ class ReleaseCase(TempTestCase):
         self.entry.write_text(ENTRY, encoding="utf-8")
         self.write_copy("recompute", "0", self.dev_head())
 
-        self.api = FakeApi()
+        self.api = serve(self, FakeApi())
         self.api.runs = [{"id": 11, "status": "completed"}]
         self.api.jobs = {11: [SUCCESS]}
-        threading.Thread(target=self.api.serve_forever, args=(POLL,), daemon=True).start()
-        self.addCleanup(self.api.server_close)
-        self.addCleanup(self.api.shutdown)
         # The limit of prepare's wait for CI: the most that a test waits for an event,
         # so that a fixture CI that is green at once is never cut off by load.
         self.ci_wait = str(LIMIT)
@@ -2134,7 +2131,7 @@ sys.exit(module.main(sys.argv[5:]))
 """
 
 
-class FakeGitHub(http.server.ThreadingHTTPServer):
+class FakeGitHub(LoopbackServer):
     """The parts of GitHub that publish and verify use, for the repository someowner/somerepo.
 
     It serves releases by tag, makes releases and takes uploads with the token only, serves
@@ -2164,7 +2161,7 @@ class FakeGitHub(http.server.ThreadingHTTPServer):
 
     def __init__(self, window=None):
         self.window = window
-        super().__init__(("127.0.0.1", 0), FakeGitHubHandler)
+        super().__init__(FakeGitHubHandler)
         self.releases = {}
         self.files = {}
         self.states = {}
@@ -2187,10 +2184,6 @@ class FakeGitHub(http.server.ThreadingHTTPServer):
         if self.window:
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self.window)
         super().server_bind()
-
-    @property
-    def url(self):
-        return f"http://127.0.0.1:{self.server_address[1]}"
 
     def make_release(self, tag):
         number = len(self.releases) + 1
@@ -2238,17 +2231,11 @@ class FakeGitHub(http.server.ThreadingHTTPServer):
         return [login for _, path, login in self.requests[since:] if part in path]
 
 
-class FakeGitHubHandler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
+class FakeGitHubHandler(QuietHandler):
     def answer(self, status, body, content_type="application/json"):
+        """Answer with body, which is bytes or a value to send as JSON."""
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self.send_body(status, data, content_type)
 
     def do_GET(self):
         hub = self.server
@@ -2440,10 +2427,7 @@ class PublishCase(ReleaseCase):
         self.start_hub()
 
     def start_hub(self, window=None):
-        self.hub = FakeGitHub(window)
-        threading.Thread(target=self.hub.serve_forever, args=(POLL,), daemon=True).start()
-        self.addCleanup(self.hub.server_close)
-        self.addCleanup(self.hub.shutdown)
+        self.hub = serve(self, FakeGitHub(window))
         self.addCleanup(self.hub.release_held.set)
 
     def stage(self, name, data):
@@ -3232,10 +3216,7 @@ class ReleaseRunWaitTest(unittest.TestCase):
     COMMIT = "a" * 40
 
     def setUp(self):
-        self.hub = FakeGitHub()
-        threading.Thread(target=self.hub.serve_forever, args=(POLL,), daemon=True).start()
-        self.addCleanup(self.hub.server_close)
-        self.addCleanup(self.hub.shutdown)
+        self.hub = serve(self, FakeGitHub())
         self.now = 0.0
         self.sleeps = []
         self.said = []
@@ -3331,10 +3312,7 @@ class PrivateReadTest(unittest.TestCase):
     """
 
     def setUp(self):
-        self.hub = FakeGitHub()
-        threading.Thread(target=self.hub.serve_forever, args=(POLL,), daemon=True).start()
-        self.addCleanup(self.hub.server_close)
-        self.addCleanup(self.hub.shutdown)
+        self.hub = serve(self, FakeGitHub())
         self.hub.private = True
         self.hub.make_release(TAG)
         for name, data in sorted(STAGED.items()):
