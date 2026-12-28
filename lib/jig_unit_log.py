@@ -18,7 +18,6 @@ Everything here runs in the orchestrator's account, with the standard library on
 import collections
 import os
 import pathlib
-import subprocess
 
 import jig_push
 
@@ -42,16 +41,6 @@ Failure = collections.namedtuple("Failure", "step detail")
 COMMIT, PUSH = "commit", "push"
 
 
-def _git(clone, *args):
-    return subprocess.run(["git", "-C", str(clone), *args], capture_output=True, text=True,
-                          check=False)
-
-
-def _last_line(result):
-    lines = (result.stderr or result.stdout).strip().splitlines()
-    return lines[-1] if lines else f"exit {result.returncode}"
-
-
 def start_line(time, unit, head):
     """Return the line of a start; head is the commit of origin that the start saw."""
     return f"{time} {unit} start {STARTED} {head}"
@@ -73,7 +62,7 @@ def parse_line(line):
 def read(clone, ref):
     """Return the entries of status.log at a ref of the clone, oldest first; none when
     the ref has no such file."""
-    shown = _git(clone, "show", f"{ref}:{STATUS_LOG}")
+    shown = jig_push.git(clone, "show", f"{ref}:{STATUS_LOG}")
     if shown.returncode != 0:
         return []
     return [entry for entry in map(parse_line, shown.stdout.splitlines()) if entry]
@@ -99,24 +88,25 @@ def append(clone, branch, line, subject, trailer):
     size = log.stat().st_size if log.exists() else None
     with open(log, "a", encoding="utf-8") as stream:
         stream.write(f"{line}\n")
-    added = _git(clone, "add", "--", STATUS_LOG)
-    committed = _git(clone, "commit", "-q", "-m", f"{subject}\n\n{trailer}",
-                     "--only", "--", STATUS_LOG)
+    added = jig_push.git(clone, "add", "--", STATUS_LOG)
+    committed = jig_push.git(clone, "commit", "-q", "-m", f"{subject}\n\n{trailer}",
+                             "--only", "--", STATUS_LOG)
     if added.returncode != 0 or committed.returncode != 0:
         if size is None:
             log.unlink(missing_ok=True)
         else:
             os.truncate(log, size)
-        _git(clone, "reset", "-q", "--", STATUS_LOG)
-        return Failure(COMMIT, f"cannot commit {STATUS_LOG}: {_last_line(committed)}")
+        jig_push.git(clone, "reset", "-q", "--", STATUS_LOG)
+        reason = jig_push.last_line(committed)
+        return Failure(COMMIT, f"cannot commit {STATUS_LOG}: {reason}")
     detail = jig_push.push_commit(clone, branch)
     return Failure(PUSH, detail) if detail else None
 
 
 def newest_commit(clone, revisions, subject):
     """Return the newest commit in revisions whose subject is exactly subject, or None."""
-    listed = _git(clone, "log", "--fixed-strings", f"--grep={subject}", "--format=%H %s",
-                  revisions)
+    listed = jig_push.git(clone, "log", "--fixed-strings", f"--grep={subject}",
+                          "--format=%H %s", revisions)
     for line in listed.stdout.splitlines():
         commit, _, text = line.partition(" ")
         if text == subject:
@@ -163,7 +153,7 @@ def reported_runs(clone, ref, units):
     several units uses this and not run_of. A unit with a report commit and no start
     commit counts as reported.
     """
-    listed = _git(clone, "log", "--format=%s", ref, "--")
+    listed = jig_push.git(clone, "log", "--format=%s", ref, "--")
     subjects = listed.stdout.splitlines() if listed.returncode == 0 else []
     reported, seen = set(), set()
     for subject in subjects:

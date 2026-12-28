@@ -12,12 +12,14 @@ refusal from the reason that push_commit returns.
 import subprocess
 
 
-def _git(clone, *args):
+def git(clone, *args):
+    """Run git in the clone and return the finished process; a failure is only its code."""
     return subprocess.run(["git", "-C", str(clone), *args], capture_output=True, text=True,
                           check=False)
 
 
-def _last_line(result):
+def last_line(result):
+    """Return the last line that a git run printed, to name why it failed."""
     lines = (result.stderr or result.stdout).strip().splitlines()
     return lines[-1] if lines else f"exit {result.returncode}"
 
@@ -27,26 +29,26 @@ def push_commit(clone, branch):
 
     On a failure the commit is no longer in the clone when this returns.
     """
-    if _git(clone, "push", "-q", "origin", branch).returncode == 0:
+    if git(clone, "push", "-q", "origin", branch).returncode == 0:
         return None
     # A push that fails because origin cannot be reached is the common case, and then
     # the fetch fails too; that must take the commit back like any other failure.
-    fetched = _git(clone, "fetch", "-q", "origin")
+    fetched = git(clone, "fetch", "-q", "origin")
     if fetched.returncode != 0:
-        detail = f"push refused, and the fetch after it failed: {_last_line(fetched)}"
+        detail = f"push refused, and the fetch after it failed: {last_line(fetched)}"
     else:
         # --autostash carries an uncommitted change through the rebase: the idle lines
         # that jig orch appends to impl/orch/updates.log wait there until the
         # orchestrator's next commit, and a plain rebase refuses to run beside a
         # changed file.
-        rebased = _git(clone, "rebase", "-q", "--autostash", f"refs/remotes/origin/{branch}")
+        rebased = git(clone, "rebase", "-q", "--autostash", f"refs/remotes/origin/{branch}")
         if rebased.returncode != 0:
-            _git(clone, "rebase", "--abort")
-            detail = f"push refused, and its rebase failed: {_last_line(rebased)}"
+            git(clone, "rebase", "--abort")
+            detail = f"push refused, and its rebase failed: {last_line(rebased)}"
         else:
-            pushed = _git(clone, "push", "-q", "origin", branch)
+            pushed = git(clone, "push", "-q", "origin", branch)
             if pushed.returncode == 0:
                 return None
-            detail = f"push refused after a rebase: {_last_line(pushed)}"
-    _git(clone, "reset", "-q", "--keep", "HEAD~1")
+            detail = f"push refused after a rebase: {last_line(pushed)}"
+    git(clone, "reset", "-q", "--keep", "HEAD~1")
     return detail

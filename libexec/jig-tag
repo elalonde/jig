@@ -64,6 +64,7 @@ import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 
+import jig_units  # noqa: E402
 from jig_unit_log import OK  # noqa: E402
 
 PROJECT = re.compile(r"[a-z0-9][a-z0-9._-]*")
@@ -98,28 +99,13 @@ MUST_FIX = re.compile(r"^### F-[0-9]* must-fix", re.MULTILINE)
 REMOTE_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://|[^/:]+:")
 
 
-class Refused(Exception):
-    """A check failed; the message names it."""
-
-
-def refuse(name, detail):
-    raise Refused(f"refused: {name}: {detail}")
-
-
-def git(directory, *args):
-    return subprocess.run(["git", "-C", str(directory), *args], capture_output=True,
-                          text=True, check=False)
-
-
-def git_out(directory, *args):
-    """Return the output of a git command, or an empty string when it fails."""
-    result = git(directory, *args)
-    return result.stdout.strip() if result.returncode == 0 else ""
-
-
-def last_line(result):
-    lines = (result.stderr or result.stdout).strip().splitlines()
-    return lines[-1] if lines else f"exit {result.returncode}"
+# The refusal and the git helpers of every jig tool, so that a refusal reads the same
+# here as in the others.
+Refused = jig_units.Refused
+refuse = jig_units.refuse
+git = jig_units.git
+git_out = jig_units.git_out
+last_line = jig_units.last_line
 
 
 def conf_repo(conf):

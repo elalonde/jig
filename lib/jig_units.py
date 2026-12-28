@@ -1,9 +1,13 @@
-"""What jig status, jig wait and jig cat share: the running units and the way to their accounts.
+"""What jig's tools share: the conf file, the refusal, git, and the running units.
 
-They run in the orchestrator's account. A running unit is a lock that jig start took in
-the lock directory: the lock names the session and its start, and the file beside it
-holds the expected minutes. The worker accounts are reached only by ssh, through
-JIG_SSH, as jig start reaches them.
+Most tools import this module for the reader of the conf file and the refusal, and some
+for the git helpers. It hands those on from the worker script of jig start, so that
+every tool reads a conf file, words a refusal and runs git the same way.
+
+jig status, jig wait and jig cat, which run in the orchestrator's account, use the rest:
+a running unit is a lock that jig start took in the lock directory. The lock names the
+session and its start, and the file beside it holds the expected minutes. The worker
+accounts are reached only by ssh, through JIG_SSH, as jig start reaches them.
 """
 
 import datetime
@@ -24,6 +28,9 @@ worker = jig_load.load_script(WORKER_SCRIPT)
 
 Refused = worker.Refused
 refuse = worker.refuse
+git = worker.git
+git_out = worker.git_out
+last_line = worker.last_line
 read_conf = worker.read_conf
 PROJECT = worker.PROJECT
 UNIT_ID = worker.UNIT_ID
