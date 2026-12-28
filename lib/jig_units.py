@@ -53,6 +53,25 @@ class Unit:
         return worker.lock_path(self.project, self.account)
 
 
+def setting(name, default):
+    """Return the number of seconds that the environment variable name sets, else default.
+
+    Tests set short times this way. A value that is not a positive number is refused,
+    so that a mistyped value stops the tool at its start instead of changing its timing.
+    """
+    text = os.environ.get(name)
+    if not text:
+        return default
+    try:
+        value = float(text)
+    except ValueError:
+        value = 0.0
+    if value <= 0:
+        raise Refused(f"refused: setting: {name} must be a positive number of seconds, "
+                      f"not {text}")
+    return value
+
+
 def lock_dir():
     """Return the directory of every lock: the parent of any lock path."""
     return worker.lock_path("project", "account").parent

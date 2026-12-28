@@ -185,20 +185,6 @@ CONTEXT_LINES = {
 }
 
 
-def setting(name, default):
-    text = os.environ.get(name)
-    if not text:
-        return default
-    try:
-        value = float(text)
-    except ValueError:
-        value = 0.0
-    if value <= 0:
-        raise jig_units.Refused(f"refused: setting: {name} must be a positive number of "
-                                f"seconds, not {text}")
-    return value
-
-
 def report_landed(conf, unit):
     """Say whether "log: <ID>" is on origin/<BRANCH>, newer than the unit's last start."""
     clone, branch = conf["REPO"], conf["BRANCH"]
@@ -710,8 +696,8 @@ def main(argv):
         return USAGE
     project, unit, expected = parsed
     try:
-        poll = setting("JIG_WAIT_POLL", POLL_SECONDS)
-        quiet = setting("JIG_WAIT_QUIET", QUIET_SECONDS)
+        poll = jig_units.setting("JIG_WAIT_POLL", POLL_SECONDS)
+        quiet = jig_units.setting("JIG_WAIT_QUIET", QUIET_SECONDS)
         try:
             limits = jig_context.limits(UNIT_LIMITS)
         except ValueError as error:

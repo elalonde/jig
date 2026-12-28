@@ -625,20 +625,6 @@ def one_line(text):
     return re.sub(r"[\t\r\n]", " ", text)
 
 
-def setting(name, default):
-    text = os.environ.get(name)
-    if not text:
-        return default
-    try:
-        value = float(text)
-    except ValueError:
-        value = 0.0
-    if value <= 0:
-        raise jig_units.Refused(f"refused: setting: {name} must be a positive number of "
-                                f"seconds, not {text}")
-    return value
-
-
 def now_text():
     return datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()
 
@@ -3590,7 +3576,7 @@ def main(argv):
     if following:
         return watch_next(argv[0], watched_units(argv[3:]))
     try:
-        activity = setting("JIG_ORCH_ACTIVITY", ACTIVITY_SECONDS)
+        activity = jig_units.setting("JIG_ORCH_ACTIVITY", ACTIVITY_SECONDS)
         if waits:
             # The waits file needs no conf file and no lock, as the watcher.
             try:
@@ -3599,14 +3585,14 @@ def main(argv):
                 print(f"jig orch: refused: wait-on: cannot write {error.filename}: "
                       f"{error.strerror}", file=sys.stderr)
                 return REFUSED
-        stall_override = setting("JIG_ORCH_STALL_SECONDS", None)
-        poll = setting("JIG_ORCH_POLL", POLL_SECONDS)
-        report_poll = setting("JIG_ORCH_REPORT_POLL", REPORT_POLL_SECONDS)
-        hourly = setting("JIG_ORCH_HOURLY", HOURLY_SECONDS)
-        fork_window = setting("JIG_ORCH_FORK_WINDOW", FORK_WINDOW_SECONDS)
+        stall_override = jig_units.setting("JIG_ORCH_STALL_SECONDS", None)
+        poll = jig_units.setting("JIG_ORCH_POLL", POLL_SECONDS)
+        report_poll = jig_units.setting("JIG_ORCH_REPORT_POLL", REPORT_POLL_SECONDS)
+        hourly = jig_units.setting("JIG_ORCH_HOURLY", HOURLY_SECONDS)
+        fork_window = jig_units.setting("JIG_ORCH_FORK_WINDOW", FORK_WINDOW_SECONDS)
         orch = Orch(argv[0])
         orch.fork_window = fork_window
-        orch.tmux_limit = setting("JIG_ORCH_TMUX_SECONDS", TMUX_SECONDS)
+        orch.tmux_limit = jig_units.setting("JIG_ORCH_TMUX_SECONDS", TMUX_SECONDS)
         if hidden:
             # The descriptor holds the lock that start took; it stays open while this runs.
             descriptor = int(argv[2])
