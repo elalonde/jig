@@ -109,6 +109,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
 
 import jig_context  # noqa: E402
+import jig_files  # noqa: E402
 import jig_freeze  # noqa: E402
 import jig_load  # noqa: E402
 import jig_profile  # noqa: E402
@@ -174,7 +175,6 @@ FIRST_TOOL_MARGIN = 1
 CONTEXT_LIBRARY = ROOT / "lib" / "jig_context.py"
 SEND_SCRIPT = ROOT / "libexec" / "jig-send"
 READOUT = re.compile(r"(?P<tokens>[0-9]+)/[0-9]+")
-EVENTS_FILE = "events.log"
 CONTEXT_LINES = {
     "soft": "jig: your context is {tokens} tokens, at or above the soft limit of {limit}: "
             "start no new step; finish the step in hand, push it, and report STOPPED if "
@@ -448,18 +448,11 @@ def announce(project, line):
     """Append one line to the orchestrator's event file, in one write in append mode, so
     that a line that jig batch or the supervisor appends at the same time is not mixed
     into it. A failure costs one line on stderr and does not end the wait."""
-    path = pathlib.Path.home() / "ws" / "reviews" / project / "orch" / EVENTS_FILE
-    data = f"{line}\n".encode("utf-8")
-    try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-        try:
-            if os.write(descriptor, data) != len(data):
-                raise OSError(0, "the line was written only in part")
-        finally:
-            os.close(descriptor)
-    except OSError as error:
-        print(f"jig wait: cannot append to {path} ({error.strerror or error}): {line}",
-              file=sys.stderr, flush=True)
+    path = jig_files.events_path(project)
+    failure = jig_files.append_line(path, line)
+    if failure:
+        print(f"jig wait: cannot append to {path} ({failure}): {line}", file=sys.stderr,
+              flush=True)
 
 
 class Wait:

@@ -12,8 +12,8 @@ import pathlib
 import re
 import shlex
 import subprocess
-import tempfile
 
+import jig_files
 import jig_load
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -102,17 +102,8 @@ def write_expected(lock, minutes):
     only, not to the old file, and a reader never sees a half-written value. The name of
     the temporary file starts with a dot, so it is never taken for a lock.
     """
-    target = worker.expected_path(lock)
-    descriptor, name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(f"{minutes}\n")
-        # Group-readable, as jig start leaves it, for the tools of the other accounts.
-        os.chmod(name, 0o664)
-        os.replace(name, target)
-    except BaseException:
-        pathlib.Path(name).unlink(missing_ok=True)
-        raise
+    # Group-readable, as jig start leaves it, for the tools of the other accounts.
+    jig_files.replace_file(worker.expected_path(lock), f"{minutes}\n", mode=0o664)
 
 
 def _parse_start(text):

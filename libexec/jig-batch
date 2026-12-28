@@ -175,6 +175,7 @@ LIBEXEC = pathlib.Path(__file__).resolve().parent
 ROOT = LIBEXEC.parent
 sys.path.insert(0, str(ROOT / "lib"))
 
+import jig_files  # noqa: E402
 import jig_load  # noqa: E402
 import jig_unit_log  # noqa: E402
 import record_ids  # noqa: E402
@@ -259,8 +260,6 @@ LOOK_SECONDS = 0.2
 BATCH_COMMAND = b"jig-batch"
 # The signals that end a batch with the exit code 128 plus their number.
 END_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
-# The event file under ~/ws/reviews/<project>/orch/, which jig orch also appends to.
-EVENTS_FILE = "events.log"
 
 
 class Stop(Exception):
@@ -842,7 +841,7 @@ class Batch:
         path = self.claimed.get(account)
         if path is None:
             return
-        replace_file(path, self.first_line + (f"{line}\n" if line else ""))
+        jig_files.replace_file(path, self.first_line + (f"{line}\n" if line else ""))
 
     def holds(self, account):
         """Say whether a row or a worker of the batch can still use the account."""
@@ -918,19 +917,6 @@ def create_new(path, text):
         os.unlink(scratch)
 
 
-def replace_file(path, text):
-    """Replace a file by a rename, so that a reader never sees it half written."""
-    descriptor, scratch = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(text)
-        os.chmod(scratch, 0o644)
-        os.replace(scratch, path)
-    except BaseException:
-        os.unlink(scratch)
-        raise
-
-
 def running_batch(path):
     """Return the pid and batch file of the running jig batch that an account file
     names, or None when its process is not a running jig batch."""
@@ -978,18 +964,11 @@ def announce(project, line):
     the same time is not mixed into it. A failure costs one line on stderr and changes
     no exit code: the output file of the batch still holds the stop.
     """
-    path = pathlib.Path.home() / "ws" / "reviews" / project / "orch" / EVENTS_FILE
-    data = f"{line}\n".encode("utf-8")
-    try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-        try:
-            if os.write(descriptor, data) != len(data):
-                raise OSError(0, "the line was written only in part")
-        finally:
-            os.close(descriptor)
-    except OSError as error:
-        print(f"jig batch: cannot append to {path} ({error.strerror or error}): {line}",
-              file=sys.stderr, flush=True)
+    path = jig_files.events_path(project)
+    failure = jig_files.append_line(path, line)
+    if failure:
+        print(f"jig batch: cannot append to {path} ({failure}): {line}", file=sys.stderr,
+              flush=True)
 
 
 def exit_code(code):

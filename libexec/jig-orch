@@ -423,6 +423,7 @@ import uuid
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 
 import jig_dirs  # noqa: E402
+import jig_files  # noqa: E402
 import jig_freeze  # noqa: E402
 import jig_load  # noqa: E402
 import record_ids  # noqa: E402
@@ -448,7 +449,7 @@ REPORT_POLL_SECONDS = 60.0
 HOURLY_SECONDS = 3600.0
 # The event file of the session, under orch/, and the line that the loop appends to it
 # before each start of a session.
-EVENTS_FILE = "events.log"
+EVENTS_FILE = jig_files.EVENTS_FILE
 START_LINE = re.compile(rb"start \S+")
 # The number of lines of the event file that events --next has printed, and the line
 # that it reads past without ending: a clock tick tells the orchestrator nothing new.
@@ -850,18 +851,9 @@ def last_log_line(path):
     return None
 
 
-def write_whole(path, text):
-    """Write the file into a temporary file beside it and rename that over the old one,
-    so that a reader in another loop sees the old text or the new, never a part."""
-    descriptor, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(text)
-        os.chmod(name, 0o644)
-        os.replace(name, path)
-    except BaseException:
-        pathlib.Path(name).unlink(missing_ok=True)
-        raise
+# A file that a reader in another loop may read at any time is replaced whole, so that
+# the reader sees the old text or the new, never a part.
+write_whole = jig_files.replace_file
 
 
 def parse_activity(text):
@@ -1465,9 +1457,7 @@ def session_process(root, session_id):
 
 # The event file. The loop appends one line to it for each event, and "start <session
 # ID>" before each start of a session; the session reads it with jig orch <project> events.
-
-def events_path(project):
-    return pathlib.Path.home() / "ws" / "reviews" / project / "orch" / EVENTS_FILE
+events_path = jig_files.events_path
 
 
 def start_indexes(lines):
@@ -2503,20 +2493,7 @@ class Orch:
         The line goes out in one write to a file opened for appending, so that a line
         that a block appends at the same time is not mixed into it.
         """
-        try:
-            descriptor = os.open(self.events_file, os.O_WRONLY | os.O_APPEND | os.O_CREAT,
-                                 0o644)
-        except OSError as error:
-            return error.strerror
-        try:
-            data = f"{line}\n".encode("utf-8")
-            if os.write(descriptor, data) != len(data):
-                return "the line was written only in part"
-        except OSError as error:
-            return error.strerror
-        finally:
-            os.close(descriptor)
-        return None
+        return jig_files.append_line(self.events_file, line)
 
     def rest(self, seconds):
         """Wait for the next poll, in short steps, so that a stop is not kept waiting."""
