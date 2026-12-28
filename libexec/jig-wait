@@ -113,6 +113,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 import jig_context  # noqa: E402
 import jig_freeze  # noqa: E402
 import jig_profile  # noqa: E402
+import jig_unit_log  # noqa: E402
 import jig_units  # noqa: E402
 from jig_tmux import DIALOG_POLLS, has_input_bar, non_blank  # noqa: E402
 
@@ -207,13 +208,7 @@ def report_landed(conf, unit):
     # which jig start pushed from this clone, and an old "log: <ID>" there would end the
     # wait on the report of an earlier start.
     ref = jig_units.origin_view(clone, branch) or f"refs/remotes/origin/{branch}"
-    subjects = jig_units.worker.git_out(clone, "log", "--format=%s", ref, "--")
-    for subject in subjects.splitlines():
-        if subject == f"log: {unit}":
-            return True
-        if subject == f"status: {unit} start":
-            return False
-    return False
+    return unit in jig_unit_log.reported_runs(clone, ref, [unit])
 
 
 def capture(running):

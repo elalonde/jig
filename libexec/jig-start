@@ -34,7 +34,9 @@ start it refuses them (libexec/jig-start-worker). This account's own clone keeps
 the stricter rule: a local commit there stops the status commit.
 Only then the status commit goes to origin, committed alone in this account's clone;
 a refused push gets one fetch and one rebase with --autostash, so an uncommitted
-change in that clone, such as those idle lines, stays in place. Then the prompt
+change in that clone, such as those idle lines, stays in place. A status commit that
+fails leaves status.log as it was, so the line of a start that did not happen never
+goes out with a later commit (lib/jig_unit_log.py). Then the prompt
 and its inbox directory go to the worker account, and the worker part starts the
 session, with the text of jig's pre-commit hook from this tree, which the worker
 installs in its product clone or removes from it, as the pre-commit hook and as the
@@ -88,6 +90,7 @@ import record_ids  # noqa: E402
 import jig_profile  # noqa: E402
 import jig_push  # noqa: E402
 import jig_spec_tag  # noqa: E402
+import jig_unit_log  # noqa: E402
 
 # The worker script is the one place for what both parts need.
 sys.dont_write_bytecode = True
@@ -120,7 +123,7 @@ ROLE_TAG = re.compile(rf"(?<![\w-])(?:{SPEC_FORM}|{IMPL_FORM}|{KICKOFF_FORM}){TA
 # The approved tag, which jig start passes on only in the implementer account.
 SPEC_TAG = re.compile(rf"Spec tag:\s*({SPEC_FORM}|{KICKOFF_FORM}){TAG_END}")
 NAMED_MODEL = re.compile(r"^MODEL CHECK: this unit needs (\S+?)\.(?:\s|$)", re.MULTILINE)
-STATUS_LOG = "impl/log/status.log"
+STATUS_LOG = jig_unit_log.STATUS_LOG
 # Every commit carries the trailer for Claude, the machine-written ones too.
 CO_AUTHOR = "Co-Authored-By: Claude <noreply@anthropic.com>"
 
@@ -239,12 +242,6 @@ def session_folders(conf, project, account, role):
     return candidates
 
 
-def push_status(clone, branch):
-    detail = jig_push.push_commit(clone, branch)
-    if detail:
-        refuse("status", f"{detail}; nothing was started")
-
-
 def write_status(conf, unit):
     """Commit the start line alone in this account's clone and push it; return the new head."""
     clone, branch = conf["REPO"], conf["BRANCH"]
@@ -262,16 +259,12 @@ def write_status(conf, unit):
         refuse("status", f"{clone} has commits that are not on origin/{branch}")
 
     now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-    log = pathlib.Path(clone) / STATUS_LOG
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with open(log, "a", encoding="utf-8") as stream:
-        stream.write(f"{now} {unit} start started {head}\n")
-    added = worker.git(clone, "add", "--", STATUS_LOG)
-    committed = worker.git(clone, "commit", "-q", "-m", f"status: {unit} start\n\n{CO_AUTHOR}",
-                           "--only", "--", STATUS_LOG)
-    if added.returncode != 0 or committed.returncode != 0:
-        refuse("status", f"cannot commit {STATUS_LOG}: {worker.last_line(committed)}")
-    push_status(clone, branch)
+    failure = jig_unit_log.append(clone, branch, jig_unit_log.start_line(now, unit, head),
+                                  f"status: {unit} start", CO_AUTHOR)
+    if failure and failure.step == jig_unit_log.PUSH:
+        refuse("status", f"{failure.detail}; nothing was started")
+    if failure:
+        refuse("status", failure.detail)
     return worker.git_out(clone, "rev-parse", "HEAD")
 
 

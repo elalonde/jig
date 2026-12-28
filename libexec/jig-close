@@ -58,9 +58,11 @@ _spec = importlib.util.spec_from_loader("jig_start", _loader)
 start = importlib.util.module_from_spec(_spec)
 _loader.exec_module(start)
 helpers = start.worker
+# Loading jig start put the lib folder on the path.
+import jig_unit_log  # noqa: E402
 
-STATUS_LOG = start.STATUS_LOG
-DEAD = "dead"
+STATUS_LOG = jig_unit_log.STATUS_LOG
+DEAD = jig_unit_log.DEAD
 
 
 def refuse(name, detail):
@@ -85,27 +87,6 @@ def read_prompt(project, unit):
     if match[1] != unit or match[4] != project or role not in helpers.ROLE_KEYS:
         refuse("prompt", f"{path} is for {session}, which is not a session of {project} {unit}")
     return account, role, session
-
-
-def unit_lines(clone, branch, unit):
-    """Return the lines of status.log on origin that belong to the unit."""
-    shown = helpers.git(clone, "show", f"refs/remotes/origin/{branch}:{STATUS_LOG}")
-    if shown.returncode != 0:
-        return []
-    return [line for line in shown.stdout.splitlines()
-            if len(line.split()) >= 4 and line.split()[1] == unit
-            and line.split()[2] in ("start", "end")]
-
-
-def newest_commit(clone, revisions, subject):
-    """Return the newest commit in revisions whose subject is exactly subject, or None."""
-    listed = helpers.git(clone, "log", "--fixed-strings", f"--grep={subject}",
-                         "--format=%H %s", revisions)
-    for line in listed.stdout.splitlines():
-        commit, _, text = line.partition(" ")
-        if text == subject:
-            return commit
-    return None
 
 
 def fetch(clone):
@@ -141,17 +122,15 @@ def report_status(clone, commit, unit):
     """
     report = helpers.git(clone, "show", f"{commit}:impl/log/{unit}-report.md")
     lines = report.stdout.splitlines() if report.returncode == 0 else []
-    return lines[0].split(":", 1)[0].strip() if lines else ""
+    return jig_unit_log.status_word(lines[0]) if lines else ""
 
 
 def run_status(clone, branch, unit, dead):
     """Return the status word and commit of the end line, or refuse."""
     origin = f"refs/remotes/origin/{branch}"
-    started = newest_commit(clone, origin, f"status: {unit} start")
+    started, logged = jig_unit_log.run_of(clone, origin, unit)
     if started is None:
         refuse("start", f"origin/{branch} has no 'status: {unit} start' commit")
-    # A log commit of an earlier run comes before the newest start, so it does not count.
-    logged = newest_commit(clone, f"{started}..{origin}", f"log: {unit}")
     if dead:
         if logged:
             refuse("report", f"the current run has its report in {logged[:12]}; close it "
@@ -171,7 +150,7 @@ def fill_needed(clone, branch, unit, logged):
     waits for jig report: no "report: <ID>" commit after it, and the lines that jig
     report fills still say none."""
     origin = f"refs/remotes/origin/{branch}"
-    if newest_commit(clone, f"{logged}..{origin}", f"report: {unit}"):
+    if jig_unit_log.filled(clone, origin, unit, logged):
         return False
     shown = helpers.git(clone, "show", f"{origin}:impl/log/{unit}-report.md")
     if shown.returncode != 0:
@@ -210,30 +189,19 @@ def run_worker(account, project, role, unit, dead):
                          f"no end line was written")
 
 
-def push_end(clone, branch):
-    detail = start.jig_push.push_commit(clone, branch)
-    if detail:
-        refuse("status", f"{detail}; the worker part is done, and jig close again writes "
-                         f"the end line")
-
-
 def write_end(clone, branch, unit, status, commit):
     fetch(clone)
     head = sync_clone(clone, branch)
     if status == DEAD:
         commit = head
     now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-    log = pathlib.Path(clone) / STATUS_LOG
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with open(log, "a", encoding="utf-8") as stream:
-        stream.write(f"{now} {unit} end {status} {commit}\n")
-    added = helpers.git(clone, "add", "--", STATUS_LOG)
-    committed = helpers.git(clone, "commit", "-q", "-m", f"status: {unit} end\n\n{start.CO_AUTHOR}",
-                            "--only", "--", STATUS_LOG)
-    if added.returncode != 0 or committed.returncode != 0:
-        helpers.git(clone, "checkout", "-q", "HEAD", "--", STATUS_LOG)
-        refuse("status", f"cannot commit {STATUS_LOG}: {helpers.last_line(committed)}")
-    push_end(clone, branch)
+    failure = jig_unit_log.append(clone, branch, jig_unit_log.end_line(now, unit, status, commit),
+                                  f"status: {unit} end", start.CO_AUTHOR)
+    if failure and failure.step == jig_unit_log.PUSH:
+        refuse("status", f"{failure.detail}; the worker part is done, and jig close again "
+                         f"writes the end line")
+    if failure:
+        refuse("status", failure.detail)
     return commit
 
 
@@ -241,9 +209,9 @@ def close(args):
     conf = helpers.read_conf(args.project)
     clone, branch = conf["REPO"], conf["BRANCH"]
     fetch(clone)
-    lines = unit_lines(clone, branch, args.unit)
-    if lines and lines[-1].split()[2] == "end":
-        print(f"jig close: {args.unit} is closed already: {lines[-1]}")
+    entries = jig_unit_log.unit_entries(clone, f"refs/remotes/origin/{branch}", args.unit)
+    if entries and entries[-1].kind == "end":
+        print(f"jig close: {args.unit} is closed already: {entries[-1].line}")
         return
 
     account, role, session = read_prompt(args.project, args.unit)

@@ -177,6 +177,7 @@ LIBEXEC = pathlib.Path(__file__).resolve().parent
 ROOT = LIBEXEC.parent
 sys.path.insert(0, str(ROOT / "lib"))
 
+import jig_unit_log  # noqa: E402
 import record_ids  # noqa: E402
 
 # jig close holds the prompt reader and the status.log and commit lookups, so the
@@ -470,18 +471,7 @@ class Batch:
 
     def closed_ok(self, unit):
         """Say whether origin shows the unit closed with status OK and a passed report."""
-        lines = closing.unit_lines(self.clone, self.branch, unit)
-        if not lines:
-            return False
-        words = lines[-1].split()
-        if words[2] != "end" or " ".join(words[3:-1]) != "OK":
-            return False
-        logged = closing.newest_commit(self.clone, self.origin, f"log: {unit}")
-        if logged is None:
-            return False
-        reported = closing.newest_commit(self.clone, f"{logged}..{self.origin}",
-                                         f"report: {unit}")
-        return reported is not None
+        return jig_unit_log.closed_ok(self.clone, self.origin, unit)
 
     def close(self, account, unit, why=None):
         self.pending = [item for item in self.pending if item[1] != unit]
@@ -589,12 +579,12 @@ class Batch:
         say(f"report {row.unit}: {status}")
         self.pending.append((row.account, row.unit, time.monotonic() + self.delay))
         self.left_open.discard(row.unit)
-        if status == "OK":
+        if status == jig_unit_log.OK:
             self.reported_ok.add(row.unit)
-        elif status == "NEEDS SPEC":
+        elif status == jig_unit_log.NEEDS_SPEC:
             self.needs_spec.add(row.unit)
             self.not_run.add(row.unit)
-        elif status == "STOPPED":
+        elif status == jig_unit_log.STOPPED:
             # The same ID starts again at once, and jig start refuses while the lock
             # of the stopped worker is held, so the close does not wait for its delay.
             self.close(row.account, row.unit)
@@ -608,7 +598,7 @@ class Batch:
             else:
                 self.not_run.discard(row.unit)
                 row.state = PENDING
-        elif status == "NEEDS ERIC":
+        elif status == jig_unit_log.NEEDS_ERIC:
             raise Stop(NEEDS_ERIC, f"stop: {row.unit}: NEEDS ERIC")
         else:
             raise Stop(REPORT_FAILED, f"stop: {row.unit}: status {status!r} is not OK, "

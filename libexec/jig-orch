@@ -430,6 +430,7 @@ import record_ids  # noqa: E402
 import jig_profile  # noqa: E402
 import jig_tmux  # noqa: E402
 import jig_trust  # noqa: E402
+import jig_unit_log  # noqa: E402
 import jig_unit_state  # noqa: E402
 import jig_units  # noqa: E402
 
@@ -481,7 +482,7 @@ FOLLOW_SECONDS = 0.2
 # The orchestrator's log of its updates in its clone, where the loop also writes idle
 # lines; a commit that changes only this file is no change for the hourly tick.
 UPDATES_LOG = "impl/orch/updates.log"
-STATUS_LOG = "impl/log/status.log"
+STATUS_LOG = jig_unit_log.STATUS_LOG
 # A fetch that hangs on the network is ended after this, so that the next poll tries again.
 FETCH_CAP_SECONDS = 30.0
 # A line of orch/announced: inode, modification time in nanoseconds, path.
@@ -655,10 +656,9 @@ def waited_for(status_text):
     after an end line, or with no log, the next step is the orchestrator's.
     """
     lines = [line for line in (status_text or "").splitlines() if line.strip()]
-    if lines:
-        words = lines[-1].split()
-        if len(words) >= 4 and words[2] == "start" and record_ids.is_unit_id(words[1]):
-            return f"unit {words[1]}"
+    newest = jig_unit_log.parse_line(lines[-1]) if lines else None
+    if newest and newest.kind == "start" and record_ids.is_unit_id(newest.unit):
+        return f"unit {newest.unit}"
     return "the orchestrator"
 
 
@@ -3354,18 +3354,7 @@ def reported_starts(project, units):
     ref = jig_units.origin_view(clone, branch, timeout=FETCH_CAP_SECONDS)
     if ref is None:
         return None
-    subjects = jig_units.worker.git_out(clone, "log", "--format=%s", ref, "--")
-    reported, seen = set(), set()
-    for subject in subjects.splitlines():
-        for unit in units:
-            if unit in seen:
-                continue
-            if subject == f"log: {unit}":
-                reported.add(unit)
-                seen.add(unit)
-            elif subject == f"status: {unit} start":
-                seen.add(unit)
-    return reported
+    return jig_unit_log.reported_runs(clone, ref, units)
 
 
 def waiting_starts(project, units):
@@ -3462,10 +3451,11 @@ class HeldReports:
         if not found:
             return False
         unit = found.group(1).decode("utf-8", "replace")
-        status = found.group(2).decode("utf-8", "replace").split(":", 1)[0].strip()
-        if status == "OK":
+        status = jig_unit_log.status_word(found.group(2).decode("utf-8", "replace"))
+        if status == jig_unit_log.OK:
             return self.row(unit)
-        if status == "STOPPED" and self.earlier is not None and self.earlier.tests(unit):
+        if status == jig_unit_log.STOPPED and self.earlier is not None and \
+                self.earlier.tests(unit):
             return self.row(unit) and self.earlier.holds(number, unit)
         return False
 

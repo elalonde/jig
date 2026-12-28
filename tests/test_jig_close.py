@@ -198,6 +198,28 @@ git push -q origin master
         self.assertEqual(self.ok(["git", "-C", self.orch_clone, "rev-parse", "HEAD"]), before)
         self.assertEqual(self.ok(["git", "-C", self.orch_clone, "status", "--porcelain"]), "")
 
+    def test_close_leaves_no_end_line_behind_when_its_commit_fails(self):
+        # A hook of the orchestrator's clone makes the end commit fail. The close is
+        # refused and the status log has no uncommitted line, which would make each
+        # later close refuse; after the hook is gone, a second close commits exactly
+        # one end line.
+        self.started()
+        before = self.push_report()
+        hook = self.orch_clone / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        result = self.close()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("refused: status: cannot commit impl/log/status.log", result.stderr)
+        self.assertEqual(self.origin_head(), before)
+        self.assertEqual(self.ok(["git", "-C", self.orch_clone, "status", "--porcelain", "--",
+                                  "impl/log/status.log"]), "")
+        hook.unlink()
+        result = self.close()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = self.ok(["git", "-C", self.origin, "show", "master:impl/log/status.log"])
+        self.assertEqual([line.split()[2] for line in log.splitlines()], ["start", "end"], log)
+
 
 class CloseDeadTest(CloseCase):
     def test_close_dead_ends_a_worker_without_a_report(self):

@@ -61,6 +61,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import sibling_clones  # noqa: E402
 import jig_context  # noqa: E402
+import jig_unit_log  # noqa: E402
 
 
 def load(path, name):
@@ -86,7 +87,7 @@ EXIT_TEXT = re.compile(r"([0-9]{1,3})\n?")
 # The checks.tsv row whose command names the product's vector directory.
 RECOMPUTE_ROW = "recompute"
 # jig start appends a line "<time> <ID> start ..." here for each run of a unit.
-STATUS_LOG = "impl/log/status.log"
+STATUS_LOG = jig_unit_log.STATUS_LOG
 # The account of the spec writer role when the conf file has no SPEC_ACCOUNT.
 SPEC_ACCOUNT = "specwriter"
 
@@ -111,11 +112,9 @@ def fetch_product(clone, product):
 
 def current_run(clone, branch, unit):
     """Return the start commit and the log commit of the current run, or refuse."""
-    origin = f"refs/remotes/origin/{branch}"
-    started = close.newest_commit(clone, origin, f"status: {unit} start")
+    started, logged = jig_unit_log.run_of(clone, f"refs/remotes/origin/{branch}", unit)
     if started is None:
         refuse("start", f"origin/{branch} has no 'status: {unit} start' commit")
-    logged = close.newest_commit(clone, f"{started}..{origin}", f"log: {unit}")
     if logged is None:
         refuse("report", f"no 'log: {unit}' commit on origin/{branch} after the newest "
                          f"start {started[:12]}")
@@ -506,8 +505,7 @@ def report(project, unit):
     fetch_product(clone, found)
     product = str(found)
     started, logged = current_run(clone, branch, unit)
-    filled_by = close.newest_commit(clone, f"{logged}..refs/remotes/origin/{branch}",
-                                    f"report: {unit}")
+    filled_by = jig_unit_log.filled(clone, f"refs/remotes/origin/{branch}", unit, logged)
     if filled_by:
         print(f"jig report: {unit} is filled already in {filled_by[:12]}")
         return

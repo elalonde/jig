@@ -727,6 +727,27 @@ git push -q origin master
         self.assertEqual(self.ok(["git", "-C", self.orch_clone, "rev-parse", "HEAD"]), before)
         self.assertEqual(self.ok(["git", "-C", self.orch_clone, "status", "--porcelain"]), "")
 
+    def test_start_leaves_no_status_line_behind_when_its_commit_fails(self):
+        # A hook of the orchestrator's clone makes the status commit fail. The start is
+        # refused and the line it appended is gone, so that no close refuses it and the
+        # next start does not send it out with its own: after the hook is gone, origin
+        # gets exactly one start line.
+        hook = self.orch_clone / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/bash\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        result = self.start()
+        self.assert_refused(result, "status")
+        self.assertIn("cannot commit impl/log/status.log", result.stderr)
+        self.assertFalse(self.lock().exists())
+        self.assertEqual(self.ok(["git", "-C", self.orch_clone, "status", "--porcelain", "--",
+                                  "impl/log/status.log"]), "")
+        hook.unlink()
+        result = self.start()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = self.ok(["git", "-C", self.origin, "show", "master:impl/log/status.log"])
+        self.assertEqual(len(log.splitlines()), 1, log)
+        self.assertRegex(log, r"^\S+ demo start started \S+$")
+
     def test_start_refuses_an_orchestrator_clone_with_unpushed_commits(self):
         (self.orch_clone / "mine.md").write_text("mine\n", encoding="utf-8")
         self.git_commit_all(self.orch_clone)

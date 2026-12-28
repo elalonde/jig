@@ -26,9 +26,10 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 
+import jig_unit_log  # noqa: E402
 import jig_units  # noqa: E402
 
-STATUS_LOG = "impl/log/status.log"
+STATUS_LOG = jig_unit_log.STATUS_LOG
 FIELDS = ("project", "role", "tmux", "started", "k/n", "last status")
 PROGRESS = re.compile(r"[0-9]+/[0-9]+")
 

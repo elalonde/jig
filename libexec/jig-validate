@@ -58,8 +58,9 @@ import jig_dirs  # noqa: E402
 import record_ids  # noqa: E402
 import jig_profile  # noqa: E402
 import jig_spec_tag  # noqa: E402
+from jig_unit_log import NEEDS_ERIC, NEEDS_SPEC, OK, STOPPED  # noqa: E402
 
-SECTIONS = ("UNATTENDED", "MODEL CHECK", "EFFORT", "ROLE", "STATE", "READ", "AUTHORITY",
+SECTIONS =("UNATTENDED", "MODEL CHECK", "EFFORT", "ROLE", "STATE", "READ", "AUTHORITY",
             "PREMISE CHECK", "REQUIREMENTS", "PROOF", "SESSION ECONOMY", "STEPS", "ESCALATION",
             "REPORT")
 SECTION_LINE = re.compile("(" + "|".join(SECTIONS) + r"):(?: .*)?")
@@ -366,15 +367,15 @@ def prompt_failures(lines):
 
 
 def status_problem(line):
-    if line == "OK":
+    if line == OK:
         return None
     # STOPPED is a unit that stopped with steps left; like NEEDS ERIC it must say why,
     # so a bare word is refused.
-    for prefix in ("OK: ", "STOPPED: ", "NEEDS ERIC: "):
+    for prefix in (f"{OK}: ", f"{STOPPED}: ", f"{NEEDS_ERIC}: "):
         if line.startswith(prefix) and FREE_TEXT.fullmatch(line[len(prefix):]):
             return None
-    if line.startswith("NEEDS SPEC: "):
-        question = line[len("NEEDS SPEC: "):]
+    if line.startswith(f"{NEEDS_SPEC}: "):
+        question = line[len(f"{NEEDS_SPEC}: "):]
         if question.startswith("IQ-") and record_ids.RECORD_ID.fullmatch(question):
             return None
     return (f"status is not OK[: note], STOPPED: reason, NEEDS ERIC: reason or "
