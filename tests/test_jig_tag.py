@@ -9,7 +9,7 @@ identity, so that the tests can tell its tags from the fixture's own.
 
 import unittest
 
-from tests.support import ROOT, TempTestCase, load_tool, run
+from tests.support import ROOT, TempTestCase, load_tool, run, write_conf_file
 
 TAG = ROOT / "libexec" / "jig-tag"
 LINE = "0.9"
@@ -186,9 +186,7 @@ class TagFormsTest(TagCase):
         # The account keeps its -dev clone somewhere else and says so in its conf file.
         elsewhere = self.tmp / "elsewhere"
         self.dev.rename(elsewhere)
-        conf = self.home / ".config" / "jig" / "demo.conf"
-        conf.parent.mkdir(parents=True)
-        conf.write_text(f"REPO={elsewhere}\nBRANCH=0.1\n", encoding="utf-8")
+        write_conf_file(self.home, "demo", elsewhere, "0.1")
         self.assert_tagged(self.tag("impl-p3", self.first), "impl-p3", self.first)
 
     def test_without_a_conf_file_the_origin_comes_from_the_dev_clone_in_ws_src(self):
@@ -206,9 +204,7 @@ class TagRefusalTest(TagCase):
 
     def test_a_branch_in_the_conf_file_does_not_count(self):
         # The tag block sets the line in the environment; a conf file can be stale.
-        conf = self.home / ".config" / "jig" / "demo.conf"
-        conf.parent.mkdir(parents=True)
-        conf.write_text(f"REPO={self.dev}\nBRANCH={LINE}\n", encoding="utf-8")
+        write_conf_file(self.home, "demo", self.dev, LINE)
         self.assert_refused(self.tag("impl-p3", self.first, BRANCH=None), "branch")
         self.assertIsNone(self.on_origin("impl-p3"))
 

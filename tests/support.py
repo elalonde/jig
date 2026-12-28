@@ -257,6 +257,19 @@ def write_template_conf(home, project, **changes):
     return conf
 
 
+def write_conf_file(home, project, repo, branch="master", **keys):
+    """Write a short conf file of project in home, and return its path.
+
+    The file holds REPO and BRANCH and then each key given, one KEY=value line each.
+    """
+    conf = home / ".config" / "jig" / f"{project}.conf"
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f"REPO={repo}", f"BRANCH={branch}",
+             *(f"{key}={value}" for key, value in keys.items())]
+    conf.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+    return conf
+
+
 def loopback_works():
     """Tell whether a connection to the loopback address gets through.
 
@@ -449,6 +462,23 @@ class TempTestCase(unittest.TestCase):
         for command in (["add", "-A"], ["commit", "-q", "--no-verify", "-m", "fixture"]):
             result = run(["git", "-C", path, *command], env=self.env())
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def write_files(self, root, files):
+        """Write each file of files, a dict of path under root to text or bytes."""
+        for name, data in files.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(data, bytes):
+                path.write_bytes(data)
+            else:
+                path.write_text(data, encoding="utf-8")
+
+    def assert_one_line_failure(self, result, words):
+        """The run exits 1 with one line on stderr that holds the words, and no stdout."""
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+        self.assertIn(words, result.stderr)
 
     def script(self, name, text):
         """Write an executable double of a command into self.bin_dir, and return its path.

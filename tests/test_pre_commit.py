@@ -14,7 +14,8 @@ import unittest
 
 from tests import clone_cases
 from tests.support import (COMMAND_LIMIT, LIMIT, POLL, ROOT, SHORT_CAP, SteppedClock,
-                           TempTestCase, group_members, load_tool, run, wait_for)
+                           TempTestCase, group_members, load_tool, run, wait_for,
+                           write_conf_file)
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -548,9 +549,7 @@ class AddedOnlyCase(TempTestCase):
         (self.dev / "terms.txt").write_text(f"# fixture words\n{TERM}\n", encoding="utf-8")
         self.write_row(JIG_TERMS_ROW)
         self.git_commit_all(self.dev)
-        conf = self.home / ".config" / "jig" / "demo.conf"
-        conf.parent.mkdir(parents=True)
-        conf.write_text(f"REPO={self.dev}\nBRANCH=0.8\n", encoding="utf-8")
+        write_conf_file(self.home, "demo", self.dev, "0.8")
         self.opt = self.tmp / "opt"
         for name in ("0.8.1", "0.8.2", "0.9.2", "0.10.0", "jig"):
             (self.opt / name).mkdir(parents=True)
@@ -586,13 +585,7 @@ class AddedOnlyCase(TempTestCase):
         return product
 
     def write(self, files, root=None):
-        for name, text in files.items():
-            path = (root or self.product) / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if isinstance(text, bytes):
-                path.write_bytes(text)
-            else:
-                path.write_text(text, encoding="utf-8")
+        self.write_files(root or self.product, files)
 
     def git(self, *args, cwd=None):
         return run(["git", "-C", cwd or self.product, *args], env=self.env())

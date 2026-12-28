@@ -1,6 +1,6 @@
 import pathlib
 
-from tests.support import ROOT, TempTestCase, run
+from tests.support import ROOT, TempTestCase, run, write_conf_file
 
 RECOMPUTE = ROOT / "libexec" / "jig-recompute"
 PRODUCT_DIR = "tests/vectors"
@@ -33,13 +33,11 @@ class RecomputeCase(TempTestCase):
         super().setUp()
         self.log = self.tmp / "ran.log"
         self.dev = self.git_init(self.tmp / "demo-dev")
-        self.write(self.dev, {**VECTORS,
+        self.write_files(self.dev, {**VECTORS,
                               **{f"inputs/{name}": text for name, text in INPUTS.items()}})
         self.add_script("10-build", BUILD_SCRIPT.format(log=self.log))
         self.git_commit_all(self.dev)
-        conf = self.home / ".config" / "jig" / "demo.conf"
-        conf.parent.mkdir(parents=True)
-        conf.write_text(f"REPO={self.dev}\nBRANCH=master\n", encoding="utf-8")
+        write_conf_file(self.home, "demo", self.dev)
 
         self.product_origin = self.tmp / "product.git"
         self.ok("init", "-q", "--bare", "-b", "master", self.product_origin)
@@ -54,12 +52,6 @@ class RecomputeCase(TempTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
-    def write(self, root, files):
-        for name, text in files.items():
-            path = root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
-
     def add_script(self, name, text, executable=True):
         path = self.dev / "vectors" / "recompute" / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -68,12 +60,12 @@ class RecomputeCase(TempTestCase):
         return path
 
     def commit_dev(self, files=None):
-        self.write(self.dev, files or {})
+        self.write_files(self.dev, files or {})
         self.git_commit_all(self.dev)
 
     def push_product(self, files, removed=()):
         """Commit a change to the product from another clone and push it to origin."""
-        self.write(self.product_seed, files)
+        self.write_files(self.product_seed, files)
         for name in removed:
             (self.product_seed / name).unlink()
         self.git_commit_all(self.product_seed)
@@ -169,7 +161,7 @@ class RecomputeDifferenceTest(RecomputeCase):
         # The product clone was made before the push, so only a fetch shows the change;
         # a local commit that origin lacks does not count.
         self.push_product({f"{PRODUCT_DIR}/sub/c.txt": "CHARLIE?\n"})
-        self.write(self.product, {f"{PRODUCT_DIR}/local.txt": "LOCAL\n"})
+        self.write_files(self.product, {f"{PRODUCT_DIR}/local.txt": "LOCAL\n"})
         self.git_commit_all(self.product)
         result = self.recompute()
         self.assertEqual(result.returncode, 1, result.stderr)
@@ -195,18 +187,18 @@ class RecomputeRefusalTest(RecomputeCase):
         self.assertEqual(self.dev_status(), " M vectors/a.txt\n")
 
     def test_an_untracked_file_under_vectors_exits_two_before_any_script(self):
-        self.write(self.dev, {"vectors/stray.txt": "stray\n"})
+        self.write_files(self.dev, {"vectors/stray.txt": "stray\n"})
         self.assert_failed(self.recompute(), "not committed: new vectors/stray.txt")
 
     def test_a_changed_uncommitted_vector_exits_two_before_any_script(self):
-        self.write(self.dev, {"vectors/a.txt": "ALPHA, EDITED\n"})
+        self.write_files(self.dev, {"vectors/a.txt": "ALPHA, EDITED\n"})
         self.assert_failed(self.recompute(), "not committed: differs vectors/a.txt")
 
     def test_a_staged_change_under_vectors_exits_two(self):
         # The work tree matches the commit again, but the index holds another version.
-        self.write(self.dev, {"vectors/a.txt": "STAGED\n"})
+        self.write_files(self.dev, {"vectors/a.txt": "STAGED\n"})
         self.ok("-C", self.dev, "add", "vectors/a.txt")
-        self.write(self.dev, {"vectors/a.txt": "ALPHA\n"})
+        self.write_files(self.dev, {"vectors/a.txt": "ALPHA\n"})
         self.assert_failed(self.recompute(), "not committed: differs vectors/a.txt")
 
     def test_a_missing_recompute_directory_exits_two(self):
@@ -229,7 +221,7 @@ class RecomputeRefusalTest(RecomputeCase):
 
     def test_a_product_vector_directory_missing_at_origin_exits_two(self):
         # The directory exists in a local product commit that was never pushed.
-        self.write(self.product, {"tests/other/a.txt": "ALPHA\n"})
+        self.write_files(self.product, {"tests/other/a.txt": "ALPHA\n"})
         self.git_commit_all(self.product)
         self.assert_failed(self.recompute("demo", "tests/other"),
                            "origin/master of")

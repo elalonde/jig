@@ -2,8 +2,9 @@
 
 import unittest
 
-from tests.support import NO_CLEAN_ROOM, git_ok, kickoff_record, make_dev_repos, push_kickoff
-from tests.test_validate import ValidateCase, prompt_parts, prompt_text, write_conf
+from tests.support import (NO_CLEAN_ROOM, git_ok, kickoff_record, make_dev_repos, push_kickoff,
+                           write_conf_file)
+from tests.test_validate import ValidateCase, prompt_parts, prompt_text
 
 ROLES = {"spec": "specwriter", "impl": "implementer", "rev": "implementer"}
 
@@ -23,7 +24,7 @@ class ReadCheckCase(ValidateCase):
         origin, work, clone = make_dev_repos(self.tmp / f"profile{self.profiles}", self.env())
         for number, record in enumerate(records, 1):
             push_kickoff(self.env(), work, number, record)
-        write_conf(self.home, "jig", clone)
+        write_conf_file(self.home, "jig", clone)
         return origin, clone
 
     def assert_passes(self, path, role="impl", **given):
@@ -243,7 +244,7 @@ class ReadCleanRoomTest(ReadCheckCase):
     def test_a_repo_that_is_not_a_clone_is_no_value(self):
         plain = self.tmp / "plain"
         plain.mkdir()
-        write_conf(self.home, "jig", plain)
+        write_conf_file(self.home, "jig", plain)
         self.assert_no_value()
 
     def test_an_origin_that_cannot_be_read_is_no_value(self):

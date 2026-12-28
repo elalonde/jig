@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from tests.support import NO_CLEAN_ROOM, ROOT, TempTestCase, clean_env, kickoff_record, \
-    make_dev_repos, push_kickoff, run
+    make_dev_repos, push_kickoff, run, write_conf_file
 
 JIG = ROOT / "bin" / "jig"
 TOOL = ROOT / "libexec" / "jig-validate"
@@ -73,13 +73,6 @@ FIRST_LINE = re.compile(r"# \S+  paste into: \S+ \([a-z][a-z0-9_-]*, "
                         r"~/ws/src/[a-z0-9][a-z0-9._-]*-dev\)")
 
 
-def write_conf(home, project, repo):
-    conf = home / ".config" / "jig" / f"{project}.conf"
-    conf.parent.mkdir(parents=True, exist_ok=True)
-    conf.write_text(f"REPO={repo}\nBRANCH=master\n", encoding="utf-8")
-    return conf
-
-
 def fixture(name):
     return (FIXTURES / name).read_text(encoding="utf-8")
 
@@ -131,7 +124,7 @@ class ValidateCase(TempTestCase):
     def setUp(self):
         super().setUp()
         for project in PROJECTS:
-            write_conf(self.home, project, self.profile_clone)
+            write_conf_file(self.home, project, self.profile_clone)
 
     def validate(self, kind, text):
         path = self.tmp / "input.md"

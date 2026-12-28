@@ -1,7 +1,7 @@
 import os
 import shutil
 
-from tests.support import ROOT, TempTestCase, run
+from tests.support import ROOT, TempTestCase, run, write_conf_file
 
 TERMS = ROOT / "libexec" / "jig-terms"
 
@@ -21,13 +21,11 @@ class TermsCase(TempTestCase):
     def setUp(self):
         super().setUp()
         self.dev = self.git_init(self.tmp / "demo-dev")
-        self.write(self.dev, {"terms.txt": TERMS_TEXT})
+        self.write_files(self.dev, {"terms.txt": TERMS_TEXT})
         self.git_commit_all(self.dev)
-        conf = self.home / ".config" / "jig" / "demo.conf"
-        conf.parent.mkdir(parents=True)
-        conf.write_text(f"REPO={self.dev}\nBRANCH=0.4\n", encoding="utf-8")
+        write_conf_file(self.home, "demo", self.dev, "0.4")
         self.product = self.git_init(self.tmp / "demo")
-        self.write(self.product, {"src/tool.py": "print('a public tool')\n",
+        self.write_files(self.product, {"src/tool.py": "print('a public tool')\n",
                                   "README.md": "A tool.\n", ".gitignore": "build/\n"})
         self.commit("Add the tool")
 
@@ -36,15 +34,6 @@ class TermsCase(TempTestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip()
 
-    def write(self, root, files):
-        for name, text in files.items():
-            path = root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if isinstance(text, bytes):
-                path.write_bytes(text)
-            else:
-                path.write_text(text, encoding="utf-8")
-
     def commit(self, message, files=None):
         """Commit the product's tree with the message; return the new commit's hash.
 
@@ -52,7 +41,7 @@ class TermsCase(TempTestCase):
         message is the only place a word of it stands.
         """
         self.count = getattr(self, "count", 0) + 1
-        self.write(self.product, files or {"count.txt": f"{self.count}\n"})
+        self.write_files(self.product, files or {"count.txt": f"{self.count}\n"})
         self.git("add", "-A")
         self.git("commit", "-q", "--no-verify", "-m", message)
         return self.git("rev-parse", "HEAD")
@@ -70,10 +59,7 @@ class TermsCase(TempTestCase):
 
     def assert_failed(self, result, words):
         """The run exits 1 with one line on stderr that holds the words, and no match."""
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertEqual(result.stdout, "")
-        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
-        self.assertIn(words, result.stderr)
+        self.assert_one_line_failure(result, words)
 
 
 class TermsCleanTest(TermsCase):
@@ -85,12 +71,12 @@ class TermsCleanTest(TermsCase):
     def test_an_ignored_file_is_not_read(self):
         # A build output that git ignores holds a term; git does not list it, so the
         # run stays clean.
-        self.write(self.product, {"build/out.txt": f"{FIRST}\n"})
+        self.write_files(self.product, {"build/out.txt": f"{FIRST}\n"})
         self.assertEqual(self.terms().returncode, 0)
 
     def test_a_directory_with_clean_files_exits_zero(self):
         staged = self.tmp / "staged"
-        self.write(staged, {"pkg.tar": b"\x00\x01public bytes\xff\n", "SHA256SUMS": "00 pkg\n"})
+        self.write_files(staged, {"pkg.tar": b"\x00\x01public bytes\xff\n", "SHA256SUMS": "00 pkg\n"})
         result = self.terms("check", "demo", str(staged))
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -110,7 +96,7 @@ class TermsMatchTest(TermsCase):
         self.assert_found(self.terms(), [f"demo/docs/notes.md:2: {FIRST_LINE}"])
 
     def test_a_term_in_a_new_file_that_git_does_not_ignore_is_found(self):
-        self.write(self.product, {"draft.txt": f"by {SECOND.lower()}\n"})
+        self.write_files(self.product, {"draft.txt": f"by {SECOND.lower()}\n"})
         self.assert_found(self.terms(), [f"demo/draft.txt:1: {SECOND_LINE}"])
 
     def test_one_term_twice_on_a_line_gives_one_line_and_two_terms_give_two(self):
@@ -128,7 +114,7 @@ class TermsMatchTest(TermsCase):
 
     def test_a_term_in_a_staged_file_is_found_in_its_bytes_at_any_depth(self):
         staged = self.tmp / "staged"
-        self.write(staged, {"deep/er/pkg.bin": b"\x00\xfe\xff" + FIRST.encode() + b"\x00\n",
+        self.write_files(staged, {"deep/er/pkg.bin": b"\x00\xfe\xff" + FIRST.encode() + b"\x00\n",
                             "SHA256SUMS": "00 pkg\n"})
         result = self.terms("check", "demo", str(staged))
         self.assert_found(result, [f"{staged}/deep/er/pkg.bin:1: {FIRST_LINE}"])
@@ -138,7 +124,7 @@ class TermsMatchTest(TermsCase):
         # files hold none: the place of the directory is not published, so the run
         # exits 0 and prints nothing.
         staged = self.tmp / f"release-{SECOND.lower()}"
-        self.write(staged, {"pkg.tar": b"public bytes\n", "SHA256SUMS": "00 pkg\n"})
+        self.write_files(staged, {"pkg.tar": b"public bytes\n", "SHA256SUMS": "00 pkg\n"})
         result = self.terms("check", "demo", str(staged))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, "")
@@ -147,7 +133,7 @@ class TermsMatchTest(TermsCase):
         # The directory's name holds one term and a file under it the other, in its
         # bytes: one line, for the bytes, whose path has the directory's term masked.
         staged = self.tmp / f"release-{SECOND.lower()}"
-        self.write(staged, {"pkg.bin": b"\x00" + FIRST.encode() + b"\n"})
+        self.write_files(staged, {"pkg.bin": b"\x00" + FIRST.encode() + b"\n"})
         result = self.terms("check", "demo", str(staged))
         self.assert_found(result, [f"{self.tmp}/release-***/pkg.bin:1: {FIRST_LINE}"])
 
@@ -202,20 +188,19 @@ class TermsFailureTest(TermsCase):
         self.assert_failed(self.terms(), f"cannot read terms file {path}")
 
     def test_a_terms_file_with_only_notes_and_blank_lines_fails(self):
-        self.write(self.dev, {"terms.txt": "# nothing yet\n\n  \n"})
+        self.write_files(self.dev, {"terms.txt": "# nothing yet\n\n  \n"})
         self.assert_failed(self.terms(), f"terms file {self.dev / 'terms.txt'} holds no term")
 
     def test_an_empty_terms_file_fails(self):
-        self.write(self.dev, {"terms.txt": ""})
+        self.write_files(self.dev, {"terms.txt": ""})
         self.assert_failed(self.terms(), "holds no term")
 
     def test_a_missing_product_clone_fails(self):
         # The -dev clone of the project other has its terms but no product clone
         # beside it or inside it: the check fails and names the place beside it.
         other = self.git_init(self.tmp / "other-dev")
-        self.write(other, {"terms.txt": TERMS_TEXT})
-        conf = self.home / ".config" / "jig" / "other.conf"
-        conf.write_text(f"REPO={other}\nBRANCH=0.4\n", encoding="utf-8")
+        self.write_files(other, {"terms.txt": TERMS_TEXT})
+        write_conf_file(self.home, "other", other, "0.4")
         self.assert_failed(self.terms("check", "other"),
                            f"no product clone at {self.tmp / 'other'}")
 
@@ -247,7 +232,7 @@ class TermsAddedTest(TermsCase):
         # A staged file adds the second term. The check of the whole product prints the
         # old match, the new one and the message, in the same lines as before the
         # options; the staged check prints only the new match.
-        self.write(self.product, {"new.txt": f"one\n{SECOND}\n"})
+        self.write_files(self.product, {"new.txt": f"one\n{SECOND}\n"})
         self.git("add", "new.txt")
         head = self.git("rev-parse", "HEAD")
         self.assert_found(self.terms(), ["demo/new.txt:2: " + SECOND_LINE,
@@ -256,7 +241,7 @@ class TermsAddedTest(TermsCase):
         self.assert_found(self.staged(), ["demo/new.txt:2: " + SECOND_LINE])
 
     def test_a_staged_tree_that_adds_no_match_exits_zero(self):
-        self.write(self.product, {"README.md": "A tool.\nMore.\n"})
+        self.write_files(self.product, {"README.md": "A tool.\nMore.\n"})
         self.git("add", "-A")
         result = self.staged()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -283,7 +268,7 @@ class TermsAddedTest(TermsCase):
     def unlinked_write(self, name, text):
         """Put a file at name in place of a link, never writing through the link."""
         (self.product / name).unlink()
-        self.write(self.product, {name: text})
+        self.write_files(self.product, {name: text})
 
     def nested_repository(self, name):
         """Make a repository with two files and one commit at name in the product.
@@ -295,7 +280,7 @@ class TermsAddedTest(TermsCase):
         if path.is_file():
             path.unlink()
         inner = self.git_init(path)
-        self.write(inner, {"a.txt": "inside\n", "b.txt": "also inside\n"})
+        self.write_files(inner, {"a.txt": "inside\n", "b.txt": "also inside\n"})
         self.git_commit_all(inner)
 
     def stage_all(self):
@@ -322,13 +307,13 @@ class TermsAddedTest(TermsCase):
         # adds one too, so a section paired with the wrong file would show.
         self.link("pointer", "README.md")
         self.nested_repository("module")
-        self.write(self.product, {"zeta.txt": "plain\n"})
+        self.write_files(self.product, {"zeta.txt": "plain\n"})
         self.stage_all()
         self.git("commit", "-q", "--no-verify", "-m", "Add a link and a module")
         self.link("old.txt", f"notes/{SECOND}")
         self.unlinked_write("pointer", f"plain\n{SECOND}\n")
         shutil.rmtree(self.product / "module")
-        self.write(self.product, {"module": f"one\n{FIRST}\n",
+        self.write_files(self.product, {"module": f"one\n{FIRST}\n",
                                   "zeta.txt": f"{SECOND}\nplain\n"})
         self.stage_all()
         self.assert_found(self.staged(), ["demo/module:2: " + FIRST_LINE,
@@ -341,7 +326,7 @@ class TermsAddedTest(TermsCase):
         # log form a submodule has no file section, and with its diff form it has one
         # for each of its files; in each case the check finds the one match.
         self.nested_repository("lib/inner")
-        self.write(self.product, {"zeta.txt": f"plain\n{SECOND}\n"})
+        self.write_files(self.product, {"zeta.txt": f"plain\n{SECOND}\n"})
         self.stage_all()
         for form in ("short", "log", "diff"):
             with self.subTest(form=form):
@@ -361,7 +346,7 @@ class TermsAddedTest(TermsCase):
         # directory below it pass, and so does a file moved into it, since their only
         # match is in that old directory's name.
         self.commit("Add notes", {f"docs/{SECOND}/a.txt": "notes\n"})
-        self.write(self.product, {f"docs/{SECOND}/b.txt": "more notes\n",
+        self.write_files(self.product, {f"docs/{SECOND}/b.txt": "more notes\n",
                                   f"docs/{SECOND}/deeper/c.txt": "deeper notes\n"})
         self.git("mv", "old.txt", f"docs/{SECOND}/old.txt")
         self.stage_all()
@@ -373,7 +358,7 @@ class TermsAddedTest(TermsCase):
         # HEAD holds docs/<second term>, but not the longer directory name that starts
         # with it, nor a directory with the first term below the old one: both are new.
         self.commit("Add notes", {f"docs/{SECOND}/a.txt": "notes\n"})
-        self.write(self.product, {f"docs/{SECOND}x/c.txt": "notes\n",
+        self.write_files(self.product, {f"docs/{SECOND}x/c.txt": "notes\n",
                                   f"docs/{SECOND}/{FIRST}-dir/d.txt": "notes\n"})
         self.stage_all()
         self.assert_found(self.staged(),
@@ -390,7 +375,7 @@ class TermsAddedTest(TermsCase):
         # git shows the file as binary, so its changed lines are not known: the whole
         # staged file is read, and its old match counts too.
         self.commit("Add data", {"data.bin": b"\x00\x01\n" + FIRST.encode() + b"\n"})
-        self.write(self.product, {"data.bin": b"\x00\x02\n" + FIRST.encode() + b"\n"})
+        self.write_files(self.product, {"data.bin": b"\x00\x02\n" + FIRST.encode() + b"\n"})
         self.git("add", "-A")
         self.assert_found(self.staged(), ["demo/data.bin:2: " + FIRST_LINE])
 
@@ -402,7 +387,7 @@ class TermsAddedTest(TermsCase):
     def test_the_index_that_git_index_file_names_is_read(self):
         # The default index is clean; another index stages the second term, as git
         # commit -a does for its hook.
-        self.write(self.product, {"README.md": f"A tool by {SECOND}.\n"})
+        self.write_files(self.product, {"README.md": f"A tool by {SECOND}.\n"})
         index = self.tmp / "other-index"
         env = self.env(GIT_INDEX_FILE=str(index))
         self.assertEqual(run(["git", "-C", self.product, "read-tree", "HEAD"],
@@ -496,7 +481,7 @@ class TermsCatalogTest(TermsCase):
         The term stands in a catalog of a vendored library, deep in the archive.
         """
         folder = self.tmp / "unpacked"
-        self.write(folder, {
+        self.write_files(folder, {
             f"demo-0.4.1.tar.gz/demo-0.4.1/vendor/lib/i18n/{tag}/lib.ftl": f"mon = {FIRST}\n",
             "demo-0.4.1.tar.gz/demo-0.4.1/README.md": "A tool.\n"})
         return folder
@@ -521,7 +506,7 @@ class TermsCatalogTest(TermsCase):
     def test_a_line_that_a_commit_adds_to_a_french_catalog_is_not_read(self):
         # The staged commit adds a French catalog file with a term in a line, and
         # the term is not in its path: no match, exit 0, and the line on stderr.
-        self.write(self.product, {"i18n/fr/app.ftl": f"titre = {FIRST}\n"})
+        self.write_files(self.product, {"i18n/fr/app.ftl": f"titre = {FIRST}\n"})
         self.git("add", "-A")
         self.assert_not_read(run([TERMS, "check", "demo", "--staged", self.product],
                                  env=self.env()), 1)

@@ -20,7 +20,7 @@ from unittest import mock
 
 from tests.support import (BUSY_DELAY, COMMAND_LIMIT, LIMIT, POLL, ROOT, SHORT_CAP,
                            LoopbackServer, QuietHandler, TempTestCase, git_ok, load_tool,
-                           loopback_works, run, serve, wait_for)
+                           loopback_works, run, serve, wait_for, write_conf_file)
 from tests.test_ci_green import SUCCESS, FakeApi, FakeApiHandler
 
 RELEASE = ROOT / "libexec" / "jig-release"
@@ -148,11 +148,8 @@ class ReleaseCase(TempTestCase):
         self.runs = 0
         self.make_dev()
         self.make_product()
-        config = self.home / ".config" / "jig"
-        config.mkdir(parents=True)
-        (config / f"{self.project}.conf").write_text(
-            f"REPO={self.dev}\nBRANCH={LINE}\nIMPL_ACCOUNT={ACCOUNT}\n", encoding="utf-8")
-        (config / f"{self.project}-token").write_text(TOKEN + "\n", encoding="utf-8")
+        conf = write_conf_file(self.home, self.project, self.dev, LINE, IMPL_ACCOUNT=ACCOUNT)
+        (conf.parent / f"{self.project}-token").write_text(TOKEN + "\n", encoding="utf-8")
         self.entry = self.tmp / "entry.md"
         self.entry.write_text(ENTRY, encoding="utf-8")
         self.write_copy("recompute", "0", self.dev_head())
@@ -188,14 +185,14 @@ class ReleaseCase(TempTestCase):
         self.git("-C", self.dev, "remote", "add", "origin", self.dev_origin)
         rows = ["name\tcommand\taccount\tcap_seconds", f"passes\techo fine\t{ACCOUNT}\t60",
                 f"recompute\tjig recompute {self.project} testdata\t{OTHER_ACCOUNT}\t600"]
-        self.write(self.dev, {"checks.tsv": "\n".join(rows) + "\n",
+        self.write_files(self.dev, {"checks.tsv": "\n".join(rows) + "\n",
                               "terms.txt": f"# private terms\n{TERM}\n",
                               "impl/log/old1-report.md": report("old1", "minor")})
         self.commit(self.dev)
         self.git("-C", self.dev, "push", "-q", "origin", "master")
         self.git("-C", self.dev, "checkout", "-q", "-b", LINE)
         for unit, change_class in (("new1", "minor"), ("new2", "patch"), ("new3", "none")):
-            self.write(self.dev, {f"impl/log/{unit}-report.md": report(unit, change_class)})
+            self.write_files(self.dev, {f"impl/log/{unit}-report.md": report(unit, change_class)})
             self.commit(self.dev, f"log: {unit}")
         self.git("-C", self.dev, "push", "-q", "origin", LINE)
 
@@ -204,7 +201,7 @@ class ReleaseCase(TempTestCase):
         self.git("init", "-q", "--bare", "-b", LINE, self.origin)
         seed = self.tmp / "seed"
         self.git("init", "-q", "-b", LINE, seed)
-        self.write(seed, {"Makefile": MAKEFILE, "CHANGELOG.md": CHANGELOG,
+        self.write_files(seed, {"Makefile": MAKEFILE, "CHANGELOG.md": CHANGELOG,
                           "README.md": "A product.\n", "LICENSE": "License text.\n",
                           "THIRD-PARTY-NOTICES": "None.\n", "SOURCE-OFFER": "Ask.\n",
                           ".gitignore": "dist/\n"})
@@ -214,15 +211,9 @@ class ReleaseCase(TempTestCase):
         self.git("clone", "-q", "-b", LINE, self.origin, self.product)
         self.git("-C", self.product, "config", "remote.origin.pushurl", str(self.origin))
 
-    def write(self, root, files):
-        for name, text in files.items():
-            path = root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
-
     def change_product(self, files=(), remove=()):
         """Commit a change to the product's line and push it, as a unit before the release."""
-        self.write(self.product, dict(files))
+        self.write_files(self.product, dict(files))
         for name in remove:
             (self.product / name).unlink()
         self.commit(self.product, "Change the product")
@@ -239,14 +230,14 @@ class ReleaseCase(TempTestCase):
     def add_rows(self, *rows):
         """Add rows to checks.tsv in -dev and push them, with a copy of recompute that stands."""
         text = (self.dev / "checks.tsv").read_text(encoding="utf-8")
-        self.write(self.dev, {"checks.tsv": text + "".join(f"{row}\n" for row in rows)})
+        self.write_files(self.dev, {"checks.tsv": text + "".join(f"{row}\n" for row in rows)})
         self.commit(self.dev, "Add rows")
         self.git("-C", self.dev, "push", "-q", "origin", LINE)
         self.write_copy("recompute", "0", self.dev_head())
 
     def push_report(self, unit, change_class):
         """Push the report of one more unit to the line in -dev."""
-        self.write(self.dev, {f"impl/log/{unit}-report.md": report(unit, change_class)})
+        self.write_files(self.dev, {f"impl/log/{unit}-report.md": report(unit, change_class)})
         self.commit(self.dev, f"log: {unit}")
         self.git("-C", self.dev, "push", "-q", "origin", LINE)
 
@@ -1679,7 +1670,7 @@ class PrepareSkipCheckTest(ReleaseCase):
         super().setUp()
         # A row of the implementer account that always fails stands for a flaky test.
         rows = (self.dev / "checks.tsv").read_text(encoding="utf-8")
-        self.write(self.dev, {"checks.tsv": rows + f"flaky\tfalse\t{ACCOUNT}\t60\n"})
+        self.write_files(self.dev, {"checks.tsv": rows + f"flaky\tfalse\t{ACCOUNT}\t60\n"})
         self.commit(self.dev, "Add a failing row")
         self.git("-C", self.dev, "push", "-q", "origin", LINE)
         self.write_copy("recompute", "0", self.dev_head())
@@ -1717,7 +1708,7 @@ class PrepareSkipCheckTest(ReleaseCase):
     def test_a_row_of_another_account_is_skipped_without_its_exit_file(self):
         # The copy of the exit file of recompute holds 1, which stops a release, and
         # flaky is gone from checks.tsv: with --skip-check recompute, prepare passes.
-        self.write(self.dev, {"checks.tsv": "\n".join([
+        self.write_files(self.dev, {"checks.tsv": "\n".join([
             "name\tcommand\taccount\tcap_seconds", f"passes\techo fine\t{ACCOUNT}\t60",
             f"recompute\tjig recompute {PROJECT} testdata\t{OTHER_ACCOUNT}\t600"]) + "\n"})
         self.commit(self.dev, "Drop the failing row")
@@ -1992,7 +1983,7 @@ class CopyTest(ReleaseCase):
 
     def push_dev(self, files, clone=None):
         clone = clone or self.dev
-        self.write(clone, files)
+        self.write_files(clone, files)
         self.commit(clone)
         self.git("-C", clone, "push", "-q", "origin", f"HEAD:{LINE}")
 
@@ -2015,7 +2006,7 @@ class CopyTest(ReleaseCase):
 
     def test_a_copy_of_a_commit_not_on_the_line_fails(self):
         self.git("-C", self.dev, "checkout", "-q", "-b", "side")
-        self.write(self.dev, {"impl/log/side-report.md": "side\n"})
+        self.write_files(self.dev, {"impl/log/side-report.md": "side\n"})
         self.commit(self.dev)
         self.git("-C", self.dev, "push", "-q", "origin", "side")
         path = self.write_copy("row", "0", self.dev_head())
@@ -2413,7 +2404,7 @@ class PublishCase(ReleaseCase):
         self.git("-C", self.product, "push", "-q", "origin", "HEAD:refs/heads/master")
         changelog = CHANGELOG.replace("## 0.6.0", "## 0.7.0\n\nWhat changed: a new command.\n\n"
                                       "## 0.6.0")
-        self.write(self.product, {"VERSION": "0.7.0\n", "CHANGELOG.md": changelog})
+        self.write_files(self.product, {"VERSION": "0.7.0\n", "CHANGELOG.md": changelog})
         self.commit(self.product, "Release 0.7.0\n\nCo-Authored-By: Someone <someone@example.com>")
         self.git("-C", self.product, "push", "-q", "origin", LINE)
         self.release_commit = self.origin_head()
@@ -2734,7 +2725,7 @@ class PublishPassTest(PublishCase):
         self.hub.uploads_left = 0
         self.assert_publish_failed_at(self.release("publish"), "the GitHub release", "HTTP 500")
         self.git("-C", self.dev, "checkout", "-q", LINE)
-        self.write(self.dev, {"impl/log/new4-report.md": report("new4", "patch")})
+        self.write_files(self.dev, {"impl/log/new4-report.md": report("new4", "patch")})
         self.commit(self.dev, "log: new4")
         self.git("-C", self.dev, "push", "-q", "origin", LINE)
         self.hub.uploads_left = None
@@ -2827,7 +2818,7 @@ class PublishFailTest(PublishCase):
 
     def push_release_commit(self, files):
         """Push another "Release 0.7.0" commit with these files to the product's line."""
-        self.write(self.product, files)
+        self.write_files(self.product, files)
         self.commit(self.product, "Release 0.7.0")
         self.git("-C", self.product, "push", "-q", "origin", LINE)
 
