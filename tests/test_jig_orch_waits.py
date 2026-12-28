@@ -143,6 +143,35 @@ def run_as_orchestrator(conf):
                                  f"ORCH_ACCOUNT={getpass.getuser()}\n"), encoding="utf-8")
 
 
+def accounts_a_and_b(case):
+    """Make a and b the worker accounts of the fixture project, with a unit running in b.
+
+    case is the running test: its conf file loses its worker accounts and names a as
+    the spec account and b as the implementer, and the lock directory gets a lock of
+    the unit u1 in b, started now.
+    """
+    conf = case.home / ".config" / "jig" / f"{PROJECT}.conf"
+    text = re.sub(r"(?m)^(SPEC|IMPL|REV)_ACCOUNT=.*\n", "", conf.read_text(encoding="utf-8"))
+    conf.write_text(text + "SPEC_ACCOUNT=a\nIMPL_ACCOUNT=b\n", encoding="utf-8")
+    locks = case.tmp / "lock"
+    locks.mkdir()
+    (locks / f"{PROJECT}-b").write_text(
+        f"session={PROJECT}-impl-u1\nstart={orch.now_text()}\n", encoding="utf-8")
+
+
+def account_database(homes):
+    """Return a stand-in for pwd.getpwnam that knows only the accounts of homes.
+
+    homes maps each account name to its home folder; any other name is unknown.
+    """
+    def getpwnam(name):
+        if name not in homes:
+            raise KeyError(name)
+        return types.SimpleNamespace(pw_dir=homes[name])
+
+    return getpwnam
+
+
 class TestUnitLock(TempTestCase):
     """The unit state, from the lock directory and the accounts of the conf file."""
 
@@ -599,14 +628,7 @@ class TestAccountIdleInTheLoop(OrchTestCase):
     def test_a_busy_session_does_not_hold_back_the_line_of_an_account(self):
         # The session shows a running turn at the poll, and b runs a unit: with a stall
         # time of 0, the poll queues the line of a, the idle account, and nothing else.
-        conf = self.home / ".config" / "jig" / f"{PROJECT}.conf"
-        text = re.sub(r"(?m)^(SPEC|IMPL|REV)_ACCOUNT=.*\n", "",
-                      conf.read_text(encoding="utf-8"))
-        conf.write_text(text + "SPEC_ACCOUNT=a\nIMPL_ACCOUNT=b\n", encoding="utf-8")
-        locks = self.tmp / "lock"
-        locks.mkdir()
-        (locks / f"{PROJECT}-b").write_text(
-            f"session={PROJECT}-impl-u1\nstart={orch.now_text()}\n", encoding="utf-8")
+        accounts_a_and_b(self)
         (self.reviews / "orch").mkdir()
         with mock.patch.dict(os.environ, self.base_env(), clear=True):
             loop = orch.Orch(PROJECT)
@@ -657,13 +679,7 @@ class TestStallAccount(OrchTestCase):
         account."""
         conf = self.home / ".config" / "jig" / f"{PROJECT}.conf"
         conf.write_text(conf_text, encoding="utf-8")
-        homes = {"orchestrator": str(self.orch_home)}
-
-        def getpwnam(name):
-            if name not in homes:
-                raise KeyError(name)
-            return types.SimpleNamespace(pw_dir=homes[name])
-
+        getpwnam = account_database({"orchestrator": str(self.orch_home)})
         env = self.base_env()
         env.update(LOGNAME="fixture-runner", USER="fixture-runner")
         with mock.patch.dict(os.environ, env, clear=True), \
@@ -730,13 +746,7 @@ class TestOrchestratorHome(OrchTestCase):
     def in_process(self, call, known=True):
         """Run call with the fixture's environment and account database; return what it
         printed. With known false, the database does not know the account boss."""
-        homes = {"boss": str(self.boss_home)} if known else {}
-
-        def getpwnam(name):
-            if name not in homes:
-                raise KeyError(name)
-            return types.SimpleNamespace(pw_dir=homes[name])
-
+        getpwnam = account_database({"boss": str(self.boss_home)} if known else {})
         env = self.base_env()
         env.update(LOGNAME="fixture-runner", USER="fixture-runner")
         out = io.StringIO()
@@ -1046,14 +1056,7 @@ class TestLoopAccountIdle(LoopWaitsCase):
         # The worker accounts are a and b, and b runs a unit from before the start. The
         # running loop appends one line for a, not before the stall time, and none for
         # b; the session stays idle, but a unit runs, so no idle event of the project.
-        conf = self.home / ".config" / "jig" / f"{PROJECT}.conf"
-        text = re.sub(r"(?m)^(SPEC|IMPL|REV)_ACCOUNT=.*\n", "",
-                      conf.read_text(encoding="utf-8"))
-        conf.write_text(text + "SPEC_ACCOUNT=a\nIMPL_ACCOUNT=b\n", encoding="utf-8")
-        locks = self.tmp / "lock"
-        locks.mkdir()
-        (locks / f"{PROJECT}-b").write_text(
-            f"session={PROJECT}-impl-u1\nstart={orch.now_text()}\n", encoding="utf-8")
+        accounts_a_and_b(self)
         began = time.monotonic()
         self.start()
         self.until(lambda: any(line.startswith("idle: ") for line in self.events()),
