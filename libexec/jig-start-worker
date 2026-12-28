@@ -474,23 +474,25 @@ def refresh_approved(clone, tag):
     set_writable(worktree, False)
 
 
-# The functions of lib/sibling_clones.py, once they are loaded.
-_clones = {}
+# The lib modules this script uses, by module name, once they are loaded. This script
+# cannot import from jig's tree, because it may arrive on ssh's stdin, so jig start
+# passes their text; a copy of the script run from a jig tree reads them from there.
+_modules = {}
 
 
-def use_clones(text):
-    """Run the text of lib/sibling_clones.py and keep its function that finds a clone."""
-    namespace = {"__name__": "sibling_clones"}
-    exec(compile(text, "sibling_clones.py", "exec"), namespace)
-    _clones["other_clone"] = namespace["other_clone"]
+def use_module(name, text):
+    """Run the text of lib/<name>.py and keep its names as the module of that name."""
+    namespace = {"__name__": name}
+    exec(compile(text, f"{name}.py", "exec"), namespace)
+    _modules[name] = namespace
 
 
-def clones_beside_script():
-    """Return lib/sibling_clones.py of the jig tree this script is in, or None from stdin."""
+def text_beside_script(file_name):
+    """Return lib/<file_name> of the jig tree this script is in, or None from stdin."""
     for start in (globals().get("__file__"), sys.argv[0]):
         if not start or start in ("-", "<stdin>"):
             continue
-        path = pathlib.Path(start).resolve().parent.parent / "lib" / "sibling_clones.py"
+        path = pathlib.Path(start).resolve().parent.parent / "lib" / file_name
         try:
             return path.read_text(encoding="utf-8")
         except OSError:
@@ -498,66 +500,30 @@ def clones_beside_script():
     return None
 
 
-# The module of lib/jig_trust.py, once it is loaded.
-_trust = {}
+def lib_module(name, refusal, reason):
+    """Return the loaded lib/<name>.py, read from beside the script when not given.
 
-
-def use_trust(text):
-    """Run the text of lib/jig_trust.py and keep it as a module."""
-    namespace = {"__name__": "jig_trust"}
-    exec(compile(text, "jig_trust.py", "exec"), namespace)
-    _trust.update(namespace)
+    With no text passed and none beside the script, the step named refusal is refused
+    with the reason, which says which option of jig start carries the module.
+    """
+    if name not in _modules:
+        text = text_beside_script(f"{name}.py")
+        if text is None:
+            refuse(refusal, reason)
+        use_module(name, text)
+    return _modules[name]
 
 
 def trust_module():
     """Return the loaded lib/jig_trust.py, read from beside the script when not given."""
-    if not _trust:
-        text = None
-        for start in (globals().get("__file__"), sys.argv[0]):
-            if not start or start in ("-", "<stdin>"):
-                continue
-            path = pathlib.Path(start).resolve().parent.parent / "lib" / "jig_trust.py"
-            try:
-                text = path.read_text(encoding="utf-8")
-                break
-            except OSError:
-                continue
-        if text is None:
-            refuse("trust", "no way to mark a folder as trusted: jig start passes "
-                   "lib/jig_trust.py as --trust")
-        use_trust(text)
-    return _trust
-
-
-# The module of lib/jig_unit_state.py, once it is loaded.
-_unit_state = {}
-
-
-def use_unit_state(text):
-    """Run the text of lib/jig_unit_state.py and keep it as a module."""
-    namespace = {"__name__": "jig_unit_state"}
-    exec(compile(text, "jig_unit_state.py", "exec"), namespace)
-    _unit_state.update(namespace)
+    return lib_module("jig_trust", "trust", "no way to mark a folder as trusted: jig "
+                      "start passes lib/jig_trust.py as --trust")
 
 
 def unit_state_module():
     """Return the loaded lib/jig_unit_state.py, read from beside the script when not given."""
-    if not _unit_state:
-        text = None
-        for start in (globals().get("__file__"), sys.argv[0]):
-            if not start or start in ("-", "<stdin>"):
-                continue
-            path = pathlib.Path(start).resolve().parent.parent / "lib" / "jig_unit_state.py"
-            try:
-                text = path.read_text(encoding="utf-8")
-                break
-            except OSError:
-                continue
-        if text is None:
-            refuse("settings", "no way to read the hooks of the unit state: jig start "
-                   "passes lib/jig_unit_state.py as --unit-state")
-        use_unit_state(text)
-    return _unit_state
+    return lib_module("jig_unit_state", "settings", "no way to read the hooks of the unit "
+                      "state: jig start passes lib/jig_unit_state.py as --unit-state")
 
 
 def version_beside_script():
@@ -619,13 +585,9 @@ def set_trust_marks(account, clone, directories):
 
 def product_clone(conf):
     """Return the product clone of the -dev clone REPO, or None when it has none."""
-    if "other_clone" not in _clones:
-        text = clones_beside_script()
-        if text is None:
-            refuse("clones", "no way to find the product clone: jig start passes "
-                   "lib/sibling_clones.py as --clones")
-        use_clones(text)
-    return _clones["other_clone"](conf["REPO"])
+    clones = lib_module("sibling_clones", "clones", "no way to find the product clone: "
+                        "jig start passes lib/sibling_clones.py as --clones")
+    return clones["other_clone"](conf["REPO"])
 
 
 def is_clone(path):
@@ -1099,11 +1061,11 @@ def parse_args(argv):
     if args.hook is None:
         args.hook = hook_beside_script()
     if args.clones is not None:
-        use_clones(args.clones)
+        use_module("sibling_clones", args.clones)
     if args.trust is not None:
-        use_trust(args.trust)
+        use_module("jig_trust", args.trust)
     if args.unit_state is not None:
-        use_unit_state(args.unit_state)
+        use_module("jig_unit_state", args.unit_state)
     if args.jig_version is None:
         args.jig_version = version_beside_script() or "<version>"
     return args
