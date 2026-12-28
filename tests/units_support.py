@@ -7,11 +7,9 @@ screen from files there.
 
 import datetime
 import os
-import re
 
-from tests.support import ROOT, TempTestCase, kickoff_record, push_kickoff, run
-
-TEMPLATE = ROOT / "templates" / "project.conf"
+from tests.support import (ROOT, TempTestCase, kickoff_record, push_kickoff, run,
+                           write_template_conf)
 
 # Stands in for ssh: <account>@localhost runs the command in accounts/<account>, as it.
 SSH_DOUBLE = """#!/bin/bash
@@ -97,12 +95,6 @@ class UnitsTestCase(TempTestCase):
         self.ok(["git", "clone", "-q", "-b", "master", self.origin, self.clone])
         self.write_conf("jig")
 
-    def script(self, name, text):
-        path = self.bin_dir / name
-        path.write_text(text, encoding="utf-8")
-        path.chmod(0o755)
-        return path
-
     def base_env(self, **extra):
         env = self.env(PATH=f"{self.bin_dir}:{os.environ['PATH']}", JIG_SSH=str(self.ssh),
                        FAKE=str(self.fake), JIG_LOCK_DIR=str(self.lock_dir),
@@ -119,13 +111,7 @@ class UnitsTestCase(TempTestCase):
         return run([ROOT / "libexec" / f"jig-{name}", *args], env=self.base_env(**extra))
 
     def write_conf(self, project, **changes):
-        text = TEMPLATE.read_text(encoding="utf-8").replace("<project>", project)
-        text = re.sub(r"^JIG_VERSION=.*\n", "", text, flags=re.MULTILINE)
-        for key, value in changes.items():
-            text = re.sub(rf"^{key}=.*$", f"{key}={value}", text, flags=re.MULTILINE)
-        conf = self.home / ".config" / "jig" / f"{project}.conf"
-        conf.parent.mkdir(parents=True, exist_ok=True)
-        conf.write_text(text, encoding="utf-8")
+        write_template_conf(self.home, project, **changes)
 
     def push_subject(self, subject):
         self.ok(["git", "-C", self.seed, "commit", "-q", "--no-verify", "--allow-empty",

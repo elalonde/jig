@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -15,6 +16,8 @@ import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+# The conf file that jig new gives a project, from which the tests make their own.
+TEMPLATE = ROOT / "templates" / "project.conf"
 
 # The time scale of the tests. Every test that sleeps, polls, waits for an event or sets
 # a time limit takes its times from here, or steps a fixture clock, so that one change
@@ -238,6 +241,22 @@ def load_tool(path, name=None):
     return module
 
 
+def write_template_conf(home, project, **changes):
+    """Write the conf file of project in home from the template, and return its path.
+
+    The pin JIG_VERSION is left out, so that the commands run this tree and not an
+    installed version. Each key given replaces the value of its line in the template.
+    """
+    text = TEMPLATE.read_text(encoding="utf-8").replace("<project>", project)
+    text = re.sub(r"^JIG_VERSION=.*\n", "", text, flags=re.MULTILINE)
+    for key, value in changes.items():
+        text = re.sub(rf"^{key}=.*$", f"{key}={value}", text, flags=re.MULTILINE)
+    conf = home / ".config" / "jig" / f"{project}.conf"
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    conf.write_text(text, encoding="utf-8")
+    return conf
+
+
 def loopback_works():
     """Tell whether a connection to the loopback address gets through.
 
@@ -430,3 +449,14 @@ class TempTestCase(unittest.TestCase):
         for command in (["add", "-A"], ["commit", "-q", "--no-verify", "-m", "fixture"]):
             result = run(["git", "-C", path, *command], env=self.env())
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def script(self, name, text):
+        """Write an executable double of a command into self.bin_dir, and return its path.
+
+        A test case that uses it makes self.bin_dir in its setUp and puts it first on
+        the PATH of the commands it runs.
+        """
+        path = self.bin_dir / name
+        path.write_text(text, encoding="utf-8")
+        path.chmod(0o755)
+        return path

@@ -4,7 +4,6 @@ import io
 import json
 import os
 import pwd
-import re
 import shutil
 import stat
 import subprocess
@@ -13,7 +12,7 @@ import unittest
 from unittest import mock
 
 from tests.support import (BUSY_DELAY, CO_AUTHOR_ADDRESS, LIMIT, ROOT, SHORT_SETTLE, START_SETTLE,
-                           TempTestCase, load_tool, run, wait_for)
+                           TEMPLATE, TempTestCase, load_tool, run, wait_for, write_template_conf)
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -29,7 +28,6 @@ HOOK = ROOT / "hooks" / "pre-commit"
 MSG_HOOK_TEXT = "".join(["# jig commit-msg hook\n" if number == 1 else line for number, line
                          in enumerate(HOOK.read_text(encoding="utf-8").splitlines(True))])
 GOOD_PROMPT = ROOT / "tests" / "fixtures" / "validate" / "good-prompt.md"
-TEMPLATE = ROOT / "templates" / "project.conf"
 
 SESSION = "jig-impl-demo"
 # The supervisor appends to this file of the clone and leaves the commit to the orchestrator.
@@ -139,12 +137,6 @@ class StartCase(TempTestCase):
         self.addCleanup(self.end_tmux)
         self.addCleanup(self.make_writable)
 
-    def script(self, name, text):
-        path = self.bin_dir / name
-        path.write_text(text, encoding="utf-8")
-        path.chmod(0o755)
-        return path
-
     def base_env(self, **extra):
         # An empty install root makes the dispatcher run this tree, not an installed version.
         env = self.env(JIG_ROOT=str(self.tmp / "no-install"),
@@ -165,13 +157,7 @@ class StartCase(TempTestCase):
         return path
 
     def write_conf(self, home, **changes):
-        text = TEMPLATE.read_text(encoding="utf-8").replace("<project>", "jig")
-        text = re.sub(r"^JIG_VERSION=.*\n", "", text, flags=re.MULTILINE)
-        for key, value in changes.items():
-            text = re.sub(rf"^{key}=.*$", f"{key}={value}", text, flags=re.MULTILINE)
-        conf = home / ".config" / "jig" / "jig.conf"
-        conf.parent.mkdir(parents=True, exist_ok=True)
-        conf.write_text(text, encoding="utf-8")
+        write_template_conf(home, "jig", **changes)
 
     def make_writable(self):
         subprocess.run(["chmod", "-R", "u+w", str(self.tmp)], capture_output=True, check=False)

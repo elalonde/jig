@@ -30,7 +30,8 @@ from unittest import mock
 
 from tests import support
 from tests.support import (BUSY_DELAY, CLAUDE_DOUBLE, COMMAND_LIMIT, LIMIT, QUIET, ROOT,
-                           TempTestCase, git_ok, load_tool, push_kickoff, run, wait_for)
+                           TempTestCase, git_ok, load_tool, push_kickoff, run, wait_for,
+                           write_template_conf)
 from tests.units_support import DIALOG_SCREEN
 
 sys.path.insert(0, str(ROOT / "lib"))
@@ -40,7 +41,6 @@ import jig_tmux  # noqa: E402
 
 ORCH = ROOT / "libexec" / "jig-orch"
 LIB = ROOT / "lib"
-TEMPLATE = ROOT / "templates" / "project.conf"
 PROJECT = "demo"
 SESSION = f"{PROJECT}-orch"
 # The loop polls on the scale of the tests, so that a test that waits for a line gets it
@@ -147,17 +147,8 @@ class OrchTestCase(TempTestCase):
         for part in ("prompts", "reviews"):
             (self.home / "ws" / part / PROJECT).mkdir(parents=True)
         self.reviews = self.home / "ws" / "reviews" / PROJECT
-        conf = self.home / ".config" / "jig" / f"{PROJECT}.conf"
-        conf.parent.mkdir(parents=True)
-        conf.write_text(TEMPLATE.read_text(encoding="utf-8").replace("<project>", PROJECT)
-                        .replace("JIG_VERSION=<version>\n", ""), encoding="utf-8")
+        write_template_conf(self.home, PROJECT)
         self.addCleanup(self.end_all)
-
-    def script(self, name, text):
-        path = self.bin_dir / name
-        path.write_text(text, encoding="utf-8")
-        path.chmod(0o755)
-        return path
 
     def standing(self):
         return self.clone / "impl" / "orch" / "ORCHESTRATOR.md"

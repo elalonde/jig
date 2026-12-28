@@ -8,14 +8,13 @@ in the worker home.
 """
 
 import os
-import re
 
 from tests import support
-from tests.support import CLAUDE_DOUBLE, QUIET, ROOT, SHORT_CAP, TempTestCase, run
+from tests.support import (CLAUDE_DOUBLE, QUIET, ROOT, SHORT_CAP, TempTestCase, run,
+                           write_template_conf)
 from tests.test_start import SSH_DOUBLE
 
 JIG = ROOT / "bin" / "jig"
-TEMPLATE = ROOT / "templates" / "project.conf"
 SESSION = "jig-impl-demo"
 FIRST_LINE = f"# demo  paste into: {SESSION} (implementer, ~/ws/src/jig-dev)\n"
 
@@ -54,20 +53,8 @@ class SendCase(TempTestCase):
         self.write_conf()
         self.addCleanup(self.end_tmux)
 
-    def script(self, name, text):
-        path = self.bin_dir / name
-        path.write_text(text, encoding="utf-8")
-        path.chmod(0o755)
-        return path
-
     def write_conf(self, **changes):
-        text = TEMPLATE.read_text(encoding="utf-8").replace("<project>", "jig")
-        text = re.sub(r"^JIG_VERSION=.*\n", "", text, flags=re.MULTILINE)
-        for key, value in changes.items():
-            text = re.sub(rf"^{key}=.*$", f"{key}={value}", text, flags=re.MULTILINE)
-        conf = self.home / ".config" / "jig" / "jig.conf"
-        conf.parent.mkdir(parents=True, exist_ok=True)
-        conf.write_text(text, encoding="utf-8")
+        write_template_conf(self.home, "jig", **changes)
 
     def base_env(self, **extra):
         # An empty install root makes the dispatcher run this tree. The pause before
