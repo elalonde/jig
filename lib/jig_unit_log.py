@@ -79,26 +79,38 @@ def append(clone, branch, line, subject, trailer):
     Return None when origin has the line, or a Failure. On a failure the clone is as it
     was before: a line left in the working file would go out with the next start or
     close, as a line of a start or an end that never happened, and until then every jig
-    close would refuse the uncommitted change. So when git add or the commit fails, the
-    file goes back to its old length and its index entry to that of HEAD; a failed push
-    takes its commit back by itself.
+    close would refuse the uncommitted change. So when the commit fails, the file goes
+    back to its old length and its index entry to that of HEAD; a failed push takes its
+    commit back by itself.
+
+    The commit alone decides. git commit --only reads the working file itself, so it
+    works for a file that git knows also when the git add before it failed, for
+    example while another git command held the index for that moment; that commit is
+    then pushed like any other. Cutting the file back after such a commit would leave
+    the clone with a commit that origin lacks and a working file without its line.
+    For a file that git does not know yet, a failed git add makes the commit fail too.
     """
     log = pathlib.Path(clone) / STATUS_LOG
     log.parent.mkdir(parents=True, exist_ok=True)
     size = log.stat().st_size if log.exists() else None
     with open(log, "a", encoding="utf-8") as stream:
         stream.write(f"{line}\n")
-    added = jig_push.git(clone, "add", "--", STATUS_LOG)
+    jig_push.git(clone, "add", "--", STATUS_LOG)
     committed = jig_push.git(clone, "commit", "-q", "-m", f"{subject}\n\n{trailer}",
                              "--only", "--", STATUS_LOG)
-    if added.returncode != 0 or committed.returncode != 0:
+    if committed.returncode != 0:
         if size is None:
             log.unlink(missing_ok=True)
         else:
             os.truncate(log, size)
-        jig_push.git(clone, "reset", "-q", "--", STATUS_LOG)
-        reason = jig_push.last_line(committed)
-        return Failure(COMMIT, f"cannot commit {STATUS_LOG}: {reason}")
+        detail = f"cannot commit {STATUS_LOG}: {jig_push.last_line(committed)}"
+        # The index can still be held by the command that made the commit fail; then
+        # the staged line stays in the index, and the caller must say so.
+        reset = jig_push.git(clone, "reset", "-q", "--", STATUS_LOG)
+        if reset.returncode != 0:
+            detail += (f"; and its index entry still holds the line: "
+                       f"{jig_push.last_line(reset)}")
+        return Failure(COMMIT, detail)
     detail = jig_push.push_commit(clone, branch)
     return Failure(PUSH, detail) if detail else None
 

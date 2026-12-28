@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -191,6 +192,46 @@ class AppendTest(HistoryCase):
         self.assertEqual(failure.step, jig_unit_log.COMMIT)
         self.assertFalse((self.clone / LOG).exists())
         self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_a_failed_git_add_alone_still_commits_and_pushes_the_line(self):
+        # Only git add fails, as when another git command holds the index for that
+        # moment; the commit of the known file works all the same. append then pushes
+        # it: origin gets the line, and the clone is at origin with a clean file.
+        old = jig_unit_log.end_line(TIME, "a0", "OK", HEAD)
+        self.write_log(old)
+        git_ok(self.env(), "-C", self.clone, "push", "-q", "origin", "master")
+        real = jig_unit_log.jig_push.git
+
+        def add_fails(clone, *args):
+            if args[0] == "add":
+                return subprocess.CompletedProcess(args, 128, "", "fatal: index.lock exists")
+            return real(clone, *args)
+
+        with mock.patch.object(jig_unit_log.jig_push, "git", add_fails):
+            self.assertIsNone(self.append())
+        self.assertEqual(self.git("show", f"origin/master:{LOG}").splitlines(),
+                         [old, self.line()])
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.git("rev-parse", "origin/master"))
+        self.assertEqual(self.git("status", "--porcelain", "--", LOG), "")
+
+    def test_a_failed_commit_whose_reset_fails_too_says_that_the_index_holds_the_line(self):
+        # The commit is refused and the git reset after it fails as well: the failure
+        # names both, so that the caller does not take the index for clean.
+        self.write_log(jig_unit_log.end_line(TIME, "a0", "OK", HEAD))
+        self.refuse_commits()
+        real = jig_unit_log.jig_push.git
+
+        def reset_fails(clone, *args):
+            if args[0] == "reset":
+                return subprocess.CompletedProcess(args, 128, "", "fatal: index.lock exists")
+            return real(clone, *args)
+
+        with mock.patch.object(jig_unit_log.jig_push, "git", reset_fails):
+            failure = self.append()
+        self.assertEqual(failure.step, jig_unit_log.COMMIT)
+        self.assertIn(f"cannot commit {LOG}", failure.detail)
+        self.assertIn("its index entry still holds the line: fatal: index.lock exists",
+                      failure.detail)
 
     def test_a_refused_push_takes_the_commit_and_the_line_back(self):
         hook = self.origin / "hooks" / "pre-receive"
