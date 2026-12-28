@@ -3,7 +3,7 @@ import os
 import sys
 import unittest.mock
 
-from tests.support import CO_AUTHOR_ADDRESS, LIMIT, ROOT, load_tool, run
+from tests.support import CO_AUTHOR_ADDRESS, LIMIT, ROOT, hold_clone_lock, load_tool, run
 from tests.test_start import DIALOG, JIG, SESSION, StartCase
 
 CLOSE_WORKER = ROOT / "libexec" / "jig-close-worker"
@@ -364,6 +364,18 @@ class CloseWorkerSideTest(CloseCase):
 
 
 class CloseRefusalTest(CloseCase):
+    def test_close_refuses_while_another_command_holds_the_lock_of_the_clone(self):
+        # A fixture process holds the lock of the orchestrator's clone as a jig report
+        # for longer than the wait of 2 seconds: jig close refuses for the status,
+        # names the holder, and leaves the session, its lock and origin.
+        self.started()
+        before = self.push_report()
+        holder = hold_clone_lock(self, self.base_env())
+        result = run([JIG, "close", "jig", "demo"], env=self.base_env(JIG_CLONE_LOCK_WAIT="2"))
+        self.assert_nothing_closed(result, "status", before)
+        self.assertIn(f"the -dev clone {self.orch_clone} is held by jig report u12 "
+                      f"(pid {holder.pid}); waited 2 s", result.stderr)
+
     def test_close_refuses_when_status_log_has_uncommitted_changes(self):
         self.started()
         before = self.origin_head()

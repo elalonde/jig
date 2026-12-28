@@ -39,6 +39,18 @@ so and does nothing. Before it reads the report, the clone is brought to origin 
 fast-forward; when the clone holds commits that origin does not have, the refusal is
 "the -dev clone <path> has <N> local commits; push them first", and the clone does not
 change. JIG_SSH holds the ssh command, and tests set it.
+
+Before its first fetch in the orchestrator's clone, this takes the lock of that clone,
+~/.cache/jig/<project>/clone.lock, and holds it until its push, so that a jig start,
+jig report or jig close of another batch does not commit there in between; the check
+of local commits above then finds only commits that no jig command is pushing. While
+another command holds the lock, this waits; after 5 seconds it prints once on stderr
+"jig report <ID> (pid <pid>) waits for jig <command> <ID> (pid <pid>), which holds the
+lock of the -dev clone <path>". After 300 seconds, or JIG_CLONE_LOCK_WAIT seconds when
+that is set, it refuses with the failure kind clone and "the -dev clone <path> is held
+by jig <command> <ID> (pid <pid>); waited <seconds> s", and changes nothing. Under a
+jig close that holds the lock for its report fill, JIG_CLONE_LOCK names that close,
+and this takes no lock of its own (lib/jig_clone_lock.py).
 Exits 0 when the report is filled, or was already; 1 on a refusal; 2 on a usage error.
 """
 
@@ -58,6 +70,7 @@ WORKER_SCRIPT = ROOT / "libexec" / "jig-report-worker"
 sys.path.insert(0, str(ROOT / "lib"))
 
 import sibling_clones  # noqa: E402
+import jig_clone_lock  # noqa: E402
 import jig_context  # noqa: E402
 import jig_load  # noqa: E402
 import jig_unit_log  # noqa: E402
@@ -489,6 +502,14 @@ def commit_report(clone, branch, unit, lines):
 
 def report(project, unit):
     conf = helpers.read_conf(project)
+    clone = conf["REPO"]
+    lock = jig_clone_lock.CloneLock(project, "report", unit, clone)
+    with jig_clone_lock.held(lock, lambda line: refuse("clone", line)):
+        fill_and_commit(project, unit, conf)
+
+
+def fill_and_commit(project, unit, conf):
+    """Check the report of the current run, fill it and push it, under the clone's lock."""
     clone, branch = conf["REPO"], conf["BRANCH"]
     found = sibling_clones.other_clone(clone)
     close.fetch(clone)

@@ -104,7 +104,7 @@ UNSET = {"CI", "LINT_TERMS", "JIG_ROOT", "JIG_GITHUB_API", "JIG_SSH", "JIG_LOCK_
          "JIG_TEST_WORKERS",
          "JIG_UNIT_STATE", "JIG_UNIT_CTX_SOFT", "JIG_UNIT_CTX_HARD",
          "JIG_HOLD_DIR", "JIG_ORCH_POLL", "JIG_ORCH_ACTIVITY", "JIG_ORCH_STALL_SECONDS",
-         "JIG_ORCH_WAIT", "JIG_CLOSE_REPORT",
+         "JIG_ORCH_WAIT", "JIG_CLOSE_REPORT", "JIG_CLONE_LOCK", "JIG_CLONE_LOCK_WAIT",
          "JIG_CTX_DIR", "JIG_CTX_SOFT", "JIG_CTX_HARD",
          "JIG_SEND_PAUSE", "JIG_SEND_CHECK", "JIG_CI_POLL", "JIG_RELEASE_CI_WAIT",
          "JIG_STATUSLINE_CONF", "JIG_HEAVY_DIR", "JIG_HEAVY_POLL", "JIG_HEAVY_SLOT",
@@ -239,6 +239,36 @@ def load_tool(path, name=None):
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
     loader.exec_module(module)
     return module
+
+
+# Takes the lock of the orchestrator's clone of a project in the HOME it gets, with the
+# holder line of a fake command, prints "held" once it holds the lock, and holds it
+# until it is killed or its seconds are over. The arguments: the lib folder, the
+# project, the command, the unit ID and the seconds.
+CLONE_LOCK_HOLDER = """
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import jig_clone_lock
+lock = jig_clone_lock.CloneLock(sys.argv[2], sys.argv[3], sys.argv[4], "fixture")
+lock.take()
+print("held", flush=True)
+time.sleep(float(sys.argv[5]))
+"""
+
+
+def hold_clone_lock(case, env, project="jig", command="report", unit="u12", seconds=LIMIT):
+    """Start a fixture process that holds the clone lock in the HOME of env; return it.
+
+    It returns once the lock is held, and the test kills it at its end.
+    """
+    holder = subprocess.Popen([sys.executable, "-I", "-c", CLONE_LOCK_HOLDER,
+                               str(ROOT / "lib"), project, command, unit, str(seconds)],
+                              stdout=subprocess.PIPE, text=True, env=env)
+    case.addCleanup(holder.stdout.close)
+    case.addCleanup(holder.wait)
+    case.addCleanup(holder.kill)
+    case.assertEqual(holder.stdout.readline().strip(), "held")
+    return holder
 
 
 def write_template_conf(home, project, **changes):

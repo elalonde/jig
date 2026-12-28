@@ -1,9 +1,10 @@
 import datetime
 import json
 import os
+import subprocess
 import time
 
-from tests.support import CO_AUTHOR_ADDRESS, ROOT, run
+from tests.support import CO_AUTHOR_ADDRESS, LIMIT, ROOT, hold_clone_lock, run
 from tests.test_start import JIG, StartCase
 
 REPORT_WORKER = ROOT / "libexec" / "jig-report-worker"
@@ -354,6 +355,114 @@ class ReportOnceTest(ReportCase):
     def ssh_calls(self):
         targets = self.worker_file("ssh-targets")
         return targets.read_text(encoding="utf-8").count("\n") if targets.exists() else 0
+
+
+# A pre-push hook of the orchestrator's clone that makes the first push after the test
+# arms it last 6 seconds, longer than the 5 seconds after which a waiting command says
+# who it waits for. The rename lets only one push take the marker.
+SLOW_PUSH = """#!/bin/sh
+mv "$0.slow" "$0.slow.taken" 2>/dev/null && sleep 6
+exit 0
+"""
+
+
+class ReportCloneLockTest(ReportCase):
+    """The lock of the orchestrator's clone, with a fixture holder or a second report."""
+
+    def begin_second_unit(self):
+        """Begin a second unit with its prompt and its report on origin."""
+        text = self.prompt.read_text(encoding="utf-8")
+        (self.prompt.parent / "demo2.md").write_text(
+            text.replace("# demo ", "# demo2 ", 1).replace("jig-impl-demo ", "jig-impl-demo2 ", 1),
+            encoding="utf-8")
+        self.begin(unit="demo2")
+        self.push_files({"impl/log/demo2-report.md":
+                         report_text().replace("id: demo", "id: demo2")}, "log: demo2")
+
+    def report_process(self, unit):
+        return subprocess.Popen([str(JIG), "report", "jig", unit], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True,
+                                env=self.base_env(JIG_CTX_DIR=str(self.ctx_dir)))
+
+    def status_log(self):
+        path = self.orch_clone / "impl" / "log" / "status.log"
+        return path.read_text(encoding="utf-8")
+
+    def test_two_reports_at_once_both_commit_and_push_and_one_prints_the_wait_line(self):
+        # The first push holds its report for 6 seconds under the lock, so the other
+        # report waits more than 5 seconds: it prints the wait line once, naming both
+        # reports, then takes the lock, and both report commits reach origin.
+        self.begin()
+        self.push_report()
+        self.begin_second_unit()
+        hooks = self.orch_clone / ".git" / "hooks"
+        (hooks / "pre-push").write_text(SLOW_PUSH, encoding="utf-8")
+        (hooks / "pre-push").chmod(0o755)
+        (hooks / "pre-push.slow").write_text("", encoding="utf-8")
+        first, second = self.report_process("demo"), self.report_process("demo2")
+        outputs = {}
+        for unit, process in (("demo", first), ("demo2", second)):
+            out, err = process.communicate(timeout=LIMIT)
+            self.assertEqual(process.returncode, 0, err)
+            outputs[unit] = (process.pid, err)
+        self.assertTrue((hooks / "pre-push.slow.taken").exists())
+        subjects = self.origin_subjects()
+        self.assertIn("report: demo", subjects)
+        self.assertIn("report: demo2", subjects)
+        waits = [unit for unit, (_, err) in outputs.items() if "waits for" in err]
+        self.assertEqual(len(waits), 1, outputs)
+        waiter = waits[0]
+        holder = "demo2" if waiter == "demo" else "demo"
+        line = (f"jig report {waiter} (pid {outputs[waiter][0]}) waits for jig report "
+                f"{holder} (pid {outputs[holder][0]}), which holds the lock of the -dev "
+                f"clone {self.orch_clone}")
+        self.assertEqual(outputs[waiter][1].count(line), 1, outputs[waiter][1])
+
+    def test_a_hold_longer_than_the_wait_refuses_with_the_holder_and_changes_nothing(self):
+        # A fixture process holds the lock as a jig close of another unit; with a wait
+        # of 2 seconds jig report refuses for the clone, names that holder and its
+        # wait, and origin, the clone and status.log stay as they were.
+        self.begin()
+        before = self.push_report()
+        self.ok(["git", "-C", self.orch_clone, "pull", "-q", "--ff-only"])
+        clone_head = self.ok(["git", "-C", self.orch_clone, "rev-parse", "HEAD"])
+        log = self.status_log()
+        holder = hold_clone_lock(self, self.base_env(), command="close", unit="u7")
+        result = run([JIG, "report", "jig", "demo"],
+                     env=self.base_env(JIG_CTX_DIR=str(self.ctx_dir), JIG_CLONE_LOCK_WAIT="2"))
+        self.assert_refused_unchanged(result, "clone", before)
+        self.assertIn(f"the -dev clone {self.orch_clone} is held by jig close u7 "
+                      f"(pid {holder.pid}); waited 2 s", result.stderr)
+        self.assertEqual(self.ok(["git", "-C", self.orch_clone, "rev-parse", "HEAD"]),
+                         clone_head)
+        self.assertEqual(self.status_log(), log)
+
+    def test_close_runs_the_report_fill_under_its_own_lock_without_waiting_for_it(self):
+        # jig close holds the lock of the clone while it runs this tree's jig report for
+        # the fill. With a wait of 2 seconds, a report that waited for its own parent
+        # would refuse and stop the close; it takes no lock, prints no wait line, and
+        # the close ends the unit after the filled report.
+        started = self.start()
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.push_report()
+        closed = run([JIG, "close", "jig", "demo"],
+                     env=self.base_env(JIG_CTX_DIR=str(self.ctx_dir), JIG_CLONE_LOCK_WAIT="2"))
+        self.assertEqual(closed.returncode, 0, closed.stdout + closed.stderr)
+        self.assertNotIn("waits for", closed.stdout + closed.stderr)
+        self.assertEqual(self.origin_subjects()[:3],
+                         ["status: demo end", "report: demo", "log: demo"])
+
+    def test_a_pass_on_value_of_a_process_that_is_not_its_parent_takes_the_lock_as_usual(self):
+        # JIG_CLONE_LOCK names the project and the pid of the fixture holder, which is
+        # not a parent of the report: the report waits for the lock and refuses.
+        self.begin()
+        before = self.push_report()
+        holder = hold_clone_lock(self, self.base_env())
+        result = run([JIG, "report", "jig", "demo"],
+                     env=self.base_env(JIG_CTX_DIR=str(self.ctx_dir), JIG_CLONE_LOCK_WAIT="2",
+                                       JIG_CLONE_LOCK=f"jig {holder.pid}"))
+        self.assert_refused_unchanged(result, "clone", before)
+        self.assertIn(f"is held by jig report u12 (pid {holder.pid})", result.stderr)
 
 
 class ReportRefusalTest(ReportCase):

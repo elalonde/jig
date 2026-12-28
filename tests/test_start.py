@@ -12,7 +12,8 @@ import unittest
 from unittest import mock
 
 from tests.support import (BUSY_DELAY, CO_AUTHOR_ADDRESS, LIMIT, ROOT, SHORT_SETTLE, START_SETTLE,
-                           TEMPLATE, TempTestCase, load_tool, run, wait_for, write_template_conf)
+                           TEMPLATE, TempTestCase, hold_clone_lock, load_tool, run, wait_for,
+                           write_template_conf)
 
 sys.path.insert(0, str(ROOT / "lib"))
 
@@ -350,6 +351,19 @@ class StartPreconditionTest(StartCase):
     def test_start_refuses_when_the_conf_account_differs(self):
         self.write_conf(self.home, IMPL_ACCOUNT="someone")
         self.assert_refused(self.start(), "account")
+
+    def test_start_refuses_while_another_command_holds_the_lock_of_the_clone(self):
+        # A fixture process holds the lock of the orchestrator's clone as a jig close
+        # for longer than the wait of 2 seconds: jig start refuses for the status,
+        # names the holder, and starts nothing, with no lock of the account.
+        holder = hold_clone_lock(self, self.base_env(), command="close", unit="u7")
+        result = run([JIG, "start", "jig", "impl", "demo", self.prompt, "--expected", "45"],
+                     env=self.base_env(JIG_START_SETTLE=str(SHORT_SETTLE),
+                                       JIG_CLONE_LOCK_WAIT="2"))
+        self.assert_refused(result, "status")
+        self.assertIn(f"the -dev clone {self.orch_clone} is held by jig close u7 "
+                      f"(pid {holder.pid}); waited 2 s", result.stderr)
+        self.assertFalse(self.lock().exists())
 
     def test_start_refuses_when_origin_cannot_be_fetched(self):
         self.ok(["git", "-C", self.worker_clone, "remote", "set-url", "origin",

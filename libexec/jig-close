@@ -33,6 +33,17 @@ committed alone and pushed. A refused push gets one fetch and one rebase with
 --autostash, so an uncommitted change in the clone, such as the idle lines that
 jig orch appends to impl/orch/updates.log, stays in place and uncommitted. The caller chooses when to close; jig close acts at
 once. JIG_SSH holds the ssh command, and tests set it.
+
+Before its first fetch in the orchestrator's clone, jig close takes the lock of that
+clone, ~/.cache/jig/<project>/clone.lock, and holds it to its last push, so that a jig
+start, jig report or jig close of another batch does not commit there in between.
+While another command holds the lock, it waits; after 5 seconds it prints once on
+stderr "jig close <ID> (pid <pid>) waits for jig <command> <ID> (pid <pid>), which
+holds the lock of the -dev clone <path>". After 300 seconds, or JIG_CLONE_LOCK_WAIT
+seconds when that is set, it refuses with the failure kind status and "the -dev clone
+<path> is held by jig <command> <ID> (pid <pid>); waited <seconds> s", and changes
+nothing. The jig report of the report fill gets JIG_CLONE_LOCK with this close, so it
+takes no lock of its own and does not wait for its parent (lib/jig_clone_lock.py).
 Exits 0 when the unit is closed, or was already; 1 on a refusal; 2 on a usage error.
 """
 
@@ -55,6 +66,7 @@ import jig_load  # noqa: E402
 # helpers, so both tools read a prompt and a clone the same way.
 start = jig_load.load_script(START_SCRIPT)
 helpers = start.worker
+import jig_clone_lock  # noqa: E402
 import jig_unit_log  # noqa: E402
 
 STATUS_LOG = jig_unit_log.STATUS_LOG
@@ -158,12 +170,16 @@ def fill_needed(clone, branch, unit, logged):
     return False
 
 
-def fill_report(project, unit):
-    """Run jig report on the unit, show what it printed, and refuse when it fails."""
+def fill_report(project, unit, lock):
+    """Run jig report on the unit, show what it printed, and refuse when it fails.
+
+    jig report takes the lock of the clone that this close holds, so the lock is
+    passed on to it: it would otherwise wait for its own parent until its wait ends.
+    """
     command = os.environ.get("JIG_CLOSE_REPORT") or str(ROOT / "libexec" / "jig-report")
     result = subprocess.run([command, project, unit], stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            check=False)
+                            env=lock.child_env(), check=False)
     sys.stdout.write(result.stdout)
     sys.stdout.flush()
     if result.returncode != 0:
@@ -203,6 +219,13 @@ def write_end(clone, branch, unit, status, commit):
 
 def close(args):
     conf = helpers.read_conf(args.project)
+    lock = jig_clone_lock.CloneLock(args.project, "close", args.unit, conf["REPO"])
+    with jig_clone_lock.held(lock, lambda line: refuse("status", line)):
+        close_under_lock(args, conf, lock)
+
+
+def close_under_lock(args, conf, lock):
+    """Close the unit, from the first fetch of the clone to the push of the end line."""
     clone, branch = conf["REPO"], conf["BRANCH"]
     fetch(clone)
     entries = jig_unit_log.unit_entries(clone, f"refs/remotes/origin/{branch}", args.unit)
@@ -219,7 +242,7 @@ def close(args):
     # after the close its context readout is gone; so the fill comes before the end of
     # the session. --dead has no report to fill.
     if not args.dead and not args.no_fill and fill_needed(clone, branch, args.unit, commit):
-        fill_report(args.project, args.unit)
+        fill_report(args.project, args.unit, lock)
 
     run_worker(account, args.project, role, args.unit, args.dead)
     commit = write_end(clone, branch, args.unit, status, commit)

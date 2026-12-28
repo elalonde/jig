@@ -19,7 +19,8 @@ import time
 import unittest
 from unittest import mock
 
-from tests.support import BUSY_DELAY, LIMIT, POLL, QUIET, ROOT, load_tool, run, wait_for
+from tests.support import (BUSY_DELAY, LIMIT, POLL, QUIET, ROOT, hold_clone_lock, load_tool,
+                           run, wait_for)
 from tests.units_support import NORMAL_SCREEN, UnitsTestCase
 
 # The close delay that the tests of the close set, in whole seconds: short, so that the
@@ -98,6 +99,20 @@ else:
         git("add", "-A")
         git("commit", "-q", "--no-verify", "--allow-empty", "-m", subject)
         git("push", "-q", "origin", "HEAD")
+
+    if tool in ("start", "report", "close") and (fake / "clone-lock").exists():
+        # The real commands take the lock of the orchestrator's clone; with this file
+        # the double takes it too, so that a batch that held it while it ran them
+        # would make the double refuse once its wait runs out.
+        sys.path.insert(0, str(pathlib.Path(sys.argv[0]).parent.parent / "lib"))
+        import jig_clone_lock
+        clone_lock = jig_clone_lock.CloneLock(args[0], tool, unit, clone)
+        try:
+            clone_lock.take()
+        except jig_clone_lock.Busy as error:
+            print(f"jig {tool}: refused: clone: {error}", file=sys.stderr)
+            sys.exit(1)
+        record(f"locked {tool} {unit}")
 
     if tool == "start":
         # The second line of the account file of the prompt's account, which the batch
@@ -320,6 +335,32 @@ class BatchRunTest(BatchCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(missing.is_dir())
         self.assertFalse((missing / "jig").exists())
+
+
+class BatchCloneLockTest(BatchCase):
+    """The lock of the orchestrator's clone, which the batch takes only for its looks."""
+
+    def test_a_look_at_origin_stops_the_batch_with_14_when_the_lock_stays_held(self):
+        # A fixture process holds the lock as a jig report for longer than the wait of
+        # 2 seconds: the first look at origin stops the batch with 14 and a line that
+        # names the holder, and no row starts.
+        holder = hold_clone_lock(self, self.base_env())
+        result = self.batch(self.row("u1"), JIG_CLONE_LOCK_WAIT="2")
+        self.assert_stopped(result, 14, f"is held by jig report u12 (pid {holder.pid}); "
+                                        f"waited 2 s")
+        self.assertEqual(self.calls(), [])
+
+    def test_the_batch_holds_no_lock_while_its_commands_run(self):
+        # Each double of jig start, jig report and jig close takes the lock, with a wait
+        # of 2 seconds: had the batch kept the lock of its look while it ran them, each
+        # would refuse. Two units run, and each command got the lock.
+        self.control("clone-lock", "")
+        result = self.batch(self.row("u1"), self.row("u2"), JIG_CLONE_LOCK_WAIT="2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        locked = [line for line in self.calls() if line.startswith("locked ")]
+        self.assertEqual(locked, [f"locked {tool} {unit}" for unit in ("u1", "u2")
+                                  for tool in ("start", "report", "close")])
+        self.assertNotIn("waits for", result.stdout + result.stderr)
 
 
 class BatchStopTest(BatchCase):

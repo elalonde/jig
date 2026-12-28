@@ -61,7 +61,17 @@ IMPL_ACCOUNT of the conf file may name more than one implementer account, split 
 spaces, so that two implementer units of one project run at once, one in each; each
 has its own lock, clones and approved worktree. A line "implementer: <folder>" of the
 section Directories holds for each of them, with ~/ read in the home of the account
-of the session. Exits 1 on a refusal; 2 on a usage error.
+of the session.
+
+From the read of the status log on origin to the push of the status commit, jig start
+holds the lock of this account's clone, ~/.cache/jig/<project>/clone.lock, so that a
+jig start, jig report or jig close of another batch does not commit there in between.
+While another command holds the lock, it waits; after 5 seconds it prints once on
+stderr "jig start <ID> (pid <pid>) waits for jig <command> <ID> (pid <pid>), which
+holds the lock of the -dev clone <path>". After 300 seconds, or JIG_CLONE_LOCK_WAIT
+seconds when that is set, it refuses with the failure kind status and "the -dev clone
+<path> is held by jig <command> <ID> (pid <pid>); waited <seconds> s", and starts
+nothing (lib/jig_clone_lock.py). Exits 1 on a refusal; 2 on a usage error.
 """
 
 import argparse
@@ -89,6 +99,7 @@ TRUST = ROOT / "lib" / "jig_trust.py"
 UNIT_STATE = ROOT / "lib" / "jig_unit_state.py"
 sys.path.insert(0, str(ROOT / "lib"))
 
+import jig_clone_lock  # noqa: E402
 import jig_dirs  # noqa: E402
 import jig_load  # noqa: E402
 import record_ids  # noqa: E402
@@ -345,18 +356,24 @@ def start(args):
     if args.role == "rev" and account in worker.role_accounts(conf, "spec"):
         list_role = "spec"
 
-    # What both stages of the worker get. The earlier start is decided before the
-    # status commit, which adds a start line of this ID itself.
-    both = ["--branch", conf["BRANCH"]]
-    if earlier_start(conf, args.unit):
-        both.append("--earlier-start")
-    run_worker(account, args, "check", both, tags, approved_tag)
-    model = select_model(text, args.model)
-    add_dirs = [word for directory in session_folders(conf, args.project, account, list_role)
-                for word in ("--add-dir", directory)]
+    # The lock of the orchestrator's clone is held from the first fetch there to the
+    # push of the status line, so that a command of another batch does not commit in
+    # the clone in between and find this start's commit unpushed, or the reverse.
+    lock = jig_clone_lock.CloneLock(args.project, "start", args.unit, conf["REPO"])
+    with jig_clone_lock.held(lock, lambda line: refuse("status", line)):
+        # What both stages of the worker get. The earlier start is decided before the
+        # status commit, which adds a start line of this ID itself.
+        both = ["--branch", conf["BRANCH"]]
+        if earlier_start(conf, args.unit):
+            both.append("--earlier-start")
+        run_worker(account, args, "check", both, tags, approved_tag)
+        model = select_model(text, args.model)
+        add_dirs = [word for directory in session_folders(conf, args.project, account,
+                                                          list_role)
+                    for word in ("--add-dir", directory)]
 
-    hook = base64.b64encode(HOOK.read_bytes()).decode("ascii")
-    head = write_status(conf, args.unit)
+        hook = base64.b64encode(HOOK.read_bytes()).decode("ascii")
+        head = write_status(conf, args.unit)
     copy_prompt(account, args)
     run_worker(account, args, "launch",
                [*both, "--head", head, "--model", model, "--expected", str(args.expected),

@@ -47,6 +47,22 @@ and leaves the refs that these commands fetch alone, so a jig wait that this bat
 not start, such as the one the watcher of jig orch runs for a row, does not disturb them
 either.
 
+Another batch of the project, or a command run by hand, may use the same clone. So for
+each of its own looks at origin, its fetch and its read of status.log after it, jig
+batch takes the lock of the orchestrator's clone, ~/.cache/jig/<project>/clone.lock,
+with the holder line "batch - <pid>", and frees it after the look. It holds no lock
+while jig start, jig report or jig close runs: each takes the lock itself. While
+another command holds the lock, the look waits; after 5 seconds it prints once on
+stderr "jig batch - (pid <pid>) waits for jig <command> <ID> (pid <pid>), which holds
+the lock of the -dev clone <path>". After 300 seconds, or JIG_CLONE_LOCK_WAIT seconds
+when that is set, the batch stops as at a failed look at origin, with exit 14 and
+"the -dev clone <path> is held by jig <command> <ID> (pid <pid>); waited <seconds> s"
+(lib/jig_clone_lock.py).
+
+IMPL_ACCOUNT of the conf file may name more than one implementer account. The account
+of a row is the account on the first line of its prompt, so the rows of two
+implementer accounts run at the same time, one in each, as rows of two accounts do.
+
 A report of STOPPED means the session stopped with steps left, mostly at its context
 limit, after its last pushed commit. The rows that depend on it must not start on work
 that is not done, so jig batch closes that worker at once and starts the same row again,
@@ -175,6 +191,7 @@ LIBEXEC = pathlib.Path(__file__).resolve().parent
 ROOT = LIBEXEC.parent
 sys.path.insert(0, str(ROOT / "lib"))
 
+import jig_clone_lock  # noqa: E402
 import jig_files  # noqa: E402
 import jig_load  # noqa: E402
 import jig_unit_log  # noqa: E402
@@ -417,6 +434,7 @@ class Batch:
             raise Stop(REFUSED, str(error).removeprefix("refused: ")) from error
         self.clone, self.branch = conf["REPO"], conf["BRANCH"]
         self.origin = f"refs/remotes/origin/{self.branch}"
+        self.clone_lock = jig_clone_lock.CloneLock(project, "batch", "-", self.clone)
         self.delay = close_delay()
         self.hold = pathlib.Path(os.environ.get("JIG_HOLD_DIR", "/run/jig/hold")) / project
         self.batch_dir = pathlib.Path(os.environ.get("JIG_BATCH_DIR", "/run/jig/batch"))
@@ -462,6 +480,16 @@ class Batch:
             closing.fetch(self.clone)
         except helpers.Refused as error:
             raise Stop(ORIGIN, str(error)) from error
+
+    def at_origin(self):
+        """Hold the lock of the clone for one look at origin: a fetch and the reads after it.
+
+        A look may hold a look inside it, as next_ready does when it calls itself; only
+        the outer one takes and frees the lock.
+        """
+        def stop(line):
+            raise Stop(ORIGIN, f"stop: {line}")
+        return jig_clone_lock.held(self.clone_lock, stop)
 
     def closed_ok(self, unit):
         """Say whether origin shows the unit closed with status OK and a passed report."""
@@ -565,11 +593,12 @@ class Batch:
         code = self.tool("report", self.project, row.unit)
         if code != 0:
             raise Stop(REPORT_FAILED, f"stop: {row.unit}: jig report failed, exit {code}")
-        self.fetch()
-        try:
-            status, _ = closing.run_status(self.clone, self.branch, row.unit, False)
-        except helpers.Refused as error:
-            raise Stop(ORIGIN, f"stop: {row.unit}: {error}") from error
+        with self.at_origin():
+            self.fetch()
+            try:
+                status, _ = closing.run_status(self.clone, self.branch, row.unit, False)
+            except helpers.Refused as error:
+                raise Stop(ORIGIN, f"stop: {row.unit}: {error}") from error
         say(f"report {row.unit}: {status}")
         self.pending.append((row.account, row.unit, time.monotonic() + self.delay))
         self.left_open.discard(row.unit)
@@ -649,6 +678,11 @@ class Batch:
     def next_ready(self):
         """Return the next row to start, or None. Rows that are closed OK already are
         skipped, and rows that can never start are marked on the way."""
+        with self.at_origin():
+            return self.next_ready_at_origin()
+
+    def next_ready_at_origin(self):
+        """Find the next row with the lock of the clone held, for next_ready."""
         self.fetch()
         busy = {row.account for row in self.running()}
         for row in self.left_to_start():
