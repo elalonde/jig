@@ -513,21 +513,31 @@ class BatchCloseTest(BatchCase):
         self.assertIn("role=impl", start_u2)
 
 
-class BatchAtOnceTest(BatchCase):
-    """Rows of different accounts run at the same time; one account runs one row."""
+class BatchEventsCase(BatchCase):
+    """A batch test that reads the orchestrator's event file, which jig batch appends to.
+
+    self.orch is the orchestrator's folder under the reviews, self.events the event
+    file in it, and self.path the place of the batch file of the test.
+    """
 
     def setUp(self):
         super().setUp()
         self.orch = self.home / "ws" / "reviews" / "jig" / "orch"
         self.orch.mkdir(parents=True)
+        self.events = self.orch / "events.log"
         self.path = self.tmp / "batch.tsv"
 
     def event_lines(self):
-        path = self.orch / "events.log"
-        return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        """Return the lines of the event file, none while jig batch has written none."""
+        return self.events.read_text(encoding="utf-8").splitlines() \
+            if self.events.exists() else []
 
     def spec_row(self, unit, depends="-"):
         return self.row(unit, depends=depends, account="specwriter", role="spec")
+
+
+class BatchAtOnceTest(BatchEventsCase):
+    """Rows of different accounts run at the same time; one account runs one row."""
 
     def tools_called(self):
         """Return the calls of the tools, each once, without the ends of a wait that the
@@ -660,25 +670,15 @@ class BatchAtOnceTest(BatchCase):
         self.assertFalse(left.exists())
 
 
-class BatchFreeAccountTest(BatchCase):
+class BatchFreeAccountTest(BatchEventsCase):
     """An account whose rows are all done is given up while rows of another run on.
 
     The rows a1 and a2 run in the implementer account, b1 in the spec account."""
 
     def setUp(self):
         super().setUp()
-        self.orch = self.home / "ws" / "reviews" / "jig" / "orch"
-        self.orch.mkdir(parents=True)
-        self.events = self.orch / "events.log"
         self.ours = self.batch_dir / "jig-implementer"
         self.spec_file = self.batch_dir / "jig-specwriter"
-
-    def event_lines(self):
-        return self.events.read_text(encoding="utf-8").splitlines() \
-            if self.events.exists() else []
-
-    def spec_row(self, unit, depends="-"):
-        return self.row(unit, depends=depends, account="specwriter", role="spec")
 
     def start_batch(self, name, *rows, delay="0"):
         """Start jig batch on a file of the rows in the background; return the process,
@@ -866,18 +866,8 @@ class BatchDependsTest(BatchCase):
         self.assertIn("not started u2: its depends-on ID e2 is not closed OK", result.stdout)
 
 
-class BatchStoppedTest(BatchCase):
+class BatchStoppedTest(BatchEventsCase):
     """A row whose report says STOPPED: the unit stopped with steps left."""
-
-    def setUp(self):
-        super().setUp()
-        self.orch = self.home / "ws" / "reviews" / "jig" / "orch"
-        self.orch.mkdir(parents=True)
-        self.path = self.tmp / "batch.tsv"
-
-    def event_lines(self):
-        path = self.orch / "events.log"
-        return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 
     def restart(self, unit, start):
         return f"batch: {self.path} restart: {unit} reported STOPPED; start {start} of 3"
@@ -1309,19 +1299,9 @@ class BatchExpectedTest(BatchCase):
         self.assertEqual(self.calls(), ["start u1", "report u1", "close u1"])
 
 
-class BatchEventTest(BatchCase):
+class BatchEventTest(BatchEventsCase):
     """The lines that jig batch appends to the orchestrator's event file. No supervisor
     loop runs in these tests, so each line comes from jig batch itself."""
-
-    def setUp(self):
-        super().setUp()
-        self.orch = self.home / "ws" / "reviews" / "jig" / "orch"
-        self.orch.mkdir(parents=True)
-        self.path = self.tmp / "batch.tsv"
-
-    def event_lines(self):
-        path = self.orch / "events.log"
-        return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 
     def test_a_refused_batch_file_gives_one_refused_line_with_the_reason(self):
         # The second row is malformed: nothing starts, and the one line holds the
