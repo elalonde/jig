@@ -194,9 +194,10 @@ def check_not_foreign(srv, project, home, existing=False):
                       "it; nothing is overwritten")
 
 
-def srv_dirs(srv, project):
-    """blocks/, in/ and out/ of the project, writable by the group, which they inherit."""
-    for path in project_paths(srv, project):
+def group_dirs(paths):
+    """Make each directory that is missing, in order, writable by the group, and say
+    for each whether it was kept or made. The setgid bit hands the group down."""
+    for path in paths:
         if path.is_dir():
             say(f"kept {path}")
             continue
@@ -206,6 +207,11 @@ def srv_dirs(srv, project):
         except OSError as error:
             raise Refusal(f"cannot make {path}: {error.strerror}") from None
         say(f"made {path}")
+
+
+def srv_dirs(srv, project):
+    """blocks/, in/ and out/ of the project, writable by the group, which they inherit."""
+    group_dirs(project_paths(srv, project))
     marker = srv / "blocks" / project / ".jig-new"
     if not marker.exists():
         marker.write_text("made by jig new\n", encoding="utf-8")
@@ -219,16 +225,7 @@ def checks_dirs(srv, project):
     reach it through the group. The setgid bit hands the group of the srv root down to
     the directories and to each copy written in them.
     """
-    for path in (srv / "checks", srv / "checks" / project):
-        if path.is_dir():
-            say(f"kept {path}")
-            continue
-        try:
-            path.mkdir()
-            path.chmod(0o2775)
-        except OSError as error:
-            raise Refusal(f"cannot make {path}: {error.strerror}") from None
-        say(f"made {path}")
+    group_dirs((srv / "checks", srv / "checks" / project))
 
 
 def installed_version():
