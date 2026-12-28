@@ -7,17 +7,14 @@ It removes the file that jig hold wrote; jig hold holds the details.
 Exits 0 when the hold is cleared or was not set, 1 on a refusal, 2 on a usage error.
 """
 
-import importlib.machinery
-import importlib.util
 import pathlib
 import sys
 
-sys.dont_write_bytecode = True
-_path = pathlib.Path(__file__).resolve().parent / "jig-hold"
-_loader = importlib.machinery.SourceFileLoader("jig_hold", str(_path))
-_spec = importlib.util.spec_from_loader("jig_hold", _loader)
-hold = importlib.util.module_from_spec(_spec)
-_loader.exec_module(hold)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
+
+import jig_load  # noqa: E402
+
+hold = jig_load.load_script(pathlib.Path(__file__).resolve().parent / "jig-hold")
 
 if __name__ == "__main__":
     sys.exit(hold.main(sys.argv[1:], clear=True))

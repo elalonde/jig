@@ -38,8 +38,6 @@ Exits 0 when the unit is closed, or was already; 1 on a refusal; 2 on a usage er
 
 import argparse
 import datetime
-import importlib.machinery
-import importlib.util
 import os
 import pathlib
 import re
@@ -49,16 +47,14 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 START_SCRIPT = ROOT / "libexec" / "jig-start"
 WORKER_SCRIPT = ROOT / "libexec" / "jig-close-worker"
+sys.path.insert(0, str(ROOT / "lib"))
+
+import jig_load  # noqa: E402
 
 # jig start holds the prompt's first-line pattern, the ssh command and the git
 # helpers, so both tools read a prompt and a clone the same way.
-sys.dont_write_bytecode = True
-_loader = importlib.machinery.SourceFileLoader("jig_start", str(START_SCRIPT))
-_spec = importlib.util.spec_from_loader("jig_start", _loader)
-start = importlib.util.module_from_spec(_spec)
-_loader.exec_module(start)
+start = jig_load.load_script(START_SCRIPT)
 helpers = start.worker
-# Loading jig start put the lib folder on the path.
 import jig_unit_log  # noqa: E402
 
 STATUS_LOG = jig_unit_log.STATUS_LOG

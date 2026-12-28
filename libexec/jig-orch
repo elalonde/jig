@@ -406,8 +406,6 @@ import datetime
 import fcntl
 import getpass
 import hashlib
-import importlib.machinery
-import importlib.util
 import os
 import pathlib
 import pwd
@@ -426,6 +424,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 
 import jig_dirs  # noqa: E402
 import jig_freeze  # noqa: E402
+import jig_load  # noqa: E402
 import record_ids  # noqa: E402
 import jig_profile  # noqa: E402
 import jig_tmux  # noqa: E402
@@ -437,12 +436,7 @@ import jig_units  # noqa: E402
 worker = jig_units.worker
 
 # jig close holds the reader of a report's status line; the report line uses the same one.
-sys.dont_write_bytecode = True
-_loader = importlib.machinery.SourceFileLoader(
-    "jig_close", str(pathlib.Path(__file__).resolve().parent / "jig-close"))
-_spec = importlib.util.spec_from_loader("jig_close", _loader)
-closing = importlib.util.module_from_spec(_spec)
-_loader.exec_module(closing)
+closing = jig_load.load_script(pathlib.Path(__file__).resolve().parent / "jig-close")
 
 DONE, REFUSED, USAGE, NO_LOOP = 0, 1, 2, 3
 
@@ -3268,12 +3262,7 @@ def batching():
     """
     global _batching
     if _batching is None:
-        loader = importlib.machinery.SourceFileLoader(
-            "jig_batch", str(pathlib.Path(__file__).resolve().parent / "jig-batch"))
-        module = importlib.util.module_from_spec(
-            importlib.util.spec_from_loader("jig_batch", loader))
-        loader.exec_module(module)
-        _batching = module
+        _batching = jig_load.load_script(pathlib.Path(__file__).resolve().parent / "jig-batch")
     return _batching
 
 

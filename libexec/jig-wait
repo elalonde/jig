@@ -98,8 +98,6 @@ no value, a line on stderr says so and the screen stays hidden, as with the clea
 
 import datetime
 import fcntl
-import importlib.machinery
-import importlib.util
 import os
 import pathlib
 import re
@@ -112,6 +110,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import jig_context  # noqa: E402
 import jig_freeze  # noqa: E402
+import jig_load  # noqa: E402
 import jig_profile  # noqa: E402
 import jig_unit_log  # noqa: E402
 import jig_units  # noqa: E402
@@ -437,10 +436,7 @@ def send_line(running, text):
     submitted, or the reason of the refusal."""
     global _sender
     if _sender is None:
-        loader = importlib.machinery.SourceFileLoader("jig_send", str(SEND_SCRIPT))
-        _sender = importlib.util.module_from_spec(
-            importlib.util.spec_from_loader("jig_send", loader))
-        loader.exec_module(_sender)
+        _sender = jig_load.load_script(SEND_SCRIPT)
     try:
         failure = _sender.run_worker(running.account, running.session, text, [])
     except OSError as error:

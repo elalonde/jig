@@ -58,8 +58,6 @@ product clone, a file that cannot be read (one line on stderr names it); 2 on a
 usage error. Changes no file.
 """
 
-import importlib.machinery
-import importlib.util
 import os
 import pathlib
 import re
@@ -71,21 +69,14 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
 
 import jig_hosts  # noqa: E402
+import jig_load  # noqa: E402
 import jig_units  # noqa: E402
 import comment_lint  # noqa: E402
 
 
-def load(path, name):
-    """Load another jig tool of this tree as a module, so both read things one way."""
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
-    loader.exec_module(module)
-    return module
-
-
 # A serial is found as jig terms check finds a term, so both tools share its reader
 # of terms.txt and its matching, and print paths and places the same way.
-terms = load(ROOT / "libexec" / "jig-terms", "jig_terms")
+terms = jig_load.load_script(ROOT / "libexec" / "jig-terms")
 Failed = terms.Failed
 
 USAGE = "usage: jig privacy scan <project>"

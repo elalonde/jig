@@ -7,25 +7,20 @@ JIG_SSH, as jig start reaches them.
 """
 
 import datetime
-import importlib.machinery
-import importlib.util
 import os
 import pathlib
 import re
 import shlex
 import subprocess
-import sys
 import tempfile
+
+import jig_load
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORKER_SCRIPT = ROOT / "libexec" / "jig-start-worker"
 
 # The worker script is the one place for the conf file and the lock, as in jig start.
-sys.dont_write_bytecode = True
-_loader = importlib.machinery.SourceFileLoader("jig_start_worker", str(WORKER_SCRIPT))
-_spec = importlib.util.spec_from_loader("jig_start_worker", _loader)
-worker = importlib.util.module_from_spec(_spec)
-_loader.exec_module(worker)
+worker = jig_load.load_script(WORKER_SCRIPT)
 
 Refused = worker.Refused
 refuse = worker.refuse

@@ -162,8 +162,6 @@ the write fails, a line on stderr says so and the exit code stays. The exit code
 
 import argparse
 import datetime
-import importlib.machinery
-import importlib.util
 import os
 import pathlib
 import re
@@ -177,16 +175,13 @@ LIBEXEC = pathlib.Path(__file__).resolve().parent
 ROOT = LIBEXEC.parent
 sys.path.insert(0, str(ROOT / "lib"))
 
+import jig_load  # noqa: E402
 import jig_unit_log  # noqa: E402
 import record_ids  # noqa: E402
 
 # jig close holds the prompt reader and the status.log and commit lookups, so the
 # batch reads a prompt and the origin history exactly as jig close does.
-sys.dont_write_bytecode = True
-_loader = importlib.machinery.SourceFileLoader("jig_close", str(LIBEXEC / "jig-close"))
-_spec = importlib.util.spec_from_loader("jig_close", _loader)
-closing = importlib.util.module_from_spec(_spec)
-_loader.exec_module(closing)
+closing = jig_load.load_script(LIBEXEC / "jig-close")
 helpers = closing.helpers
 
 (DONE, REFUSED, USAGE, NEEDS_ERIC, REPORT_FAILED, HOLD, DIALOG, TIMEOUT, ENDED, UNREACHABLE,

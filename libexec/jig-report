@@ -44,8 +44,6 @@ Exits 0 when the report is filled, or was already; 1 on a refusal; 2 on a usage 
 
 import argparse
 import datetime
-import importlib.machinery
-import importlib.util
 import json
 import pathlib
 import re
@@ -61,21 +59,13 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 import sibling_clones  # noqa: E402
 import jig_context  # noqa: E402
+import jig_load  # noqa: E402
 import jig_unit_log  # noqa: E402
 
 
-def load(path, name):
-    """Load another jig tool of this tree as a module, so both read things one way."""
-    sys.dont_write_bytecode = True
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
-    loader.exec_module(module)
-    return module
-
-
 # jig close reads the prompt and finds the current run; jig validate holds the report form.
-close = load(CLOSE_SCRIPT, "jig_close")
-validate = load(VALIDATE_SCRIPT, "jig_validate")
+close = jig_load.load_script(CLOSE_SCRIPT)
+validate = jig_load.load_script(VALIDATE_SCRIPT)
 start = close.start
 helpers = close.helpers
 

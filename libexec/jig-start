@@ -61,8 +61,6 @@ write the state of the session there. JIG_SSH holds the ssh command, and tests s
 import argparse
 import base64
 import datetime
-import importlib.machinery
-import importlib.util
 import os
 import pathlib
 import re
@@ -86,6 +84,7 @@ UNIT_STATE = ROOT / "lib" / "jig_unit_state.py"
 sys.path.insert(0, str(ROOT / "lib"))
 
 import jig_dirs  # noqa: E402
+import jig_load  # noqa: E402
 import record_ids  # noqa: E402
 import jig_profile  # noqa: E402
 import jig_push  # noqa: E402
@@ -93,11 +92,7 @@ import jig_spec_tag  # noqa: E402
 import jig_unit_log  # noqa: E402
 
 # The worker script is the one place for what both parts need.
-sys.dont_write_bytecode = True
-_loader = importlib.machinery.SourceFileLoader("jig_start_worker", str(WORKER_SCRIPT))
-_spec = importlib.util.spec_from_loader("jig_start_worker", _loader)
-worker = importlib.util.module_from_spec(_spec)
-_loader.exec_module(worker)
+worker = jig_load.load_script(WORKER_SCRIPT)
 
 # What a prompt may name, and the model each name selects.
 MODELS = {

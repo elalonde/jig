@@ -26,8 +26,6 @@ they go to the worker part as arguments, because ssh carries no environment.
 """
 
 import base64
-import importlib.machinery
-import importlib.util
 import os
 import pathlib
 import subprocess
@@ -52,13 +50,13 @@ DONE, REFUSED, USAGE_ERROR = 0, 1, 2
 # connected; a worker that has not answered by then hangs, and is refused.
 WORKER_TIMEOUT_SECONDS = 120
 
+sys.path.insert(0, str(ROOT / "lib"))
+
+import jig_load  # noqa: E402
+
 # jig close holds the reader of a prompt's first line, and through jig start the ssh
 # command and the conf reader, so that every tool finds a unit's session the same way.
-sys.dont_write_bytecode = True
-_loader = importlib.machinery.SourceFileLoader("jig_close", str(CLOSE_SCRIPT))
-_spec = importlib.util.spec_from_loader("jig_close", _loader)
-closing = importlib.util.module_from_spec(_spec)
-_loader.exec_module(closing)
+closing = jig_load.load_script(CLOSE_SCRIPT)
 helpers = closing.helpers
 
 
