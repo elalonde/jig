@@ -2090,18 +2090,44 @@ class Orch:
             return None
         return found
 
+    # The loop keeps three record files across its restarts: the files it announced, the
+    # report commits it announced, and the reminders it sent. Each is read whole and
+    # written whole, by the two methods below.
+
+    def read_record(self, path):
+        """Return the text of a record file, or None when there is none to read.
+
+        A file that is there but cannot be read costs one log line, and the loop starts
+        a new record in its place. A text that is not UTF-8 still raises.
+        """
+        try:
+            return path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            self.log(f"cannot read {path}: {error.strerror}; starting a new record",
+                     tee=True)
+            return None
+
+    def write_record(self, path, text):
+        """Replace a record file by a rename, so that a stop never leaves half of it.
+
+        A failure costs one log line; the loop goes on with the record it holds.
+        """
+        temporary = path.with_name(path.name + ".new")
+        try:
+            temporary.write_text(text, encoding="utf-8")
+            os.replace(temporary, path)
+        except OSError as error:
+            self.log(f"cannot write {path}: {error.strerror}", tee=True)
+
     def read_announced(self):
         """Return {path: (inode, mtime in ns)} of the files announced by earlier loops.
 
         Return None when there is no record.
         """
-        try:
-            text = self.announced_file.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            return None
-        except OSError as error:
-            self.log(f"cannot read {self.announced_file}: {error.strerror}; starting a new "
-                     "record", tee=True)
+        text = self.read_record(self.announced_file)
+        if text is None:
             return None
         record = {}
         for line in text.splitlines():
@@ -2121,13 +2147,9 @@ class Orch:
         return record
 
     def write_announced(self):
-        temporary = self.announced_file.with_name(self.announced_file.name + ".new")
-        try:
-            temporary.write_text("".join(f"{inode} {mtime} {path}\n" for path, (inode, mtime)
-                                         in sorted(self.announced.items())), encoding="utf-8")
-            os.replace(temporary, self.announced_file)
-        except OSError as error:
-            self.log(f"cannot write {self.announced_file}: {error.strerror}", tee=True)
+        self.write_record(self.announced_file,
+                          "".join(f"{inode} {mtime} {path}\n" for path, (inode, mtime)
+                                  in sorted(self.announced.items())))
 
     def scan(self):
         """Queue a line for each new file that held still since the last poll.
@@ -2184,47 +2206,26 @@ class Orch:
 
     def read_reported(self):
         """Return the commits announced by earlier loops, or None when there is no record."""
-        try:
-            return set(self.reported_file.read_text(encoding="utf-8").split())
-        except FileNotFoundError:
-            return None
-        except OSError as error:
-            self.log(f"cannot read {self.reported_file}: {error.strerror}; starting a new "
-                     "record", tee=True)
-            return None
+        text = self.read_record(self.reported_file)
+        return None if text is None else set(text.split())
 
     def write_reported(self):
-        temporary = self.reported_file.with_name(self.reported_file.name + ".new")
-        try:
-            temporary.write_text("".join(f"{commit}\n" for commit in sorted(self.reported)),
-                                 encoding="utf-8")
-            os.replace(temporary, self.reported_file)
-        except OSError as error:
-            self.log(f"cannot write {self.reported_file}: {error.strerror}", tee=True)
+        self.write_record(self.reported_file,
+                          "".join(f"{commit}\n" for commit in sorted(self.reported)))
 
     def read_reminded(self):
         """Return the (item, date) pairs that earlier loops appended, from lines
         "<date> <item>"."""
-        try:
-            lines = self.reminded_file.read_text(encoding="utf-8").splitlines()
-        except FileNotFoundError:
+        text = self.read_record(self.reminded_file)
+        if text is None:
             return set()
-        except OSError as error:
-            self.log(f"cannot read {self.reminded_file}: {error.strerror}; starting a new "
-                     "record", tee=True)
-            return set()
+        lines = text.splitlines()
         return {(item, date) for date, _, item in (line.partition(" ") for line in lines)
                 if item}
 
     def write_reminded(self):
-        temporary = self.reminded_file.with_name(self.reminded_file.name + ".new")
-        try:
-            temporary.write_text("".join(f"{date} {item}\n"
-                                         for item, date in sorted(self.reminded)),
-                                 encoding="utf-8")
-            os.replace(temporary, self.reminded_file)
-        except OSError as error:
-            self.log(f"cannot write {self.reminded_file}: {error.strerror}", tee=True)
+        lines = (f"{date} {item}\n" for item, date in sorted(self.reminded))
+        self.write_record(self.reminded_file, "".join(lines))
 
     # The reminders of dated Open items in state.md. Each queued line carries its
     # (item, date) pair, which goes into the record only once the line is appended, so a
@@ -3262,7 +3263,8 @@ def batching():
     """
     global _batching
     if _batching is None:
-        _batching = jig_load.load_script(pathlib.Path(__file__).resolve().parent / "jig-batch")
+        script = pathlib.Path(__file__).resolve().parent / "jig-batch"
+        _batching = jig_load.load_script(script)
     return _batching
 
 
