@@ -27,6 +27,9 @@ A process that already holds a slot passes JIG_HEAVY_SLOT to the command it runs
 heavy row inside that command then runs at once, because its process tree already
 holds a slot, and waiting for it would wait for ever.
 
+jig run-check and jig release both end the process group of a command they ran, and
+group_runs tells them whether a live process of that group is left.
+
 jig's pre-commit hook keeps its own copy of parse_row and of the slot code, because it
 cannot import from jig's tree; tests/test_jig_checks.py runs the same rows on both.
 """
@@ -276,3 +279,38 @@ def take(project, unit, row, say):
 def is_wait_line(line):
     """Say whether a line of jig run-check's output is one of a waiter's lines."""
     return WAITING in line or TOOK in line
+
+
+def group_runs(group, proc):
+    """Say whether a process of the process group still runs; a zombie has ended.
+
+    proc is the process table to read, /proc on a host; a test passes a fixture folder.
+    """
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # A zombie still counts for killpg. In a container whose first process does not
+    # reap orphans, an orphan that ended stays a zombie, so only /proc tells whether a
+    # live process is left. Without a readable /proc, killpg is all there is to go by.
+    try:
+        entries = list(proc.iterdir())
+    except OSError:
+        return True
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        # The name of a process is bytes and need not be UTF-8, and the kernel cuts a
+        # long name in the middle of a character; the fields after it are plain. An
+        # entry that still cannot be read is skipped, so that one odd process of the
+        # host never ends the wait before the group is killed.
+        try:
+            stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            fields = stat.rsplit(")", 1)[1].split()
+            if fields[0] != "Z" and int(fields[2]) == group:
+                return True
+        except (OSError, ValueError, IndexError):
+            continue
+    return False

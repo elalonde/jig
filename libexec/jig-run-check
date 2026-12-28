@@ -230,34 +230,7 @@ def run(command, repo, output, cap, env=None):
 
 def group_runs(group):
     """Say whether a process of the process group still runs; a zombie has ended."""
-    try:
-        os.killpg(group, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    # A zombie still counts for killpg. In a container whose first process does not
-    # reap orphans, an orphan that ended stays a zombie, so only /proc tells whether a
-    # live process is left. Without a readable /proc, killpg is all there is to go by.
-    try:
-        entries = list(PROC.iterdir())
-    except OSError:
-        return True
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        # The name of a process is bytes and need not be UTF-8, and the kernel cuts a
-        # long name in the middle of a character; the fields after it are plain. An
-        # entry that still cannot be read is skipped, so that one odd process of the
-        # host never ends the wait before the group is killed.
-        try:
-            stat = (entry / "stat").read_text(encoding="utf-8", errors="replace")
-            fields = stat.rsplit(")", 1)[1].split()
-            if fields[0] != "Z" and int(fields[2]) == group:
-                return True
-        except (OSError, ValueError, IndexError):
-            continue
-    return False
+    return jig_checks.group_runs(group, PROC)
 
 
 def kill_group(process, ran=None):
