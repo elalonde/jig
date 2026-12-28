@@ -811,22 +811,41 @@ RUN_ENTRIES = [
 ]
 
 
-class GenTest(TraceCase):
-    """jig trace gen on a Python and a bash file of the fixture product."""
+class GenCase(TraceCase):
+    """A test of jig trace gen on the files of the fixture product that files names.
+
+    files maps each path in the product to its text; setUp writes and commits them.
+    """
+
+    files = {}
 
     def setUp(self):
         super().setUp()
-        self.write(self.product / "src/count.py", "\n".join(COUNT_LINES) + "\n")
-        self.write(self.product / "src/run.sh", "\n".join(RUN_LINES) + "\n")
-        self.write(self.product / "README.md", "# Demo\n\nSee R-1.\n")
+        for name, text in self.files.items():
+            self.write(self.product / name, text)
         self.git_commit_all(self.product)
 
     def gen(self, *paths):
-        return run([TRACE, "gen", *paths], env=self.env(), cwd=self.dev)
+        """Run jig trace gen on the paths given, or on all the files of the class."""
+        return run([TRACE, "gen", *(paths or self.files)], env=self.env(), cwd=self.dev)
 
     def entries(self, product_path):
+        """Return the trace entries that gen wrote for the file at product_path."""
         path = self.dev / "trace" / f"{product_path}.json"
         return json.loads(path.read_text(encoding="utf-8"))
+
+
+class GenTest(GenCase):
+    """jig trace gen on a Python and a bash file of the fixture product."""
+
+    files = {"src/count.py": "\n".join(COUNT_LINES) + "\n",
+             "src/run.sh": "\n".join(RUN_LINES) + "\n",
+             "README.md": "# Demo\n\nSee R-1.\n"}
+
+    def gen(self, *paths):
+        # Unlike the base, no path given means none, so that a test here can run the
+        # bare command; the base would fill in the files of the class.
+        return run([TRACE, "gen", *paths], env=self.env(), cwd=self.dev)
 
     def test_gen_ties_python_comments_to_the_next_code_line_or_the_file(self):
         # A block of comments goes to the code line after it, a comment at the end
@@ -1115,23 +1134,11 @@ TOP_ENTRIES = {
 }
 
 
-class RustGenTest(TraceCase):
+class RustGenTest(GenCase):
     """jig trace gen on the Rust files of the fixture product."""
 
-    def setUp(self):
-        super().setUp()
-        self.files = {"src/runs.rs": "\n".join(RUNS_LINES) + "\n",
-                      "src/mixed.rs": "\n".join(MIXED_LINES) + "\n", **TOP_FILES}
-        for name, text in self.files.items():
-            self.write(self.product / name, text)
-        self.git_commit_all(self.product)
-
-    def gen(self, *paths):
-        return run([TRACE, "gen", *(paths or self.files)], env=self.env(), cwd=self.dev)
-
-    def entries(self, product_path):
-        path = self.dev / "trace" / f"{product_path}.json"
-        return json.loads(path.read_text(encoding="utf-8"))
+    files = {"src/runs.rs": "\n".join(RUNS_LINES) + "\n",
+             "src/mixed.rs": "\n".join(MIXED_LINES) + "\n", **TOP_FILES}
 
     def test_gen_ties_full_line_rust_comments_to_the_next_code_line_or_the_file(self):
         # Consecutive comment lines are one comment whatever signs they use, a
@@ -1286,23 +1293,11 @@ C_TOP_ENTRIES = {
 }
 
 
-class CGenTest(TraceCase):
+class CGenTest(GenCase):
     """jig trace gen on the C files of the fixture product."""
 
-    def setUp(self):
-        super().setUp()
-        self.files = {"src/runs.c": "\n".join(C_RUNS_LINES) + "\n",
-                      "src/mixed.c": "\n".join(C_MIXED_LINES) + "\n", **C_TOP_FILES}
-        for name, text in self.files.items():
-            self.write(self.product / name, text)
-        self.git_commit_all(self.product)
-
-    def gen(self, *paths):
-        return run([TRACE, "gen", *(paths or self.files)], env=self.env(), cwd=self.dev)
-
-    def entries(self, product_path):
-        path = self.dev / "trace" / f"{product_path}.json"
-        return json.loads(path.read_text(encoding="utf-8"))
+    files = {"src/runs.c": "\n".join(C_RUNS_LINES) + "\n",
+             "src/mixed.c": "\n".join(C_MIXED_LINES) + "\n", **C_TOP_FILES}
 
     def test_gen_ties_full_line_c_comments_to_the_next_code_line_or_the_file(self):
         # Consecutive comment lines are one comment whatever signs they use, a
