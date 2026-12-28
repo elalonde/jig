@@ -5,6 +5,140 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.28
+
+What changed: two kinds of state that jig kept implicit, spread over
+several tools, are now explicit, each with one owner: which ref of the
+orchestrator's `-dev` clone a fetch moves, and the life of a unit in
+`impl/log/status.log`.
+
+`jig wait` and the watcher of `jig orch <project> events --next` now
+fetch origin into a ref of their own, `refs/jig-wait/<BRANCH>`, and
+write no `FETCH_HEAD`, as the loop of `jig orch` already does with its
+own ref. So a wait no longer moves `refs/remotes/origin/<BRANCH>` of the
+orchestrator's clone, and its fetch no longer makes a command of a batch
+fail. Up to jig 0.10.27 they fetched into that remote-tracking ref,
+which `jig start`, `jig close` and `jig report` fetch into too. Two such
+fetches at once fail when origin has a new commit, and when the command
+was the one that failed, the batch stopped with exit 11, 12, 4 or 14 for
+no fault of its own; the orchestrator had to start it again. What `jig
+wait` prints and its exit codes do not change; after a fetch that fails
+it still reads the remote-tracking ref, as before.
+
+One reader of the status log and its words: the new module
+`lib/jig_unit_log.py` holds the form of a line of `status.log`, the
+status words and the reading of a unit's runs on origin, and `jig start`
+and `jig close` write, commit and push their lines through it. The
+tools that read these use it, with the same results. A `jig start`
+whose status commit fails, for example because a hook refuses it or
+another git command holds the index of the clone, now leaves
+`status.log` as it was. Up to jig 0.10.27 the start line stayed in the
+file, uncommitted: every `jig close` then refused with "status.log has
+uncommitted changes", which stopped a running batch at its next close,
+and the next `jig start` sent the old line to origin together with its
+own. `jig close` already put the file back in the same case, and still
+does. A status line whose `git add` failed alone, while its commit
+worked, is now pushed; up to jig 0.10.27 it was taken for a failed
+commit and left the commit in the clone, unpushed.
+
+A cleanup of the code of jig's tools and of its tests, with no change
+in what the tools do: the same output, exit codes and usage texts.
+Copies of the same code in several tools now live in one place: loading
+another jig script as a module, which eleven places did for themselves,
+is one function in the new `lib/jig_load.py`; appending a line to the
+orchestrator's event file and replacing a file by a rename are in the
+new `lib/jig_files.py`; the check whether a process group still runs is
+in `lib/jig_checks.py`; and the time settings of `jig orch` and `jig
+wait`, with the git helpers that `jig tag` copied, are in
+`lib/jig_units.py`. The tools hold about 110 fewer lines (about 450
+removed and 340 written, much of it the comments of the shared code).
+The tests share their fixtures and helpers in `tests/support.py` in
+place of copies: the loading of a jig script, the fake HTTP servers,
+the executable doubles, the conf files and the trees of fixture files.
+Every test keeps its name and its assertions, and the suite ran the same
+2055 tests before and after the cleanup. The tests hold about 200 fewer
+lines (about 650 removed and 450 written).
+
+`IMPL_ACCOUNT` of the conf file now names one or more implementer
+accounts, split by spaces, so that two implementer units of one project
+run at once, one in each account; a conf file without the key still has
+the one implementer account `implementer`. Each implementer account has
+its own lock, its own account file of a running batch, its own clones
+and its own approved worktree, and at most one task runs in each
+account, as before. `REV_ACCOUNT` can name each implementer account, so
+that a review row runs in the account of its unit row. `jig run-check`
+runs a row of any implementer account in each implementer account and
+writes no copy of its exit file to `/srv/jig/checks/<project>/` for it;
+a row of another account still runs only in that account and gets its
+copy. `jig release prepare` treats a row of each implementer account as
+its own row: it runs that row itself, or the clean-clone proof covers
+it, and it reads no copy for it; `--skip-check` treats such a row the
+same way. Up to jig 0.10.27 both tools compared the account of a row
+with the whole value of `IMPL_ACCOUNT`, so with two accounts in the key,
+`jig run-check` refused the row of the other implementer and wrote
+copies that no release reads, and `prepare` looked for copies that no
+run writes. No tool now compares an account with the whole value of
+`IMPL_ACCOUNT` or `REV_ACCOUNT`. A line `implementer: <folder>` of the
+section Directories of the kickoff record holds for each implementer
+account, with `~/` read in the home of the account of the session.
+
+One lock of the orchestrator's `-dev` clone now orders `jig start`,
+`jig report`, `jig close` and the looks of `jig batch` at origin, also
+between two batches of one project. Up to jig 0.10.27 a `jig report` of
+one batch could find the report commit of another batch in the clone
+before it was pushed, and refuse with "the -dev clone ... has 1 local
+commits; push them first", which stopped its batch. `jig start`, `jig
+report` and `jig close` take the lock before their first fetch in that
+clone and hold it until their last push; `jig batch` takes it only for
+each of its own looks at origin, and never while it runs those
+commands. The end of the holder frees the lock, also at SIGKILL. A
+command that finds the lock held waits; after 5 seconds it prints one
+line on stderr that names itself and the holder, and after 300 seconds
+it refuses as it refused a busy clone before, with a line that names the
+holder and the time it waited, and changes nothing: `jig start` and `jig
+close` with exit 1 and the failure kind `status`, `jig report` with exit
+1 and the failure kind `clone`, and `jig batch` with its exit 14. `jig
+close` passes its lock on to the `jig report` of its report fill, so the
+fill does not wait for its own parent. The fetch of `jig wait` and of
+the watcher into their own ref takes no lock.
+
+Files and formats: the lock file `~/.cache/jig/<project>/clone.lock` in
+the orchestrator account, which the first command that takes the lock
+makes; while a command holds it, the file holds one line `<command>
+<unit ID> <pid>` of the holder, `batch - <pid>` for `jig batch`, and the
+holder empties it when it frees the lock. The ref
+`refs/jig-wait/<BRANCH>` of the waits in the orchestrator's clone, which
+only `jig wait` and the watcher read. The environment variables
+`JIG_CLONE_LOCK_WAIT`, the seconds of a wait for the lock (300 when it
+is not set), and `JIG_CLONE_LOCK`, which a command that holds the lock
+sets to `<project> <pid>` for a jig command that it runs. The key
+`IMPL_ACCOUNT` of the conf file takes a list of accounts. No other file,
+path, ledger format or config key changes. The usage text of `jig batch`
+names the ref of the waits, and the usage texts of `jig run-check`, `jig
+release`, `jig start`, `jig report`, `jig close` and `jig batch` each
+say what changed for that tool. New modules: `lib/jig_unit_log.py`,
+`lib/jig_load.py`, `lib/jig_files.py` and `lib/jig_clone_lock.py`.
+
+Migration: a project with two implementer accounts does these steps, in
+this order.
+1. Eric runs an owner block that names both accounts in `IMPL_ACCOUNT`,
+   and in `REV_ACCOUNT` where the reviews of the project run as the
+   implementer, in the conf file of each account of the project, the
+   orchestrator account first: the orchestrator writes no conf file of
+   another account.
+2. At a batch boundary, with no unit running in either implementer
+   account, the orchestrator runs `jig upgrade <project> 0.10.28`; it
+   reaches each account that a role key of the orchestrator's conf file
+   names, so the keys of step 1 come first, and its readback names each
+   account. A project that runs a local copy of jig 0.10.27 moves to
+   0.10.28 the same way.
+3. The lock of the orchestrator's clone needs no step: the first
+   command that takes it makes its file.
+4. No restart of the loop is needed for 0.10.28. The loop reads the
+   role keys of its conf file when it starts, so the idle lines of an
+   implementer account that step 1 added begin at its next start.
+A project with one implementer account has no step but the upgrade.
+
 ## 0.10.27
 
 What changed: `jig ctx` and `jig wait` now have the default limits
