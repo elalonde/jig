@@ -188,8 +188,8 @@ class ReleaseCase(TempTestCase):
         rows = ["name\tcommand\taccount\tcap_seconds", f"passes\techo fine\t{ACCOUNT}\t60",
                 f"recompute\tjig recompute {self.project} testdata\t{OTHER_ACCOUNT}\t600"]
         self.write_files(self.dev, {"checks.tsv": "\n".join(rows) + "\n",
-                              "terms.txt": f"# private terms\n{TERM}\n",
-                              "impl/log/old1-report.md": report("old1", "minor")})
+                                    "terms.txt": f"# private terms\n{TERM}\n",
+                                    "impl/log/old1-report.md": report("old1", "minor")})
         self.commit(self.dev)
         self.git("-C", self.dev, "push", "-q", "origin", "master")
         self.git("-C", self.dev, "checkout", "-q", "-b", LINE)
@@ -204,9 +204,9 @@ class ReleaseCase(TempTestCase):
         seed = self.tmp / "seed"
         self.git("init", "-q", "-b", LINE, seed)
         self.write_files(seed, {"Makefile": MAKEFILE, "CHANGELOG.md": CHANGELOG,
-                          "README.md": "A product.\n", "LICENSE": "License text.\n",
-                          "THIRD-PARTY-NOTICES": "None.\n", "SOURCE-OFFER": "Ask.\n",
-                          ".gitignore": "dist/\n"})
+                                "README.md": "A product.\n", "LICENSE": "License text.\n",
+                                "THIRD-PARTY-NOTICES": "None.\n", "SOURCE-OFFER": "Ask.\n",
+                                ".gitignore": "dist/\n"})
         self.commit(seed)
         self.git("-C", seed, "push", "-q", self.origin, LINE)
         self.product = self.tmp / self.project

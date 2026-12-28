@@ -34,7 +34,7 @@ class RecomputeCase(TempTestCase):
         self.log = self.tmp / "ran.log"
         self.dev = self.git_init(self.tmp / "demo-dev")
         self.write_files(self.dev, {**VECTORS,
-                              **{f"inputs/{name}": text for name, text in INPUTS.items()}})
+                                    **{f"inputs/{name}": text for name, text in INPUTS.items()}})
         self.add_script("10-build", BUILD_SCRIPT.format(log=self.log))
         self.git_commit_all(self.dev)
         write_conf_file(self.home, "demo", self.dev)

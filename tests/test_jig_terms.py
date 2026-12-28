@@ -26,7 +26,7 @@ class TermsCase(TempTestCase):
         write_conf_file(self.home, "demo", self.dev, "0.4")
         self.product = self.git_init(self.tmp / "demo")
         self.write_files(self.product, {"src/tool.py": "print('a public tool')\n",
-                                  "README.md": "A tool.\n", ".gitignore": "build/\n"})
+                                        "README.md": "A tool.\n", ".gitignore": "build/\n"})
         self.commit("Add the tool")
 
     def git(self, *args):
@@ -76,7 +76,8 @@ class TermsCleanTest(TermsCase):
 
     def test_a_directory_with_clean_files_exits_zero(self):
         staged = self.tmp / "staged"
-        self.write_files(staged, {"pkg.tar": b"\x00\x01public bytes\xff\n", "SHA256SUMS": "00 pkg\n"})
+        self.write_files(staged, {"pkg.tar": b"\x00\x01public bytes\xff\n",
+                                  "SHA256SUMS": "00 pkg\n"})
         result = self.terms("check", "demo", str(staged))
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -115,7 +116,7 @@ class TermsMatchTest(TermsCase):
     def test_a_term_in_a_staged_file_is_found_in_its_bytes_at_any_depth(self):
         staged = self.tmp / "staged"
         self.write_files(staged, {"deep/er/pkg.bin": b"\x00\xfe\xff" + FIRST.encode() + b"\x00\n",
-                            "SHA256SUMS": "00 pkg\n"})
+                                  "SHA256SUMS": "00 pkg\n"})
         result = self.terms("check", "demo", str(staged))
         self.assert_found(result, [f"{staged}/deep/er/pkg.bin:1: {FIRST_LINE}"])
 
@@ -314,7 +315,7 @@ class TermsAddedTest(TermsCase):
         self.unlinked_write("pointer", f"plain\n{SECOND}\n")
         shutil.rmtree(self.product / "module")
         self.write_files(self.product, {"module": f"one\n{FIRST}\n",
-                                  "zeta.txt": f"{SECOND}\nplain\n"})
+                                        "zeta.txt": f"{SECOND}\nplain\n"})
         self.stage_all()
         self.assert_found(self.staged(), ["demo/module:2: " + FIRST_LINE,
                                           "demo/old.txt:1: " + SECOND_LINE,
@@ -347,7 +348,7 @@ class TermsAddedTest(TermsCase):
         # match is in that old directory's name.
         self.commit("Add notes", {f"docs/{SECOND}/a.txt": "notes\n"})
         self.write_files(self.product, {f"docs/{SECOND}/b.txt": "more notes\n",
-                                  f"docs/{SECOND}/deeper/c.txt": "deeper notes\n"})
+                                        f"docs/{SECOND}/deeper/c.txt": "deeper notes\n"})
         self.git("mv", "old.txt", f"docs/{SECOND}/old.txt")
         self.stage_all()
         result = self.staged()
@@ -359,7 +360,7 @@ class TermsAddedTest(TermsCase):
         # with it, nor a directory with the first term below the old one: both are new.
         self.commit("Add notes", {f"docs/{SECOND}/a.txt": "notes\n"})
         self.write_files(self.product, {f"docs/{SECOND}x/c.txt": "notes\n",
-                                  f"docs/{SECOND}/{FIRST}-dir/d.txt": "notes\n"})
+                                        f"docs/{SECOND}/{FIRST}-dir/d.txt": "notes\n"})
         self.stage_all()
         self.assert_found(self.staged(),
                           [f"demo/docs/***/***-dir/d.txt: {FIRST_LINE} in the path",

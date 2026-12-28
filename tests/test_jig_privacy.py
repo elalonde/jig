@@ -97,8 +97,8 @@ class PrivacyCase(TempTestCase):
         write_conf_file(self.home, "demo", self.dev)
         self.product = self.git_init(self.tmp / "demo")
         self.write_files(self.product, {"tools/comment-lint-patterns.txt": PATTERNS_TEXT,
-                                  "tests/test_tool.py": "def test_tool():\n    pass\n",
-                                  "src/tool.py": "print('a tool')\n"})
+                                        "tests/test_tool.py": "def test_tool():\n    pass\n",
+                                        "src/tool.py": "print('a tool')\n"})
         self.git_commit_all(self.product)
 
     def git(self, *args):
@@ -149,7 +149,7 @@ class PrivacyCleanTest(PrivacyCase):
         # Product code and a file below tests/ that is not a test file hold values,
         # and the -dev clone holds one outside captures/ and vectors/.
         self.write_files(self.product, {"src/ids.py": f"ID = '{UUID}'\n",
-                                  "tests/data/seed.txt": f"{EMAIL}\n"})
+                                        "tests/data/seed.txt": f"{EMAIL}\n"})
         self.write_files(self.dev, {"notes/mail.txt": f"{EMAIL}\n"})
         self.assertEqual(self.scan().returncode, 0)
 
@@ -177,7 +177,7 @@ class PrivacyMatchTest(PrivacyCase):
         for kind, (value, label) in SEEDS.items():
             with self.subTest(kind=kind):
                 self.write_files(self.product, {"tests/test_seed.py":
-                                          f"def test_seed():\n    x = '{value}'\n"})
+                                                f"def test_seed():\n    x = '{value}'\n"})
                 self.assert_found(self.scan(), [f"demo/tests/test_seed.py:2: {label}"],
                                   values)
 
@@ -186,7 +186,7 @@ class PrivacyMatchTest(PrivacyCase):
         line = f"mail {EMAIL}\n"
         self.write_files(self.dev, {"captures/run/one/log.txt": line, "vectors/set/v.txt": line})
         self.write_files(self.product, {"tests/test_mail.py": line,
-                                  "tests/vectors/deep/v.txt": "x\n" + line})
+                                        "tests/vectors/deep/v.txt": "x\n" + line})
         self.assert_found(self.scan(), ["captures/run/one/log.txt:1: e-mail address",
                                         "vectors/set/v.txt:1: e-mail address",
                                         "demo/tests/test_mail.py:1: e-mail address",
@@ -195,7 +195,7 @@ class PrivacyMatchTest(PrivacyCase):
 
     def test_kinds_on_one_line_each_give_a_line_and_a_repeat_gives_none(self):
         self.write_files(self.dev, {"captures/mix.txt":
-                              f"{EMAIL} {UUID} {EMAIL} {HOST_NAME} {SERIAL}\n"})
+                                    f"{EMAIL} {UUID} {EMAIL} {HOST_NAME} {SERIAL}\n"})
         self.assert_found(self.scan(), ["captures/mix.txt:1: terms.txt line 2",
                                         "captures/mix.txt:1: host name of host 1 in the "
                                         "host list",
@@ -241,7 +241,7 @@ class PrivacyMatchTest(PrivacyCase):
         # for the host name there shows that the scan read the file under the old name.
         (self.product / "tools" / "comment-lint-patterns.txt").unlink()
         self.write_files(self.product, {"tools/lint-a-patterns.txt": OLD_PATTERNS_TEXT,
-                                  "checks/check_host.py": f"HOST = '{HOST_NAME}'\n"})
+                                        "checks/check_host.py": f"HOST = '{HOST_NAME}'\n"})
         self.assert_found(self.scan(), ["demo/checks/check_host.py:1: host name of host 1 in "
                                         "the host list"], [HOST_NAME])
 
@@ -250,7 +250,7 @@ class PrivacyMatchTest(PrivacyCase):
         # A host name stands in both places, and only the one under tests/ gives a line.
         line = f"HOST = '{HOST_NAME}'\n"
         self.write_files(self.product, {"tools/lint-a-patterns.txt": OLD_PATTERNS_TEXT,
-                                  "tests/test_host.py": line, "checks/check_host.py": line})
+                                        "tests/test_host.py": line, "checks/check_host.py": line})
         self.assert_found(self.scan(), ["demo/tests/test_host.py:1: host name of host 1 in "
                                         "the host list"], [HOST_NAME])
 
@@ -278,19 +278,20 @@ class PrivacyFailureTest(PrivacyCase):
 
     def test_an_invalid_host_list_fails_with_one_line(self):
         self.write_files(self.srv, {"hosts.toml": '[[host]]\nname = "solo"\naddress = "solo"\n'
-                                            'local = true\n'})
+                                                  'local = true\n'})
         self.assert_failed(self.scan(), f"host list {self.srv / 'hosts.toml'} is not valid")
 
     def test_a_pattern_file_that_the_comment_lint_refuses_fails_with_its_one_line(self):
-        self.write_files(self.product, {"tools/comment-lint-patterns.txt": "[process IDs]\n[process IDs]\n"
-                                                               "[control IDs]\n"})
+        self.write_files(self.product, {"tools/comment-lint-patterns.txt":
+                                        "[process IDs]\n[process IDs]\n[control IDs]\n"})
         self.assert_failed(self.scan(),
                            f"{self.product / 'tools' / 'comment-lint-patterns.txt'}:2: the part "
                            "[process IDs] appears twice")
 
     def test_a_row_recompute_that_names_no_directory_fails(self):
-        self.write_files(self.dev, {"checks.tsv": "name\tcommand\taccount\tcap\n"
-                                            "recompute\tjig recompute demo /abs\tspecwriter\t60\n"})
+        self.write_files(self.dev, {"checks.tsv":
+                                    "name\tcommand\taccount\tcap\n"
+                                    "recompute\tjig recompute demo /abs\tspecwriter\t60\n"})
         self.git_commit_all(self.dev)
         self.push_dev()
         self.assert_failed(self.scan(), "the row recompute of checks.tsv on origin/master "
