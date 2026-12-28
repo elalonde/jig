@@ -672,15 +672,7 @@ class StartRunTest(StartCase):
         self.assertEqual(set(targets), {"implementer@localhost"})
 
     def test_start_pushes_after_one_rebase_when_origin_moved(self):
-        hook = self.orch_clone / ".git" / "hooks" / "pre-push"
-        hook.write_text(f"""#!/bin/bash
-[ -e "{self.tmp}/raced" ] && exit 0
-touch "{self.tmp}/raced"
-cd "{self.seed}" && unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE
-echo raced > raced.md && git add raced.md && git commit -q --no-verify -m raced
-git push -q origin master
-""", encoding="utf-8")
-        hook.chmod(0o755)
+        self.race_next_push()
         result = self.start()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.origin_subjects()[:2], ["status: demo start", "raced"])

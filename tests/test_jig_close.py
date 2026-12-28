@@ -136,15 +136,7 @@ class CloseReportTest(CloseCase):
         # Another commit reaches origin while the end line is pushed: one rebase, then the push.
         self.started()
         self.push_report()
-        hook = self.orch_clone / ".git" / "hooks" / "pre-push"
-        hook.write_text(f"""#!/bin/bash
-[ -e "{self.tmp}/raced" ] && exit 0
-touch "{self.tmp}/raced"
-cd "{self.seed}" && unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE
-echo raced > raced.md && git add raced.md && git commit -q --no-verify -m raced
-git push -q origin master
-""", encoding="utf-8")
-        hook.chmod(0o755)
+        self.race_next_push()
         result = self.close()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.origin_subjects()[:2], ["status: demo end", "raced"])
