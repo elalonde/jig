@@ -27,6 +27,11 @@ wait holds for every wait that already runs; a file that holds no valid value ke
 the last one. The timeout is always 3x the expected time since the session started,
 so a new wait never restarts it. A poll comes every JIG_WAIT_POLL seconds (30).
 
+Each poll fetches origin/<BRANCH> into refs/jig-wait/<BRANCH> of the orchestrator's
+clone, and writes neither refs/remotes/origin/<BRANCH> nor FETCH_HEAD, so it does not
+disturb jig start, jig close or jig report when one of them fetches in the same clone
+at the same time.
+
 A freeze of the host does not count toward the timeout. The guest that runs the
 accounts can be stopped for hours, and its clock jumps over the stop at the resume, so
 that without this a wait would end at once with code 4 on a unit that ran for minutes.
@@ -197,9 +202,12 @@ def setting(name, default):
 def report_landed(conf, unit):
     """Say whether "log: <ID>" is on origin/<BRANCH>, newer than the unit's last start."""
     clone, branch = conf["REPO"], conf["BRANCH"]
-    jig_units.worker.git(clone, "fetch", "-q", "origin", branch)
-    subjects = jig_units.worker.git_out(clone, "log", "--format=%s",
-                                        f"refs/remotes/origin/{branch}", "--")
+    # After a failed fetch the remote-tracking ref is read, as before, and not the ref
+    # of the last fetch that worked: that ref can be older than the newest start commit,
+    # which jig start pushed from this clone, and an old "log: <ID>" there would end the
+    # wait on the report of an earlier start.
+    ref = jig_units.origin_view(clone, branch) or f"refs/remotes/origin/{branch}"
+    subjects = jig_units.worker.git_out(clone, "log", "--format=%s", ref, "--")
     for subject in subjects.splitlines():
         if subject == f"log: {unit}":
             return True

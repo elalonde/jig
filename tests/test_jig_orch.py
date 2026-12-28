@@ -2556,9 +2556,14 @@ class TestNextEvent(TempTestCase):
     def test_a_lock_of_a_reported_start_waits_for_the_lock_of_a_new_start(self):
         # The lock of u1 belongs to a start whose report is on origin, a worker that
         # the batch has not closed yet: no wait. The lock of the next start, with
-        # another start time, starts it.
+        # another start time, starts it. The clone's remote-tracking ref is set one
+        # commit back, and the watcher's fetch must leave it there: jig batch's commands
+        # fetch into that ref in the same clone.
         self.run_batch("u1", "u2", "u3")
         self.origin("status: u1 start", "log: u1")
+        clone, env = self.tmp / "dev-clone", self.env()
+        git_ok(env, "-C", clone, "update-ref", "refs/remotes/origin/0.1", "HEAD~1")
+        before = git_ok(env, "-C", clone, "rev-parse", "refs/remotes/origin/0.1")
         self.lock("u1", minutes_ago=5)
         self.append("start s1")
         watcher = self.start("u1")
@@ -2567,6 +2572,8 @@ class TestNextEvent(TempTestCase):
         self.lock("u1")
         self.until(lambda: self.wait_started("u1"), "the wait of u1")
         self.assertIsNone(watcher.poll(), "the watcher ended")
+        self.assertEqual(git_ok(env, "-C", clone, "rev-parse", "refs/remotes/origin/0.1"),
+                         before)
 
     # The second half of this test can fail on a correct watcher. SIGSTOP can land
     # after the watcher found the batch still running and before it read the event

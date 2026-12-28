@@ -42,7 +42,10 @@ the status OK lets its dependents start. A report of NEEDS SPEC blocks only the 
 that depend on that row. One jig wait runs for each running row, all at the same time.
 jig start, jig report and jig close run one at a time, and every running jig wait is
 ended before each of them and started again after, so that two of them never fetch the
-orchestrator's clone at the same time.
+orchestrator's clone at the same time. A jig wait fetches into refs/jig-wait/<BRANCH>
+and leaves the refs that these commands fetch alone, so a jig wait that this batch did
+not start, such as the one the watcher of jig orch runs for a row, does not disturb them
+either.
 
 A report of STOPPED means the session stopped with steps left, mostly at its context
 limit, after its last pushed commit. The rows that depend on it must not start on work

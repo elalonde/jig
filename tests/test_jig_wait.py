@@ -203,6 +203,55 @@ class JigWaitTest(WaitCase):
         result = self.wait(FAST)
         self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
 
+    def clone_ref(self, ref):
+        return self.ok(["git", "-C", self.clone, "rev-parse", "-q", "--verify", ref])
+
+    def test_wait_leaves_the_remote_tracking_ref_and_fetch_head_alone(self):
+        # The fetch of a wait must not write what jig start, close and report fetch into,
+        # or two fetches at once make the command fail. So after a wait that ends on the
+        # report, the clone's view of origin is still the one from before the report.
+        before = self.clone_ref("refs/remotes/origin/master")
+        self.write_lock()
+        self.set_screen("implementer", NORMAL_SCREEN)
+        self.push_subject("status: demo start")
+        self.push_subject("log: demo")
+        result = self.wait(FAST)
+        self.assertEqual(result.returncode, REPORT, result.stdout + result.stderr)
+        self.assertEqual(self.clone_ref("refs/remotes/origin/master"), before)
+        self.assertFalse((self.clone / ".git" / "FETCH_HEAD").exists())
+        self.assertEqual(self.clone_ref("refs/jig-wait/master"),
+                         self.ok(["git", "-C", self.seed, "rev-parse", "HEAD"]))
+
+    def test_an_old_report_in_the_wait_ref_does_not_end_a_wait_whose_fetch_fails(self):
+        # The wait's own ref holds the report of an earlier start; the unit started again
+        # since, and the clone's remote-tracking ref has that start, as jig start pushed
+        # it from there. With origin gone, the wait must not take the old report: the
+        # session ends with no report.
+        self.push_subject("status: demo start")
+        self.push_subject("log: demo")
+        self.ok(["git", "-C", self.clone, "fetch", "-q", "--refmap=", "origin",
+                 "+refs/heads/master:refs/jig-wait/master"])
+        self.push_subject("status: demo start")
+        self.ok(["git", "-C", self.clone, "fetch", "-q", "origin"])
+        self.origin.rename(self.tmp / "origin-gone.git")
+        self.write_lock()
+        self.set_screen_script("implementer", CHANGING_SCREEN)
+        self.end_session_after("implementer", 3)
+        result = self.wait(FAST)
+        self.assertEqual(result.returncode, ENDED, result.stdout + result.stderr)
+
+    def test_a_report_in_the_remote_tracking_ref_ends_a_wait_whose_fetch_fails(self):
+        # With origin gone, the clone's last view of origin still counts, as before:
+        # the report there ends the wait.
+        self.push_subject("status: demo start")
+        self.push_subject("log: demo")
+        self.ok(["git", "-C", self.clone, "fetch", "-q", "origin"])
+        self.origin.rename(self.tmp / "origin-gone.git")
+        self.write_lock()
+        self.set_screen("implementer", NORMAL_SCREEN)
+        result = self.wait(FAST)
+        self.assertEqual(result.returncode, REPORT, result.stdout + result.stderr)
+
     def test_wait_ends_on_session_end(self):
         self.write_lock()
         self.set_screen_script("implementer", CHANGING_SCREEN)

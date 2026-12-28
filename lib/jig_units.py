@@ -151,6 +151,28 @@ def running_units(project):
     return units
 
 
+def origin_view(clone, branch, timeout=None):
+    """Fetch the branch of origin into a ref of jig wait's own; return that ref, or None
+    when the fetch fails or takes longer than timeout seconds.
+
+    jig wait and the watcher of jig orch fetch here while jig batch runs jig start, jig
+    close or jig report, which fetch in the same clone. Two fetches that move
+    refs/remotes/origin/<branch> at the same time make the second one fail with "cannot
+    lock ref", and a command that loses refuses and stops the batch. So this fetch
+    writes neither that ref nor FETCH_HEAD: the empty --refmap keeps git from also
+    moving the remote-tracking ref through the remote's fetch mapping.
+    """
+    own = f"refs/jig-wait/{branch}"
+    try:
+        fetched = subprocess.run(
+            ["git", "-C", str(clone), "fetch", "-q", "--no-write-fetch-head",
+             "--no-auto-maintenance", "--refmap=", "origin", f"+refs/heads/{branch}:{own}"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return own if fetched.returncode == 0 else None
+
+
 def remote_command(account, words):
     ssh = shlex.split(os.environ.get("JIG_SSH", "ssh -o BatchMode=yes"))
     return [*ssh, f"{account}@localhost", shlex.join(words)]

@@ -3341,25 +3341,20 @@ def reported_starts(project, units):
 
     The current start is the newest commit "status: <ID> start" on origin/<BRANCH>,
     which jig start pushes before it takes the lock, and its report is a commit
-    "log: <ID>" after it, as jig wait reads the log. One fetch serves all the units; it
-    is cut off as the loop's own fetch is, so that a network that hangs does not hang
-    the watcher.
+    "log: <ID>" after it, as jig wait reads the log. One fetch serves all the units. It
+    goes into the ref of jig wait's own fetch, so that it never makes a fetch of jig
+    batch's commands in the same clone fail, and it is cut off as the loop's own fetch
+    is, so that a network that hangs does not hang the watcher.
     """
     try:
         conf = jig_units.read_conf(project)
     except jig_units.Refused:
         return None
     clone, branch = conf["REPO"], conf["BRANCH"]
-    try:
-        fetched = subprocess.run(["git", "-C", str(clone), "fetch", "-q", "origin", branch],
-                                 stdin=subprocess.DEVNULL, capture_output=True,
-                                 timeout=FETCH_CAP_SECONDS, check=False)
-    except (OSError, subprocess.TimeoutExpired):
+    ref = jig_units.origin_view(clone, branch, timeout=FETCH_CAP_SECONDS)
+    if ref is None:
         return None
-    if fetched.returncode != 0:
-        return None
-    subjects = jig_units.worker.git_out(clone, "log", "--format=%s",
-                                        f"refs/remotes/origin/{branch}", "--")
+    subjects = jig_units.worker.git_out(clone, "log", "--format=%s", ref, "--")
     reported, seen = set(), set()
     for subject in subjects.splitlines():
         for unit in units:
