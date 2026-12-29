@@ -19,7 +19,8 @@ import sys
 
 UNIT_ID = re.compile(r"[a-z0-9]{1,6}")
 PROJECT = re.compile(r"[a-z0-9][a-z0-9._-]*")
-# An exit file holds a code of at most three digits and a newline; more is not one.
+# An exit file holds at most three short lines: a code of at most three digits, a
+# commit of 40 hex digits and "skipped", 51 bytes in all; more is not one.
 READ_BYTES = 64
 
 

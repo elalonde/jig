@@ -35,6 +35,10 @@ AUTHORITY: <edits outside the normal rules that this prompt allows;
   everything else stays closed>.
 PREMISE CHECK: <a measurement and its expected output>. If the problem
   does not exist: report "OK: no change needed", change no product file.
+  A full product check here runs jig run-check <project> <name>
+  --skip-passed, so that a unit after a pass at the same commit skips
+  it; a check of a later step, after a product commit of the unit, runs
+  with no option.
 REQUIREMENTS: <numbered; what, not how; what must not change>.
   Change class: none | patch | minor | major.
 PROOF: P1 <positive check>; P2 <evidence that it really ran>; P3 <seeded

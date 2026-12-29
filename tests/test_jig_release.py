@@ -97,6 +97,14 @@ BUILT_FILE_RULE = (f"package:\n\tmkdir -p dist && printf '%s%s\\n' {TERM[:4]} {T
 
 TRAILER = "Co-Authored-By: Someone <someone@example.com>"
 
+
+def first_line(exit_file):
+    """Return the exit code line of an exit file, the line that every reader of it reads.
+
+    The lines after it name the product commit of the run, which these tests do not set.
+    """
+    return exit_file.read_text(encoding="utf-8").splitlines()[0]
+
 HOSTS = '[[host]]\nname = "ci.example.net"\naddress = "build.test"\nlocal = false\n'
 
 # Stands in for unshare(1): drops its options and runs the command, so the offline build
@@ -331,7 +339,7 @@ class PreparePassTest(ReleaseCase):
                     for name in staged[1:]]
         self.assertEqual(sums, expected)
         exit_file = self.home / "ws" / "reviews" / PROJECT / f"r{self.runs}-passes.exit"
-        self.assertEqual(exit_file.read_text(encoding="utf-8"), "0\n")
+        self.assertEqual(first_line(exit_file), "0")
         for number, name in enumerate(release.STEPS, 1):
             self.assertIn(f"prepare {number}/7: {name}", result[1])
 
@@ -405,7 +413,7 @@ class PrepareHeavyTest(ReleaseCase):
                       "row build", result[1])
         self.assertRegex(result[1], r"took heavy slot 1 after [0-9]+ s")
         exit_file = self.home / "ws" / "reviews" / PROJECT / f"r{self.runs}-build.exit"
-        self.assertEqual(exit_file.read_text(encoding="utf-8"), "0\n")
+        self.assertEqual(first_line(exit_file), "0")
 
 
 class ReadRowsTest(TempTestCase):
@@ -1683,8 +1691,8 @@ class PrepareTwoImplementersTest(ReleaseCase):
         # account of the tests, and the recompute row of a third account keeps its copy.
         result = self.prepare()
         self.assertEqual(result[0], 0, result)
-        self.assertEqual(self.exit_file("passes").read_text(encoding="utf-8"), "0\n")
-        self.assertEqual(self.exit_file("second").read_text(encoding="utf-8"), "0\n")
+        self.assertEqual(first_line(self.exit_file("passes")), "0")
+        self.assertEqual(first_line(self.exit_file("second")), "0")
         copies = sorted(path.name for path in (self.srv / "checks" / PROJECT).iterdir())
         self.assertEqual(copies, ["recompute.exit"])
 
@@ -1734,8 +1742,7 @@ class PrepareSkipCheckTest(ReleaseCase):
         self.assertEqual(lines[-1], f"jig release: {PROJECT} {LINE}.0 is prepared: {head}, "
                                     f"with the row flaky skipped")
         reviews = self.home / "ws" / "reviews" / PROJECT
-        self.assertEqual((reviews / f"r{self.runs}-passes.exit").read_text(encoding="utf-8"),
-                         "0\n")
+        self.assertEqual(first_line(reviews / f"r{self.runs}-passes.exit"), "0")
         self.assertFalse((reviews / f"r{self.runs}-flaky.exit").exists())
         self.assertTrue((self.staging / "SHA256SUMS").exists())
 
@@ -1800,8 +1807,7 @@ class PrepareCoveredRowTest(ReleaseCase):
         self.assertIn(f"jig release: the row covered: covered by the clean-clone proof of "
                       f"{self.origin_head()}\n", out)
         self.assertFalse((self.reviews / f"r{self.runs}-covered.exit").exists())
-        self.assertEqual((self.reviews / f"r{self.runs}-fast.exit").read_text(encoding="utf-8"),
-                         "0\n")
+        self.assertEqual(first_line(self.reviews / f"r{self.runs}-fast.exit"), "0")
         self.assertTrue(self.fast.exists())
 
     def test_skip_check_of_the_covered_row_gives_the_line_of_a_skipped_row(self):
@@ -1872,8 +1878,7 @@ class PrepareProofTargetRowsTest(ReleaseCase):
             self.assertFalse((self.reviews / f"r{self.runs}-{name}.exit").exists())
         for name in ("flatpak-row", "version-row", "sway-row", "env-flatpak-row"):
             self.assertNotIn(f"the row {name}: covered", out)
-            self.assertEqual((self.reviews / f"r{self.runs}-{name}.exit")
-                             .read_text(encoding="utf-8"), "0\n")
+            self.assertEqual(first_line(self.reviews / f"r{self.runs}-{name}.exit"), "0")
         rows = [words[1:] for words in self.calls() if words[1:2] == ["-C"]]
         self.assertEqual(rows, [["-C", "../p", "flatpak"],
                                 ["-C", "../p", "package", "VERSION=1"],

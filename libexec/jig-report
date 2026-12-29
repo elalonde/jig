@@ -28,7 +28,10 @@ first line of impl/log/<X>-prompt.md on origin names the spec writer account
 (SPEC_ACCOUNT of the conf file, or specwriter when it has no such key). When only that
 prompt copy is missing, the refusal names <X>, so the report can be run again after
 "log: <X>". An exit file counts when its name is <ID>-<row>.exit for a row of checks.tsv and it
-was written during the current run. A checks: or context: value other than none is
+was written during the current run. Its first line is the exit code; the line of the
+product commit and the line "skipped" after it are accepted, and so is a file of the
+code alone, as older versions of jig run-check write it. A skipped run fills checks:
+as <row>=<code>, as a run does. A checks: or context: value other than none is
 the unit's and stays as written.
 
 The filled report is committed alone as "report: <ID>" in the orchestrator's clone and
@@ -61,7 +64,6 @@ import argparse
 import datetime
 import json
 import pathlib
-import re
 import subprocess
 import sys
 
@@ -73,6 +75,7 @@ WORKER_SCRIPT = ROOT / "libexec" / "jig-report-worker"
 sys.path.insert(0, str(ROOT / "lib"))
 
 import sibling_clones  # noqa: E402
+import jig_checks  # noqa: E402
 import jig_clone_lock  # noqa: E402
 import jig_context  # noqa: E402
 import jig_load  # noqa: E402
@@ -89,7 +92,6 @@ PLACEHOLDER = "none"
 CHECKS_LINE = 6
 TIMES_LINE = 8
 CONTEXT_SUFFIX = "  context: none"
-EXIT_TEXT = re.compile(r"([0-9]{1,3})\n?")
 # The checks.tsv row whose command names the product's vector directory.
 RECOMPUTE_ROW = "recompute"
 # jig start appends a line "<time> <ID> start ..." here for each run of a unit.
@@ -464,10 +466,11 @@ def checks_value(rows, files, unit, since):
         if entry is None or not isinstance(entry.get("mtime"), (int, float)) \
                 or entry["mtime"] < since:
             continue
-        match = EXIT_TEXT.fullmatch(str(entry.get("text")))
-        if not match or int(match[1]) > 255:
+        # A skipped run counts as a run: its code is that of the pass it stands on.
+        record = jig_checks.read_exit_text(str(entry.get("text")))
+        if record is None:
             refuse("checks", f"{entry['name']} does not hold one exit code")
-        pairs.append(f"{row}={int(match[1])}")
+        pairs.append(f"{row}={record.code}")
     return " ".join(pairs) or None
 
 

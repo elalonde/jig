@@ -32,6 +32,13 @@ group_runs tells them whether a live process of that group is left.
 
 jig's pre-commit hook keeps its own copy of parse_row and of the slot code, because it
 cannot import from jig's tree; tests/test_jig_checks.py runs the same rows on both.
+
+The exit file of a run, ~/ws/reviews/<project>/<ID>-<name>.exit, is read here for
+both of its readers, jig report and the skip of jig run-check. Its first line is the
+exit code. Its second line is the product commit that the run checked, as 40 hex
+digits, or "-" when the run stands for no commit. A third line "skipped" marks a run
+that was skipped because it had passed at that commit. A file of the code alone, as
+older versions wrote it, is read as a run with no commit.
 """
 
 import datetime
@@ -42,6 +49,7 @@ import pathlib
 import pwd
 import re
 import time
+from typing import NamedTuple, Optional
 
 HEAVY = "heavy"
 LIGHT = "light"
@@ -64,6 +72,35 @@ HOLDER_FIELDS = ("project", "unit", "row", "account", "start", "pid")
 # output of jig run-check can pass them on while it waits.
 WAITING = "every heavy slot is held"
 TOOK = "took heavy slot"
+# The second line of an exit file whose run stands for no product commit.
+NO_COMMIT = "-"
+SKIPPED = "skipped"
+EXIT_TEXT = re.compile(r"(?P<code>[0-9]{1,3})"
+                       rf"(?:\n(?:(?P<commit>[0-9a-f]{{40}}|{NO_COMMIT})\n"
+                       rf"(?P<skipped>{SKIPPED}\n)?)?)?")
+
+
+class ExitRecord(NamedTuple):
+    """What an exit file says: the code, the product commit or None, and a skip."""
+    code: int
+    commit: Optional[str]
+    skipped: bool
+
+
+def read_exit_text(text):
+    """Return the ExitRecord of an exit file's text, or None when it is not one."""
+    match = EXIT_TEXT.fullmatch(text)
+    if not match or int(match["code"]) > 255:
+        return None
+    commit = match["commit"]
+    return ExitRecord(int(match["code"]), None if commit in (None, NO_COMMIT) else commit,
+                      match["skipped"] is not None)
+
+
+def exit_text(code, commit=None, skipped=False):
+    """Return the text of an exit file for that code, product commit and skip."""
+    lines = [str(code), commit or NO_COMMIT] + ([SKIPPED] if skipped else [])
+    return "".join(f"{line}\n" for line in lines)
 
 
 class BadRow(Exception):

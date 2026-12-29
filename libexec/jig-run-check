@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run one named check of a project inside a unit, and record its exit code in a file.
 
-usage: jig run-check <project> <name> [<word> ...]
+usage: jig run-check <project> <name> [--skip-passed | <word> ...]
 
 The checks are the rows of checks.tsv at the root of the project's -dev clone, the REPO
 of the conf file: name, command, account, time cap in seconds, and an optional fifth
@@ -22,10 +22,30 @@ account is one of IMPL_ACCOUNT or SPEC_ACCOUNT of the conf file, whatever accoun
 row names.
 
 The output goes to ~/ws/reviews/<project>/<ID>-<name>.txt, with the wall time of
-the run as its last line, and the exit code alone to
-~/ws/reviews/<project>/<ID>-<name>.exit, which jig report reads. A run that passes its
-cap is killed with its process group and records 124. This exits with the recorded
-code; a refusal writes no exit file and exits 1, or 2 for a usage error.
+the run as its last line, and the exit code to ~/ws/reviews/<project>/<ID>-<name>.exit,
+which jig report reads. A run that passes its cap is killed with its process group and
+records 124. This exits with the recorded code; a refusal writes no exit file and exits
+1, or 2 for a usage error.
+
+The second line of the exit file is the product commit of the run: the commit, as 40
+hex digits, that HEAD of the product clone, the sibling <project> of the -dev clone,
+names at the start of the command, after the wait for a heavy slot. It is "-" when
+there is no product clone, when git cannot name the commit, when the clone has a
+change that git status --porcelain shows, or when words follow <name>, because a
+narrowed run is not the full check. lib/jig_checks.py reads the file for its readers.
+
+With --skip-passed, the only word allowed after <name>, the run is skipped when the
+row already passed at the commit that the product's origin heads now. That holds when
+the newest exit file of the row in this account, among
+~/ws/reviews/<project>/*-<name>.exit and read before the exit file of this ID is
+removed, has 0 and a commit; one git fetch origin <BRANCH> in the product clone works,
+with BRANCH of the conf file, and origin/<BRANCH> then names that commit; and HEAD of
+the product clone names it too, with no change. A skip takes no heavy slot and runs no
+command. It prints "skipped: passed at <commit>", writes the exit file with the three
+lines 0, the commit and "skipped", writes the output file with that line and
+"wall: 0s", writes the copy below as a run does, and exits 0. An exit file of a skip
+counts as a pass for the next skip, since its commit passed. When any of it does not
+hold, one line on stderr says why, and the row runs as with no option.
 
 A row of an account that IMPL_ACCOUNT does not name also leaves a copy of its exit file
 in <root>/checks/<project>/<name>.exit, where the implementer, who does not run that
@@ -82,9 +102,14 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 
 import jig_checks  # noqa: E402
 import record_ids  # noqa: E402
+import sibling_clones  # noqa: E402
 import jig_units  # noqa: E402
 
-USAGE = "usage: jig run-check <project> <name> [<word> ...]"
+USAGE = "usage: jig run-check <project> <name> [--skip-passed | <word> ...]"
+SKIP_PASSED = "--skip-passed"
+# A fetch of the product for a skip that has not ended in this time did not work, and
+# the row runs; a hung network must not hold the unit longer than the check would.
+FETCH_SECONDS = 120
 CHECK_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 ROLES = ("spec", "impl", "rev")
 SESSION_NAME = re.compile(
@@ -286,19 +311,92 @@ def add_wall_line(output, wall, waited=None, freezes=()):
         stream.write(f"wall: {round(wall)}s\n".encode())
 
 
-def write_exit(path, code):
+def write_exit(path, code, commit=None, skipped=False):
     """Write the exit file by a rename, so that a reader never sees half of it."""
     partial = path.with_name(path.name + ".partial")
-    partial.write_text(f"{code}\n", encoding="utf-8")
+    partial.write_text(jig_checks.exit_text(code, commit, skipped), encoding="utf-8")
     partial.replace(path)
 
 
-def head_commit(repo):
-    """Return the commit that HEAD of the clone names, or None when git cannot say."""
-    shown = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True,
-                           text=True, stdin=subprocess.DEVNULL, check=False)
+def head_commit(repo, ref="HEAD"):
+    """Return the commit that the ref of the clone names, or None when git cannot say."""
+    shown = subprocess.run(["git", "-C", repo, "rev-parse", "--verify", "-q",
+                            f"{ref}^{{commit}}"], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, check=False)
     commit = shown.stdout.strip()
     return commit if shown.returncode == 0 and FULL_COMMIT.fullmatch(commit) else None
+
+
+def clean_commit(product):
+    """Return the HEAD commit of the product clone when it has no change, else None.
+
+    A change that git status shows means the tree that runs is not that commit, so the
+    run cannot stand for it.
+    """
+    if product is None:
+        return None
+    commit = head_commit(product)
+    if commit is None:
+        return None
+    status = subprocess.run(["git", "-C", product, "status", "--porcelain"],
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                            check=False)
+    return commit if status.returncode == 0 and not status.stdout else None
+
+
+def last_run(reviews, name):
+    """Return the ExitRecord of the newest exit file of the row in this account, or None.
+
+    The newest is the one with the latest modification time, whatever unit wrote it.
+    """
+    newest, newest_time = None, None
+    try:
+        paths = list(reviews.glob(f"*-{name}.exit"))
+    except OSError:
+        return None
+    for path in paths:
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if not path.is_file() or path.is_symlink():
+            continue
+        if newest_time is None or info.st_mtime > newest_time:
+            newest, newest_time = path, info.st_mtime
+    if newest is None:
+        return None
+    try:
+        return jig_checks.read_exit_text(newest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def skip_problem(last, product, branch):
+    """Return why the run cannot be skipped, or None when the last pass still stands.
+
+    It stands when the last run passed at a commit, the product's origin heads that
+    commit after one fetch, and the product clone is at that commit with no change.
+    """
+    if last is None or last.code != 0 or last.commit is None:
+        return "the last run of the row did not pass at a product commit"
+    if product is None:
+        return "no product clone beside the -dev clone"
+    if not branch:
+        return "the conf file has no BRANCH"
+    try:
+        fetched = subprocess.run(["git", "-C", product, "fetch", "-q", "origin", branch],
+                                 capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                 env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+                                 timeout=FETCH_SECONDS, check=False)
+    except subprocess.TimeoutExpired:
+        return f"the fetch of origin {branch} in {product} did not end in {FETCH_SECONDS} s"
+    if fetched.returncode != 0:
+        return f"the fetch of origin {branch} in {product} failed"
+    if head_commit(product, f"refs/remotes/origin/{branch}") != last.commit:
+        return f"origin/{branch} of the product is not at {last.commit}"
+    if clean_commit(product) != last.commit:
+        return f"the product clone is not at {last.commit} with no change"
+    return None
 
 
 def write_copy(path, code, commit):
@@ -321,7 +419,7 @@ def write_copy(path, code, commit):
     return None
 
 
-def run_check(project, name, words):
+def run_check(project, name, words, skip_passed=False):
     unit = unit_id(project)
     conf = jig_units.read_conf(project)
     repo = conf["REPO"]
@@ -343,12 +441,27 @@ def run_check(project, name, words):
     reviews = pathlib.Path(os.path.expanduser(f"~/ws/reviews/{project}"))
     exit_file = reviews / f"{unit}-{name}.exit"
     output = reviews / f"{unit}-{name}.txt"
+    product = sibling_clones.other_clone(repo)
+    # The exit file of this ID can be the last run of the row, so it is read before it
+    # is removed.
+    last = last_run(reviews, name) if skip_passed else None
     try:
         reviews.mkdir(parents=True, exist_ok=True)
         # An exit file of an earlier run would stand for this one if this run died.
         exit_file.unlink(missing_ok=True)
     except OSError as error:
         jig_units.refuse("reviews", f"cannot prepare {reviews}: {error.strerror}")
+
+    copy = None
+    if account not in implementers:
+        root = pathlib.Path(os.environ.get("JIG_SRV") or SRV_ROOT)
+        copy = root / "checks" / project / f"{name}.exit"
+
+    if skip_passed:
+        problem = skip_problem(last, product, conf.get("BRANCH"))
+        if problem is None:
+            return skip(name, last.commit, exit_file, output, copy, repo)
+        say(f"runs {name}: {problem}")
 
     for signum in STOP_SIGNALS:
         signal.signal(signum, on_signal)
@@ -362,23 +475,18 @@ def run_check(project, name, words):
             # A heavy row inside the command runs at once: this run holds its slot.
             env = dict(os.environ, **{jig_checks.HELD: str(slot.number)})
 
-    copy, commit = None, None
-    if account not in implementers:
-        root = pathlib.Path(os.environ.get("JIG_SRV") or SRV_ROOT)
-        copy = root / "checks" / project / f"{name}.exit"
+    commit = None
+    if copy is not None:
         commit = head_commit(repo)
-        # A copy of an earlier run would stand for this one if this run died. When it
-        # cannot be removed, the write after the run fails the same way and says why.
-        try:
-            copy.unlink(missing_ok=True)
-        except OSError:
-            pass
+        remove_copy(copy)
+    # Read after the wait for a slot, so that it names the tree the command runs on.
+    checked = None if words else clean_commit(product)
 
     code, wall, freezes = run(command, repo, output, cap, env)
     if slot is not None:
         slot.release()
     add_wall_line(output, wall, waited, freezes)
-    write_exit(exit_file, code)
+    write_exit(exit_file, code, checked)
     print(f"jig run-check: {name} exited {code} in {round(wall)}s; output in {output}")
     if copy is None:
         return code
@@ -390,6 +498,37 @@ def run_check(project, name, words):
     return code
 
 
+def remove_copy(copy):
+    """Remove the copy of an earlier run, which would stand for this one if this run died.
+
+    When it cannot be removed, the write after the run fails the same way and says why.
+    """
+    try:
+        copy.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def skip(name, commit, exit_file, output, copy, repo):
+    """Record a skip of the row, which passed at commit, as a pass at that commit.
+
+    The copy for another account's reader is written as for a run, so that jig report
+    and the reader of the copy find the row as they would after a run.
+    """
+    line = f"skipped: passed at {commit}"
+    output.write_text(f"{line}\nwall: 0s\n", encoding="utf-8")
+    write_exit(exit_file, 0, commit, skipped=True)
+    print(line)
+    if copy is None:
+        return 0
+    remove_copy(copy)
+    problem = write_copy(copy, 0, head_commit(repo))
+    if problem:
+        print(f"jig run-check: {problem}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def say(text):
     print(f"jig run-check: {text}", file=sys.stderr, flush=True)
 
@@ -399,8 +538,13 @@ def main(argv):
             or not CHECK_NAME.fullmatch(argv[1]):
         print(USAGE, file=sys.stderr)
         return 2
+    words = argv[2:]
+    skip_passed = words[:1] == [SKIP_PASSED]
+    if skip_passed and len(words) > 1:
+        print(USAGE, file=sys.stderr)
+        return 2
     try:
-        return run_check(argv[0], argv[1], argv[2:])
+        return run_check(argv[0], argv[1], [] if skip_passed else words, skip_passed)
     except jig_units.Refused as error:
         print(f"jig run-check: {error}", file=sys.stderr)
         return 1

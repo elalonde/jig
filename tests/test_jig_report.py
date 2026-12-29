@@ -227,6 +227,30 @@ class ReportFillTest(ReportCase):
         self.assert_refused_unchanged(self.report(), "checks", before)
 
 
+class ReportSkipTest(ReportCase):
+    def test_report_fills_checks_from_a_skip_and_from_an_exit_file_of_one_line(self):
+        # One row was skipped at a commit it had passed, so its exit file has three lines;
+        # another has the code alone, as an older jig run-check wrote it. Both count.
+        self.begin()
+        commit = "0123456789abcdef0123456789abcdef01234567"
+        (self.reviews / "demo-make-check.exit").write_text(f"0\n{commit}\nskipped\n",
+                                                           encoding="utf-8")
+        self.exit_file("demo-ci-green.exit", 0)
+        self.push_report()
+        result = self.report()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.header(6), "checks: make-check=0 ci-green=0")
+
+    def test_report_refuses_an_exit_file_whose_second_line_is_no_commit(self):
+        self.begin()
+        (self.reviews / "demo-make-check.exit").write_text("0\nnot a commit\n",
+                                                           encoding="utf-8")
+        before = self.push_report()
+        result = self.report()
+        self.assert_refused_unchanged(result, "checks", before)
+        self.assertIn("demo-make-check.exit", result.stderr)
+
+
 class ReportCommitsTest(ReportCase):
     def test_report_knows_a_product_hash_and_a_dev_hash(self):
         self.begin()

@@ -363,7 +363,11 @@ class RunCheckCase(TempTestCase):
                 pathlib.Path(f"{out}.err").read_text(encoding="utf-8"))
 
     def recorded(self, name, unit="demo"):
-        return (self.reviews / f"{unit}-{name}.exit").read_text(encoding="utf-8")
+        """Return the first line of the exit file, the exit code, with its newline."""
+        return self.exit_lines(name, unit)[0] + "\n"
+
+    def exit_lines(self, name, unit="demo"):
+        return (self.reviews / f"{unit}-{name}.exit").read_text(encoding="utf-8").splitlines()
 
     def output(self, name, unit="demo"):
         return (self.reviews / f"{unit}-{name}.txt").read_text(encoding="utf-8")
@@ -379,10 +383,11 @@ class RunCheckCase(TempTestCase):
 
 class RunCheckResultTest(RunCheckCase):
     def test_a_passing_check_records_zero_and_its_output(self):
-        # The row's command succeeds: the exit file holds 0 alone, the output file its text.
+        # The row's command succeeds: the exit file holds 0 and, with no product clone
+        # beside the -dev root, "-" for the product commit; the output file its text.
         result = self.in_session("jig-impl-demo", "jig", "passes")
         self.assertEqual(result[0], 0, result)
-        self.assertEqual(self.recorded("passes"), "0\n")
+        self.assertEqual(self.exit_lines("passes"), ["0", "-"])
         self.assertEqual(self.output("passes").splitlines()[0], "hello from the check")
 
     def test_a_failing_check_records_its_code_and_exits_with_it(self):
@@ -946,3 +951,144 @@ class RunCheckSlotsTest(RunCheckHeavyCase):
                 self.assertIn(f"the row {name} of", result[2])
                 self.assertIn("heavy or light", result[2])
                 self.assertFalse((self.dev / "ran.txt").exists())
+
+
+# A heavy row that leaves a marker file in the root of the -dev clone, so a test can
+# tell a run from a skip.
+MARKED = ("marked", "touch marker.txt; echo marked", ACCOUNT, "60", "heavy")
+
+
+class RunCheckSkipTest(RunCheckHeavyCase):
+    """A product clone beside the -dev root, at the head of its own fixture origin."""
+
+    def setUp(self):
+        super().setUp()
+        with open(self.dev / "checks.tsv", "a", encoding="utf-8") as stream:
+            stream.write("\t".join(MARKED) + "\n")
+        self.origin = self.tmp / "jig.git"
+        self.git(self.tmp, "init", "-q", "--bare", "-b", "master", str(self.origin))
+        self.seed = self.git_init(self.tmp / "seed")
+        self.git(self.seed, "remote", "add", "origin", str(self.origin))
+        (self.seed / "tool.py").write_text("print('a tool')\n", encoding="utf-8")
+        self.git_commit_all(self.seed)
+        self.git(self.seed, "push", "-q", "origin", "master")
+        self.product = self.tmp / "jig"
+        self.git(self.tmp, "clone", "-q", "-b", "master", str(self.origin), str(self.product))
+        self.head = self.git(self.product, "rev-parse", "HEAD")
+        self.marker = self.dev / "marker.txt"
+
+    def git(self, where, *args):
+        result = run(["git", "-C", where, *args], env=self.env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def passed(self, unit="demo"):
+        """Run the marked row once, so that it passes at the product's head; clear the marker."""
+        result = self.in_session(f"jig-impl-{unit}", "jig", "marked")
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(self.exit_lines("marked", unit), ["0", self.head])
+        self.marker.unlink()
+
+    def skip(self, unit="ab12"):
+        return self.in_session(f"jig-impl-{unit}", "jig", "marked", "--skip-passed")
+
+    def assert_ran(self, result, unit="ab12"):
+        """The row ran: its command left the marker, and stderr says why it was not skipped."""
+        self.assertEqual(result[0], 0, result)
+        self.assertTrue(self.marker.exists(), result)
+        self.assertNotIn("skipped", result[1])
+        self.assertIn("jig run-check: runs marked: ", result[2])
+        self.assertEqual(len(self.exit_lines("marked", unit)), 2)
+
+    def test_a_run_records_the_product_commit_or_a_dash_for_a_change_or_words(self):
+        # A run on the clean clone records its HEAD; a run with an untracked file in the
+        # clone, and a run narrowed by words, each record "-", since neither checked
+        # that commit as it stands.
+        self.assertEqual(self.in_session("jig-impl-demo", "jig", "passes")[0], 0)
+        self.assertEqual(self.exit_lines("passes"), ["0", self.head])
+        self.assertRegex(self.head, r"^[0-9a-f]{40}$")
+        (self.product / "scratch.txt").write_text("not committed\n", encoding="utf-8")
+        self.assertEqual(self.in_session("jig-impl-demo", "jig", "passes")[0], 0)
+        self.assertEqual(self.exit_lines("passes"), ["0", "-"])
+        (self.product / "scratch.txt").unlink()
+        self.assertEqual(self.in_session("jig-impl-demo", "jig", "words", "one")[0], 0)
+        self.assertEqual(self.exit_lines("words"), ["0", "-"])
+
+    def test_a_pass_at_the_origin_head_is_skipped_with_no_slot_and_no_command(self):
+        # The row passed at the head that origin still has. With the only heavy slot
+        # held elsewhere, the skip neither waits nor runs the command; it prints its line,
+        # exits 0 and writes the three lines. A second skip stands on the first.
+        self.passed()
+        self.hold()
+        for unit in ("ab12", "cd34"):
+            with self.subTest(unit=unit):
+                result = self.skip(unit)
+                self.assertEqual(result, (0, f"skipped: passed at {self.head}\n", ""))
+                self.assertFalse(self.marker.exists())
+                self.assertEqual(self.exit_lines("marked", unit), ["0", self.head, "skipped"])
+                self.assertEqual(self.output("marked", unit),
+                                 f"skipped: passed at {self.head}\nwall: 0s\n")
+
+    def test_a_skip_of_the_same_id_reads_its_own_exit_file_first(self):
+        # The pass of this very ID is the last run; it is read before the run removes it.
+        self.passed(unit="ab12")
+        result = self.skip("ab12")
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(self.exit_lines("marked", "ab12"), ["0", self.head, "skipped"])
+
+    def test_a_new_commit_on_origin_makes_the_row_run(self):
+        self.passed()
+        (self.seed / "tool.py").write_text("print('a new tool')\n", encoding="utf-8")
+        self.git_commit_all(self.seed)
+        self.git(self.seed, "push", "-q", "origin", "master")
+        self.assert_ran(self.skip())
+
+    def test_a_last_run_that_failed_or_named_no_commit_makes_the_row_run(self):
+        # A newer exit file of another ID is the last run of the row: one that exited 1
+        # at the head, and one that passed with "-".
+        self.passed()
+        newer = time.time() + 5
+        for text in (f"1\n{self.head}\n", "0\n-\n"):
+            with self.subTest(text=text):
+                fixture = self.reviews / "zz99-marked.exit"
+                fixture.write_text(text, encoding="utf-8")
+                os.utime(fixture, (newer, newer))
+                self.assert_ran(self.skip())
+                self.marker.unlink()
+
+    def test_a_change_in_the_product_clone_makes_the_row_run(self):
+        self.passed()
+        (self.product / "tool.py").write_text("print('changed')\n", encoding="utf-8")
+        result = self.skip()
+        self.assert_ran(result)
+        self.assertEqual(self.exit_lines("marked", "ab12"), ["0", "-"])
+
+    def test_a_fetch_that_fails_makes_the_row_run(self):
+        self.passed()
+        self.git(self.product, "remote", "set-url", "origin", str(self.tmp / "gone.git"))
+        result = self.skip()
+        self.assert_ran(result)
+        self.assertIn("the fetch of origin master", result[2])
+
+    def test_skip_passed_with_a_word_after_it_is_a_usage_error(self):
+        self.passed()
+        result = self.in_session("jig-impl-ab12", "jig", "marked", "--skip-passed", "one")
+        self.assertEqual(result[0], 2, result)
+        self.assertIn("--skip-passed", result[2])
+        self.assertFalse(self.marker.exists())
+        self.assertFalse((self.reviews / "ab12-marked.exit").exists())
+
+    def test_a_skip_of_a_row_of_another_account_writes_the_copy_as_a_run(self):
+        # The conf names another implementer, so the row is of another account: the skip
+        # leaves the copy for the release reader, with 0 and the head of the -dev clone.
+        self.passed()
+        self.write_conf("someone-else")
+        self.git_init(self.dev)
+        self.git_commit_all(self.dev)
+        dev_head = self.git(self.dev, "rev-parse", "HEAD")
+        copy = self.srv / "checks" / "jig" / "marked.exit"
+        copy.parent.mkdir(parents=True)
+        copy.write_text(f"1\n{dev_head}\n", encoding="utf-8")
+        result = self.skip()
+        self.assertEqual(result[0], 0, result)
+        self.assertEqual(copy.read_text(encoding="utf-8"), f"0\n{dev_head}\n")

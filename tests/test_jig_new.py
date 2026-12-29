@@ -2004,6 +2004,16 @@ class PromptTemplateTest(unittest.TestCase):
     def setUp(self):
         self.text = (ROOT / "templates" / "prompt.md").read_text(encoding="utf-8")
 
+    def test_premise_check_runs_a_full_product_check_with_skip_passed(self):
+        # A unit whose premise repeats a full check that passed at the same commit wastes
+        # the time of that check; the premise rules say to run it with the skip option,
+        # and a check after a product commit of the unit with none.
+        premise = prompt_section(self.text, "PREMISE CHECK", "REQUIREMENTS")
+        self.assertIn("A full product check here runs jig run-check <project> <name> "
+                      "--skip-passed, so that a unit after a pass at the same commit skips "
+                      "it; a check of a later step, after a product commit of the unit, "
+                      "runs with no option.", premise)
+
     def test_session_economy_says_to_edit_files_with_the_edit_tool(self):
         # A long shell command that writes files can bring up a safety dialog, and a
         # dialog stops an unattended session; every prompt says so in its economy rules.
