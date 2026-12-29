@@ -25,7 +25,7 @@ from unittest import mock
 
 from tests.support import BUSY_DELAY, TempTestCase, run, wait_for
 from tests.test_jig_orch import (BATCH_DOUBLE, ORCH, PROJECT, SESSION, OrchTestCase,
-                                 load_orch)
+                                 ReportTestCase, load_orch)
 from tests.units_support import DIALOG_SCREEN
 
 orch = load_orch()
@@ -366,13 +366,15 @@ class TestIdle(TempTestCase):
         self.idle = orch.Idle(PROJECT, 15 * 60, at(0))
         self.waiting = self.tmp / "waiting"
         self.minute = 0
+        # When the loop last appended a report line, as the loop passes it to each poll.
+        self.report = None
 
     def polls(self, state, minutes=1):
         """Run the given minutes of polls in one state, the first at the current
         minute; return the events they sent."""
         lines = []
         for _ in range(minutes):
-            line = self.idle.step(state, self.waiting, at(self.minute))
+            line = self.idle.step(state, self.waiting, at(self.minute), self.report)
             self.minute += 1
             if line:
                 lines.append(line)
@@ -445,6 +447,33 @@ class TestIdle(TempTestCase):
         self.assertEqual(self.polls("idle"), [self.event("10:02")])
         self.assertEqual(self.polls("idle", 5), [])
 
+    def test_a_report_after_the_waiting_file_starts_the_stall_time_again(self):
+        # The waiting file of 10:00:30, after the start of the loop, holds a wait: no
+        # event in two stall times. The loop's report line of 10:30:30 ends that wait,
+        # and the event comes one stall time after the report, at the poll of 10:46,
+        # and not before. A loop started again at 10:50 with the same file and no report
+        # yet sends the event one stall time after its start: the file is older than
+        # that start, so it holds no wait, as before reports ended waits.
+        self.touch(at(0) + datetime.timedelta(seconds=30))
+        self.assertEqual(self.polls("idle", 31), [])
+        self.report = at(30) + datetime.timedelta(seconds=30)
+        self.assertEqual(self.polls("idle", 15), [])
+        self.assertEqual(self.polls("idle"), [self.event("10:00")])
+        self.assertEqual(self.polls("idle", 30), [])
+        self.idle, self.report, self.minute = orch.Idle(PROJECT, 15 * 60, at(50)), None, 50
+        self.assertEqual(self.polls("idle", 15), [])
+        self.assertEqual(self.polls("idle"), [self.event("10:50")])
+
+    def test_a_waiting_file_written_after_the_report_holds_a_wait_again(self):
+        # The report of 10:30:30 ended the wait of the first file; the orchestrator
+        # then writes a new reason at 10:35:30, which holds the event back again.
+        self.touch(at(0) + datetime.timedelta(seconds=30))
+        self.assertEqual(self.polls("idle", 31), [])
+        self.report = at(30) + datetime.timedelta(seconds=30)
+        self.assertEqual(self.polls("idle", 5), [])
+        self.touch(at(35) + datetime.timedelta(seconds=30))
+        self.assertEqual(self.polls("idle", 40), [])
+
     def test_last_end_of_a_unit_on_another_day_names_the_date(self):
         self.minute = 24 * 60
         self.assertEqual(self.polls("idle", 16), [self.event("2026-03-02 10:00")])
@@ -476,6 +505,8 @@ class TestAccountIdle(TempTestCase):
         self.minute = minute
         self.idle = orch.Idle(PROJECT, 15 * 60, at(minute))
         self.accounts = orch.AccountIdle(PROJECT, 15 * 60, at(minute))
+        # When the loop last appended a report line: a new loop has none.
+        self.report = None
 
     def polls(self, minutes=1):
         """Run the given minutes of polls, the first at the current minute; return the
@@ -485,8 +516,9 @@ class TestAccountIdle(TempTestCase):
             now = at(self.minute)
             busy = orch.busy_accounts(self.conf, PROJECT, now)
             lines += self.accounts.step(orch.jig_units.accounts(self.conf), busy,
-                                        self.waiting, now)
-            event = self.idle.step("unit" if busy else "idle", self.waiting, now)
+                                        self.waiting, now, self.report)
+            event = self.idle.step("unit" if busy else "idle", self.waiting, now,
+                                   self.report)
             if event:
                 lines.append(event)
             self.minute += 1
@@ -552,6 +584,30 @@ class TestAccountIdle(TempTestCase):
                 self.touch(moment)
                 self.assertEqual(self.polls(15), [])
                 self.assertEqual(self.polls(40), lines)
+                self.unlock("b")
+
+    def test_a_report_after_the_waiting_file_ends_its_wait_for_the_line_of_an_account(self):
+        # b runs a unit from 10:00, a has none, and a waiting file of 10:00:30 holds a
+        # wait: no line of a in two stall times. The loop's report line of 10:30:30 ends
+        # that wait. The line of a waits until every poll of the stall time came after
+        # the report, so it comes at 10:46, the first poll after 10:45:30, and names the
+        # start of the loop. A waiting file written again at 10:35:30, after the report,
+        # holds the line back again.
+        for rewritten in (False, True):
+            with self.subTest(rewritten=rewritten):
+                self.start_loop(0)
+                self.lock("b")
+                self.touch(at(0) + datetime.timedelta(seconds=30))
+                self.assertEqual(self.polls(31), [])
+                self.report = at(30) + datetime.timedelta(seconds=30)
+                if rewritten:
+                    self.assertEqual(self.polls(5), [])
+                    self.touch(at(35) + datetime.timedelta(seconds=30))
+                    self.assertEqual(self.polls(40), [])
+                else:
+                    self.assertEqual(self.polls(15), [])
+                    self.assertEqual(self.polls(), [self.line("a", "10:00")])
+                    self.assertEqual(self.polls(30), [])
                 self.unlock("b")
 
     def test_with_no_unit_in_any_account_only_the_idle_event_of_the_project_comes(self):
@@ -1069,6 +1125,35 @@ class TestLoopAccountIdle(LoopWaitsCase):
         self.assertRegex(idle[0], rf"^idle: a: no unit since \d\d:\d\d; start the next "
                                   rf"step, or write why you wait in "
                                   rf"~/ws/reviews/{PROJECT}/orch/waiting$")
+
+
+class TestLoopReportAfterWaiting(LoopWaitsCase, ReportTestCase):
+    """A running loop with the polls of LoopWaitsCase and a fixture origin, whose report
+    commits the loop turns into report lines."""
+
+    def test_a_report_line_after_the_waiting_file_gives_the_line_of_an_account(self):
+        # The worker accounts are a and b, and b runs a unit. The orchestrator writes the
+        # waiting file once the loop has polled, so the file is newer than the start of
+        # the loop: no line of a in two stall times. Then the report of u1 reaches
+        # origin, and the loop appends its report line. The line of a comes after that,
+        # and not before one stall time after the push.
+        accounts_a_and_b(self)
+        self.start()
+        self.until(lambda: self.activity_file() and self.activity_file()[0] == "unit",
+                   what="the first poll")
+        (self.reviews / "orch" / "waiting").write_text(
+            f"{orch.now_text()} waits on Eric: a yes\n", encoding="utf-8")
+        time.sleep(2 * float(self.stall))
+        self.assertEqual([line for line in self.events() if line.startswith("idle: ")], [])
+        pushed = time.monotonic()
+        self.push_log("u1", "OK")
+        self.until(lambda: any(line.startswith("idle: a: ") for line in self.events()),
+                   what="the line of a")
+        waited = time.monotonic() - pushed
+        self.assertGreaterEqual(waited, float(self.stall))
+        events = self.events()
+        self.assertLess(events.index("report: u1 OK"),
+                        [line.startswith("idle: a: ") for line in events].index(True))
 
 
 FIXTURE = [sys.executable, "-c",
