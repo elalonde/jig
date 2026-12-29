@@ -123,6 +123,7 @@ class ReadbackRefusalTest(ReadbackCase):
         self.assertEqual(result.stderr, TERMINAL_LINE + "\n")
         self.assertEqual(self.files(), [])
 
+    @unittest.skipIf(os.geteuid() == 0, "root writes in a directory of any mode")
     def test_an_out_folder_that_cannot_be_written_is_refused_with_its_path(self):
         self.out().mkdir(parents=True)
         self.out().chmod(0o555)
@@ -130,6 +131,14 @@ class ReadbackRefusalTest(ReadbackCase):
         result = self.readback("p1", "b1", stdin="step 1: exit 0\n")
         self.assert_refused(result, str(self.out()))
         self.assertEqual(self.files(), [])
+
+    def test_a_dot_name_that_cannot_be_written_is_refused_with_its_path(self):
+        # A directory in the place of the dot name stops the write for any account, root
+        # too; the refusal names the path, and no readback appears.
+        (self.out() / ".b1.txt").mkdir(parents=True)
+        result = self.readback("p1", "b1", stdin="step 1: exit 0\n")
+        self.assert_refused(result, str(self.out() / ".b1.txt"))
+        self.assertFalse((self.out() / "b1.txt").exists())
 
     def test_a_wrong_count_of_arguments_is_a_usage_error(self):
         for args in (("p1",), ("p1", "b1", "extra")):
