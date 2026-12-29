@@ -3386,12 +3386,18 @@ class HeldReports:
     jig batch starts a STOPPED row again; and a STOPPED report of an earlier start of a
     unit that the watcher waits on (EarlierStarts). The rows are read at most once per
     look at the event file, and only when such a line is there.
+
+    An OK report of a unit given on the command line is never held, even when that unit
+    is a row of a running batch: the session named the unit because it waits for it, and
+    a held report would leave it asleep while the unit's account has nothing to do. A
+    sent ctx line of such a unit is still held, as it needs no step.
     """
 
-    def __init__(self, project, earlier=None):
+    def __init__(self, project, earlier=None, given=()):
         self.project = project
         self.rows = None
         self.earlier = earlier
+        self.given = set(given)
 
     def row(self, unit):
         if self.rows is None:
@@ -3408,7 +3414,7 @@ class HeldReports:
         unit = found.group(1).decode("utf-8", "replace")
         status = jig_unit_log.status_word(found.group(2).decode("utf-8", "replace"))
         if status == jig_unit_log.OK:
-            return self.row(unit)
+            return unit not in self.given and self.row(unit)
         if status == jig_unit_log.STOPPED and self.earlier is not None and \
                 self.earlier.tests(unit):
             return self.row(unit) and self.earlier.holds(number, unit)
@@ -3425,8 +3431,9 @@ def next_events(project, path, mark_path, out, units, poll=FOLLOW_SECONDS):
     printed again by the next run, and a mark written with no line printed would lose
     it.
 
-    An OK report or a sent ctx line of a row of a running batch is held, and so is a
-    STOPPED report of an earlier start of a unit given: the run goes on, and the mark
+    An OK report or a sent ctx line of a row of a running batch is held, other than the
+    OK report of a unit given, and so is a STOPPED report of an earlier start of a unit
+    given: the run goes on, and the mark
     stays before that line. The held lines come out with the next line that is not
     held, or when the batch of one of them no longer runs. A run that ends while it
     holds lines leaves them after the mark, so the next run holds them again.
@@ -3499,7 +3506,7 @@ def next_events(project, path, mark_path, out, units, poll=FOLLOW_SECONDS):
                             if line.strip() != HOURLY_LINE]
                 shown = [line for _, line in numbered]
                 holding = []
-                reports = HeldReports(project, earlier)
+                reports = HeldReports(project, earlier, [unit for unit, _ in units])
                 if shown and all(reports.holds(line, number) for number, line in numbered):
                     # Only clock ticks before the first held line may go behind the mark.
                     first = numbered[0][0]

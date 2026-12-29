@@ -2740,6 +2740,51 @@ class TestNextEvent(TempTestCase):
                 self.assertEqual(self.finished(watcher), ["report: u1 OK", idle])
                 self.assertEqual(self.mark.read_text(encoding="utf-8"), f"{before + 1}\n")
 
+    def test_the_ok_report_of_a_unit_given_ends_the_watcher_although_it_is_a_row(self):
+        # u2 is a row of the running batch, and its wait ends at the report, as jig wait
+        # does: the OK report of u2 still ends the watcher at once, with the mark after
+        # it, because the session named u2 to be woken by it. With two units given, the
+        # OK report of u3, a row with no start yet, ends it as well, also with a note.
+        self.run_batch("u1", "u2", "u3")
+        self.lock("u2")
+        (self.home / "wait-exit-u2").write_text("0\n", encoding="utf-8")
+        self.append("start s1")
+        watcher = self.start("u2")
+        self.child_gone(self.child_pid("u2"))
+        self.assert_still_waiting(watcher)
+        self.append("report: u2 OK")
+        self.assertEqual(self.finished(watcher), ["report: u2 OK"])
+        self.assertEqual(self.mark.read_text(encoding="utf-8"), "2\n")
+        watcher = self.start("u2:40", "u3")
+        self.append("report: u3 OK: one test skipped")
+        self.assertEqual(self.finished(watcher), ["report: u3 OK: one test skipped"])
+        self.assertEqual(self.mark.read_text(encoding="utf-8"), "3\n")
+
+    def test_a_unit_given_leaves_other_ok_reports_and_its_ctx_line_held(self):
+        # With u2 given, the OK report of u1 and a sent ctx line of u2 need no step and
+        # stay held; the OK report of u2 then ends the watcher with both before it, in
+        # the order of the file. With no unit given, the OK report of u2 is held as the
+        # report of any row, and comes out with the next line that is not held.
+        soft = "ctx: u2 400000 tokens, at or above 400000: soft line sent"
+        self.run_batch("u1", "u2", "u3")
+        self.lock("u2")
+        self.append("start s1")
+        watcher = self.start("u2")
+        self.child_pid("u2")
+        self.append("hourly update", "report: u1 OK")
+        self.mark_is("2\n")
+        self.assert_still_waiting(watcher)
+        self.append(soft)
+        self.assert_still_waiting(watcher)
+        self.append("report: u2 OK")
+        self.assertEqual(self.finished(watcher), ["report: u1 OK", soft, "report: u2 OK"])
+        self.assertEqual(self.mark.read_text(encoding="utf-8"), "5\n")
+        watcher = self.start()
+        self.append("report: u2 OK")
+        self.assert_still_waiting(watcher)
+        self.append("inbox: one")
+        self.assertEqual(self.finished(watcher), ["report: u2 OK", "inbox: one"])
+
 
 class TestWatcherOfAnEndedSession(OrchTestCase):
     def test_watcher_ends_when_the_session_that_started_it_ends(self):
