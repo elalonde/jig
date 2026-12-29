@@ -1249,8 +1249,10 @@ class TestLoopReportAfterWaiting(LoopWaitsCase, ReportTestCase):
         # The worker accounts are a and b, and b runs a unit. The orchestrator writes the
         # waiting file once the loop has polled, so the file is newer than the start of
         # the loop: no line of a in two stall times. Then the report of u1 reaches
-        # origin, and the loop appends its report line. The line of a comes after that,
-        # and not before one stall time after the push.
+        # origin, and the loop appends its report line. The line of a comes one stall
+        # time after that line and not before, by the times of the loop's own log, which
+        # count whole seconds: a time from the push would also count the fetch and the
+        # poll that follow it, and could pass a loop that gives the line at once.
         accounts_a_and_b(self)
         self.start()
         self.until(lambda: self.activity_file() and self.activity_file()[0] == "unit",
@@ -1259,12 +1261,17 @@ class TestLoopReportAfterWaiting(LoopWaitsCase, ReportTestCase):
             f"{orch.now_text()} waits on Eric: a yes\n", encoding="utf-8")
         time.sleep(2 * float(self.stall))
         self.assertEqual([line for line in self.events() if line.startswith("idle: ")], [])
-        pushed = time.monotonic()
         self.push_log("u1", "OK")
         self.until(lambda: any(line.startswith("idle: a: ") for line in self.events()),
                    what="the line of a")
-        waited = time.monotonic() - pushed
-        self.assertGreaterEqual(waited, float(self.stall))
+
+        def logged(start):
+            [moment] = [line.split(" ", 1)[0] for line in self.log().splitlines()
+                        if line.split(" ", 1)[1:] and line.split(" ", 1)[1].startswith(start)]
+            return datetime.datetime.fromisoformat(moment)
+
+        waited = logged("queued: idle: a: ") - logged("appended: report: u1 OK")
+        self.assertGreaterEqual(waited.total_seconds(), float(self.stall) - 1)
         events = self.events()
         self.assertLess(events.index("report: u1 OK"),
                         [line.startswith("idle: a: ") for line in events].index(True))
