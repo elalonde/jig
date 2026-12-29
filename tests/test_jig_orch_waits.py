@@ -610,6 +610,38 @@ class TestAccountIdle(TempTestCase):
                     self.assertEqual(self.polls(30), [])
                 self.unlock("b")
 
+    def test_an_account_named_while_the_loop_runs_gets_its_line_from_its_first_poll(self):
+        # b runs a unit from 10:00; the conf file names c as a second implementer from
+        # the poll of 10:05. a gets its line at 10:15, with the start of the loop; c gets
+        # its line one stall time after 10:05, and not before, naming 10:05. A unit of c
+        # from 10:21 to 10:22 ends its period, and the next line of c names 10:22.
+        self.lock("b")
+        self.assertEqual(self.polls(5), [])
+        self.conf = {**self.conf, "IMPL_ACCOUNT": "b c"}
+        self.assertEqual(self.polls(10), [])
+        self.assertEqual(self.polls(), [self.line("a", "10:00")])
+        self.assertEqual(self.polls(4), [])
+        self.assertEqual(self.polls(), [self.line("c", "10:05")])
+        self.lock("c")
+        self.assertEqual(self.polls(2), [])
+        self.unlock("c")
+        self.assertEqual(self.polls(15), [])
+        self.assertEqual(self.polls(), [self.line("c", "10:22")])
+
+    def test_an_account_no_key_names_gets_no_line_and_named_again_starts_new(self):
+        # b runs a unit, and the conf file drops a at 10:05, before its line: no line of
+        # a in an hour. Named again at 11:05, a is a new account: its line comes one
+        # stall time later and names 11:05, not the start of the loop. A waiting file of
+        # 10:30, older than that poll, holds no wait for it.
+        self.lock("b")
+        self.assertEqual(self.polls(5), [])
+        self.conf = {"ORCH_ACCOUNT": "o", "IMPL_ACCOUNT": "b"}
+        self.touch(at(30))
+        self.assertEqual(self.polls(60), [])
+        self.conf = {**self.conf, "SPEC_ACCOUNT": "a"}
+        self.assertEqual(self.polls(15), [])
+        self.assertEqual(self.polls(), [self.line("a", "11:05")])
+
     def test_with_no_unit_in_any_account_only_the_idle_event_of_the_project_comes(self):
         self.assertEqual(self.polls(60), [
             f"idle: no unit since 10:00; start the next step, or write why you wait "
@@ -701,6 +733,65 @@ class TestAccountIdleInTheLoop(OrchTestCase):
         self.assertEqual([line for line, _ in loop.queue], [
             f"idle: a: no unit since {orch.clock(started, started)}; start the next "
             f"step, or write why you wait in ~/ws/reviews/{PROJECT}/orch/waiting"])
+
+    def conf_lines(self):
+        return [line.split(" ", 1)[1] for line in self.log().splitlines()
+                if line.split(" ", 1)[1:] and line.split(" ", 1)[1].startswith("conf: ")]
+
+    def test_a_conf_file_that_cannot_be_read_keeps_the_accounts_of_the_last_read(self):
+        # a runs a unit at the first poll and b at every poll. Then the conf file
+        # cannot be read, by its mode or as text with no REPO, and a's unit ends: with
+        # a stall time of 0, the next poll still queues the line of a, as the accounts
+        # of the first poll stay. Three polls of failed reads log one line, and the
+        # first poll that reads the file again logs one line "conf: read again".
+        conf = self.home / ".config" / "jig" / f"{PROJECT}.conf"
+        accounts_a_and_b(self)
+        good = conf.read_text(encoding="utf-8")
+        cases = [("no REPO", lambda: conf.write_text(
+            re.sub(r"(?m)^REPO=.*\n", "", good), encoding="utf-8"),
+            "sets no REPO")]
+        if os.geteuid() != 0:
+            # root reads a file of any mode
+            cases.append(("mode 0", lambda: conf.chmod(0), "Permission denied"))
+        (self.reviews / "orch").mkdir()
+        lock_a = self.tmp / "lock" / f"{PROJECT}-a"
+        for case, spoil, reason in cases:
+            with self.subTest(case=case):
+                (self.reviews / "orch" / "supervisor.log").unlink(missing_ok=True)
+                lock_a.write_text(f"session={PROJECT}-impl-u2\nstart={orch.now_text()}\n",
+                                  encoding="utf-8")
+                with mock.patch.dict(os.environ, self.base_env(), clear=True):
+                    loop = orch.Orch(PROJECT)
+                    loop.queue, loop.read_state = [], "idle"
+                    loop.activity_poll = POLL
+                    started = datetime.datetime.now().astimezone()
+                    loop.idle = orch.Idle(PROJECT, 3600, started)
+                    loop.account_idle = orch.AccountIdle(PROJECT, 0, started)
+
+                    def poll():
+                        loop.next_activity = 0
+                        with mock.patch.object(loop, "watch_watcher"), \
+                                mock.patch.object(loop, "judge_others"), \
+                                mock.patch.object(loop, "write_activity"):
+                            loop.watch_activity()
+
+                    poll()
+                    self.assertEqual(loop.queue, [])
+                    spoil()
+                    lock_a.unlink()
+                    for _ in range(3):
+                        poll()
+                    [line] = [line for line, _ in loop.queue]
+                    self.assertRegex(line, r"^idle: a: no unit since \d\d:\d\d; start ")
+                    [failed] = self.conf_lines()
+                    self.assertRegex(failed, rf"^conf: cannot read {re.escape(str(conf))}: "
+                                             rf".*{reason}.*; the role keys of "
+                                             rf"\d{{4}}-\d\d-\d\dT\d\d:\d\d:\d\d.* stay$")
+                    conf.chmod(0o644)
+                    conf.write_text(good, encoding="utf-8")
+                    poll()
+                    poll()
+                    self.assertEqual(self.conf_lines()[1:], ["conf: read again"])
 
 
 class TestStallTime(TempTestCase):
@@ -1125,6 +1216,29 @@ class TestLoopAccountIdle(LoopWaitsCase):
         self.assertRegex(idle[0], rf"^idle: a: no unit since \d\d:\d\d; start the next "
                                   rf"step, or write why you wait in "
                                   rf"~/ws/reviews/{PROJECT}/orch/waiting$")
+
+
+    def test_an_account_added_to_the_conf_file_of_a_running_loop_gets_its_line(self):
+        # a and b run units, so neither gets a line. Once the loop has polled, the test
+        # adds c to IMPL_ACCOUNT: the running loop appends one line of c, with no
+        # restart, and not before one stall time after the change.
+        accounts_a_and_b(self)
+        (self.tmp / "lock" / f"{PROJECT}-a").write_text(
+            f"session={PROJECT}-impl-u2\nstart={orch.now_text()}\n", encoding="utf-8")
+        self.start()
+        self.until(lambda: self.activity_file() and self.activity_file()[0] == "unit",
+                   what="the first poll")
+        conf = self.home / ".config" / "jig" / f"{PROJECT}.conf"
+        conf.write_text(conf.read_text(encoding="utf-8").replace(
+            "IMPL_ACCOUNT=b\n", "IMPL_ACCOUNT=b c\n"), encoding="utf-8")
+        added = time.monotonic()
+        self.until(lambda: any(line.startswith("idle: c: ") for line in self.events()),
+                   what="the idle line of c")
+        self.assertGreaterEqual(time.monotonic() - added, float(self.stall))
+        time.sleep(2 * float(self.activity))
+        idle = [line for line in self.events() if line.startswith("idle: ")]
+        self.assertEqual(len(idle), 1, idle)
+        self.assertRegex(idle[0], r"^idle: c: no unit since \d\d:\d\d; start the next ")
 
 
 class TestLoopReportAfterWaiting(LoopWaitsCase, ReportTestCase):

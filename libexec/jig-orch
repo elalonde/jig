@@ -8,7 +8,15 @@ usage: jig orch <project> start | stop | status | events [--old | --next [<ID>[:
   start   refuses when impl/orch/ORCHESTRATOR.md is not in the project's clone, when a
           loop already runs, or when tmux session <project>-orch exists and is not the
           loop's own or has a live pane; else it makes ~/ws/reviews/<project>/orch/ when
-          it is missing and starts the loop in the background
+          it is missing and starts the loop in the background. At each activity poll
+          the loop reads SPEC_ACCOUNT, IMPL_ACCOUNT and REV_ACCOUNT of the conf file
+          again, so an account added there gets its idle line with no restart, one
+          stall time after the first poll that read it at the earliest; a conf file
+          that cannot be read keeps the accounts of the last read that worked, with
+          one line "conf: cannot read ..." in orch/supervisor.log, and "conf: read
+          again" once a read works. orch/waiting holds back the idle lines while it
+          is newer than the last end of a unit and no report line came after it;
+          after such a report line, the stall time counts again from that line
   stop    ends the loop and the Claude Code session that the loop started, and leaves
           the tmux session with its dead pane; a session that is not the loop's own is
           left as it is. Before it signals the loop, it writes orch/stopped, the record
@@ -55,7 +63,9 @@ usage: jig orch <project> start | stop | status | events [--old | --next [<ID>[:
           same look, and exits 0.
           It holds a line "report: <ID> OK" (or "OK: <note>"), and a line "ctx:
           <ID> ...: soft line sent" or "...: hard line sent", when <ID> is a row of
-          a running jig batch of the project. It also holds "report: <ID> STOPPED"
+          a running jig batch of the project; the OK report of an <ID> given on the
+          command line is never held, and ends it as any line that it does not
+          hold, while the ctx lines of such an <ID> are still held. It also holds "report: <ID> STOPPED"
           of an <ID> given that is such a row, when it is the report of an earlier
           start that jig batch starts again: a lock names a session of <ID> and
           origin has no "log: <ID>" after the newest "status: <ID> start" (one
@@ -793,6 +803,33 @@ def project_conf(project):
         return {}
 
 
+class ConfUnread(Exception):
+    """The conf file of the project could not be read or does not parse; the message
+    says why."""
+
+
+def conf_path(project):
+    return pathlib.Path(os.path.expanduser(f"~/.config/jig/{project}.conf"))
+
+
+def role_keys(project):
+    """Return the keys SPEC_ACCOUNT, IMPL_ACCOUNT and REV_ACCOUNT of the conf file of the
+    project, those that it sets; raise ConfUnread when it cannot be read or does not
+    parse."""
+    path = conf_path(project)
+    try:
+        conf = jig_units.read_conf(project)
+    except jig_units.Refused as error:
+        reason = str(error).removeprefix("refused: conf: ")
+        reason = reason.removeprefix(f"cannot read {path}: ")
+        if reason.startswith(f"{path} "):
+            reason = "it " + reason[len(f"{path} "):]
+        raise ConfUnread(reason) from None
+    except UnicodeDecodeError:
+        raise ConfUnread("it is not UTF-8 text") from None
+    return {key: conf[key] for key in worker.ROLE_KEYS.values() if key in conf}
+
+
 def other_orch_dir(home, project):
     """Return the orch directory of a project in the home of the orchestrator account."""
     return home / "ws" / "reviews" / project / "orch"
@@ -1323,8 +1360,8 @@ class AccountIdle:
     account with no work beside a long unit in another account woke nobody: a project
     whose implementer ran all night left its specwriter idle for eight hours, and the
     held reports of its batch were never printed. The worker accounts are those of
-    SPEC_ACCOUNT, IMPL_ACCOUNT and REV_ACCOUNT; the orchestrator's own session has the
-    idle event of the project.
+    SPEC_ACCOUNT, IMPL_ACCOUNT and REV_ACCOUNT, as the loop reads them at each poll; the
+    orchestrator's own session has the idle event of the project.
 
     An account is busy at a poll when its lock names a unit that still runs, by the test
     of unit_running. Its period opens at a poll at which it is idle and ends only at a
@@ -1351,6 +1388,8 @@ class AccountIdle:
         self.alone_since = {}
         # The last report line seen, and the first poll after it.
         self.report, self.after_report = None, None
+        # The worker accounts of the last poll, or None before the first poll.
+        self.known = None
 
     def step(self, accounts, busy, waiting, now, last_report=None):
         """Return the lines of one activity poll, in the order of accounts.
@@ -1364,6 +1403,7 @@ class AccountIdle:
         """
         if last_report != self.report:
             self.report, self.after_report = last_report, now
+        self.follow_accounts(accounts, now)
         lines = []
         for account in accounts:
             if account in busy:
@@ -1389,6 +1429,25 @@ class AccountIdle:
                          f"next step, or write why you wait in "
                          f"~/ws/reviews/{self.project}/orch/{WAITING_FILE}")
         return lines
+
+    def follow_accounts(self, accounts, now):
+        """Take in the worker accounts of this poll, which the loop reads from the conf
+        file at each poll.
+
+        An account that the last poll did not name starts as new, with this poll as its
+        last end of a unit: the start of the loop would make its line say that it had
+        no unit for longer than the loop knew it, and let a waiting file older than this
+        poll hold its line back. This holds as well for an account that was removed and
+        is named again, since the loop forgot it. The accounts of the first poll keep
+        the start of the loop.
+        """
+        if self.known is not None:
+            for account in set(self.known) - set(accounts):
+                for memory in (self.last_unit, self.sent, self.alone_since):
+                    memory.pop(account, None)
+            for account in set(accounts) - set(self.known):
+                self.last_unit[account] = now
+        self.known = list(accounts)
 
 
 def waiting_line(path):
@@ -1704,6 +1763,9 @@ class Orch:
         # When this loop last appended a report line, kept in memory only: a restarted
         # loop has none until it appends one.
         self.last_report = None
+        # When the role keys were last read with success, and whether the reads fail
+        # now, so that a run of failed reads logs one line.
+        self.keys_read, self.keys_failing = datetime.datetime.now().astimezone(), False
 
     # The log and the tee.
 
@@ -2794,6 +2856,7 @@ class Orch:
             return
         self.next_activity = moment + self.activity_poll
         now = datetime.datetime.now().astimezone()
+        self.read_role_keys(now)
         busy = busy_accounts(self.conf, self.project, now)
         state = "unit" if busy else self.read_state
         self.judge_others(now)
@@ -2815,6 +2878,32 @@ class Orch:
         # follows a start at once can write its new record. The process scan and the
         # box check of the watcher take time.
         self.watch_watcher(reading, screen, now)
+
+    def read_role_keys(self, now):
+        """Read the worker accounts of the conf file again, once an activity poll.
+
+        An account added to IMPL_ACCOUNT while the loop runs must get its idle line
+        without a restart: a loop that read the keys only at its start once left a
+        second implementer account idle for a night. A conf file that cannot be read
+        keeps the keys of the last read that worked, so that a file caught in the middle
+        of an edit does not make every account vanish, and the loop goes on. The other
+        keys stay as the start of the loop read them.
+        """
+        try:
+            keys = role_keys(self.project)
+        except ConfUnread as error:
+            if not self.keys_failing:
+                self.keys_failing = True
+                self.log(f"conf: cannot read {conf_path(self.project)}: {error}; the role "
+                         f"keys of {stamp(self.keys_read)} stay")
+            return
+        if self.keys_failing:
+            self.keys_failing = False
+            self.log("conf: read again")
+        self.keys_read = now
+        kept = {key: value for key, value in self.conf.items()
+                if key not in worker.ROLE_KEYS.values()}
+        self.conf = {**kept, **keys}
 
     def watch_watcher(self, reading, screen, now):
         """Once an activity poll: see whether the session is deaf, type the wake line
