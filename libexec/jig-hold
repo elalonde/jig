@@ -1,13 +1,48 @@
 #!/usr/bin/env python3
 """Hold a project's batch, so that jig batch starts no further unit.
 
-usage: jig hold <project>
-       jig unhold <project>
+usage: jig hold <project> [--until <time>]
+       jig unhold <project> [--until <ID> | --until <time>]
 
 jig hold writes the hold file <JIG_HOLD_DIR>/<project>, /run/jig/hold by default,
-which jig batch checks before each start; the unit that runs goes on to its report.
-jig unhold removes the file. The host makes the hold directory at boot. Running
-either one twice is harmless: the second run says the state is already set.
+with the line "held <time>"; jig batch checks it before each start, and the unit that
+runs goes on to its report. jig unhold removes the file. The host makes the hold
+directory at boot. Running either one twice is harmless: the second run says the state
+is already set.
+
+The end point of a hold. With --until, the change lasts only up to an end point, after
+which the project is held again or unheld again without anyone at hand, as for "fix
+this bug, then pause until Sunday 8am":
+
+  jig unhold <project> --until <ID>    unhold now, hold again when <ID> reports OK
+  jig unhold <project> --until <time>  unhold now, hold again at <time>
+  jig hold <project> --until <time>    hold now, unhold at <time>
+
+<time> is YYYY-MM-DDTHH:MM, with optional seconds :SS and an optional offset such as
+-08:00; with no offset it is local time. Another value is an ID when it has the form of
+a unit ID; else, and for jig hold with an ID, it is a usage error. A time that is not
+later than now is refused and changes nothing. A new --until replaces the end point
+before it, and plain jig hold and jig unhold remove it.
+
+The end point is one line in <JIG_SRV>/hold/<project>.until (/srv/jig/hold), on disk
+so that it outlives a reboot, which empties /run: "<written> <kind> <value> <hold
+line>", with the kind hold-at-ok, hold-at or unhold-at, the ID or the time, and the line
+of the hold file that the end point owns, or - when it owns none. jig hold --until
+writes "held <now> until <time>" when no hold file exists, or over the line of an
+earlier end point; that line is the end point's own. Over any other line, such as the
+plain hold of the weekly credit stop, it changes nothing and owns no line, so that no
+end point can end a hold it did not make. An unhold end point owns no line.
+
+The loop of jig orch acts at the end point, at its activity polls, and jig batch also
+holds at the report OK of a row that a hold-at-ok names, before its next start. The
+actor first renames the end point file to a name of its own, so that only one of them
+acts. A hold writes "held <now> at the end point <kind> <value>" when no hold file
+exists, and an unhold removes the hold file only while it holds the owned line. Each
+action appends one line "hold: <project> ..." to the orchestrator's event file. jig orch
+status, and these commands after their own line when given --until, print the state:
+"hold: held (<line>)" or "hold: not held", then the end point when there is one, such as
+" until u7 reports OK, then held" or " until 08:00, then unheld".
+
 Exits 0 when the hold is set or cleared, 1 on a refusal, 2 on a usage error.
 """
 
@@ -15,35 +50,312 @@ import argparse
 import datetime
 import os
 import pathlib
+import re
 import sys
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 
+import jig_files  # noqa: E402
 import jig_units  # noqa: E402
+import record_ids  # noqa: E402
+
+SRV_ROOT = "/srv/jig"
+TIME_FORM = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2})?"
+                       r"([+-][0-9]{2}:[0-9]{2})?")
+# The kinds of an end point: hold at the report OK of an ID, hold at a time, unhold at
+# a time.
+HOLD_AT_OK, HOLD_AT, UNHOLD_AT = "hold-at-ok", "hold-at", "unhold-at"
+KINDS = (HOLD_AT_OK, HOLD_AT, UNHOLD_AT)
+# The lines that an end point writes into the hold file. Only a line of these forms can
+# be taken over by a later jig hold --until; a line of any other form is a hold that no
+# end point made.
+UNTIL_LINE = re.compile(r"held \S+ until \S+")
+ACTOR_LINE = re.compile(r"held \S+ at the end point (" + "|".join(KINDS) + r") \S+")
+
+
+class Refusal(Exception):
+    """A refusal of the command, with the line that says why."""
+
+
+def now():
+    return datetime.datetime.now().astimezone()
+
+
+def stamp(moment):
+    return moment.isoformat(timespec="seconds")
 
 
 def hold_file(project):
     return pathlib.Path(os.environ.get("JIG_HOLD_DIR", "/run/jig/hold")) / project
 
 
+def end_dir():
+    return pathlib.Path(os.environ.get("JIG_SRV") or SRV_ROOT) / "hold"
+
+
+def end_file(project):
+    return end_dir() / f"{project}.until"
+
+
+def parse_time(text):
+    """Return the moment that a value of the time form names, or None when the value
+    does not have that form or names no real moment, such as a 13th month."""
+    if not TIME_FORM.fullmatch(text):
+        return None
+    try:
+        moment = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    # A time with no offset is local time; astimezone takes a naive time as local.
+    return moment.astimezone()
+
+
+def clock(moment, today=None):
+    """Return a moment as HH:MM in local time, with its date before it when it is not
+    today."""
+    local = moment.astimezone()
+    today = today or now().date()
+    return local.strftime("%H:%M") if local.date() == today else local.strftime("%Y-%m-%d %H:%M")
+
+
+class EndPoint:
+    """One end point, as its file holds it."""
+
+    def __init__(self, text, written, kind, value, owned):
+        # The whole text of the file, so that an actor can tell that the file it took
+        # is still the one it read.
+        self.text = text
+        self.written = written
+        self.kind = kind
+        self.value = value
+        # The line of the hold file that the end point owns, or None.
+        self.owned = owned
+
+    def moment(self):
+        """Return the time of an end point of a time, or None for one of an ID."""
+        return None if self.kind == HOLD_AT_OK else parse_time(self.value)
+
+    def due(self, moment):
+        """Say whether the time of an end point of a time has come."""
+        when = self.moment()
+        return when is not None and moment >= when
+
+    def after(self):
+        """Return the text that the state line gives for the end point."""
+        if self.kind == HOLD_AT_OK:
+            return f" until {self.value} reports OK, then held"
+        then = "held" if self.kind == HOLD_AT else "unheld"
+        return f" until {clock(self.moment())}, then {then}"
+
+
+def parse_end(text):
+    """Return the end point that the text of an end point file holds, or None when the
+    text does not parse."""
+    if not text.endswith("\n") or "\n" in text[:-1]:
+        return None
+    fields = text[:-1].split(" ", 3)
+    if len(fields) != 4:
+        return None
+    written_text, kind, value, owned = fields
+    written = parse_time(written_text)
+    if written is None or kind not in KINDS:
+        return None
+    if kind == HOLD_AT_OK:
+        if not record_ids.is_unit_id(value) or owned != "-":
+            return None
+    elif parse_time(value) is None:
+        return None
+    if kind != UNHOLD_AT and owned != "-":
+        return None
+    if owned != "-" and not (UNTIL_LINE.fullmatch(owned) or ACTOR_LINE.fullmatch(owned)):
+        return None
+    return EndPoint(text, written, kind, value, None if owned == "-" else owned)
+
+
+def read_end(project):
+    """Return the end point of the project and None, or None and the reason why the
+    file holds none: None when there is no file, else a line that says what is wrong."""
+    path = end_file(project)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None, None
+    except (OSError, UnicodeDecodeError) as error:
+        return None, f"cannot read {path}: {getattr(error, 'strerror', None) or error}"
+    end = parse_end(text)
+    if end is None:
+        return None, f"{path} does not parse: {text.strip()[:200]!r}"
+    return end, None
+
+
+def read_hold(project):
+    """Return the line of the hold file without its newline, or None when the project is
+    not held."""
+    try:
+        text = hold_file(project).read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return None
+    return text.split("\n", 1)[0]
+
+
+def owned_by_an_end_point(line):
+    """Say whether a line of the hold file is one that an end point wrote."""
+    return bool(UNTIL_LINE.fullmatch(line) or ACTOR_LINE.fullmatch(line))
+
+
+def state_line(project):
+    """Return the line that tells whether the project is held, with its end point."""
+    line = read_hold(project)
+    text = "hold: not held" if line is None else f"hold: held ({line})"
+    end, _ = read_end(project)
+    return text + (end.after() if end else "")
+
+
+def write_end(project, kind, value, owned):
+    """Write the end point file by a temporary file and a rename; return its text."""
+    folder = end_dir()
+    if not folder.is_dir():
+        folder.mkdir(parents=True, exist_ok=True)
+        # The setgid bit keeps the group of the folder on the files in it.
+        folder.chmod(0o2775)
+    text = f"{stamp(now())} {kind} {value} {owned or '-'}\n"
+    jig_files.replace_file(end_file(project), text, mode=0o664)
+    return text
+
+
+def remove_end(project):
+    end_file(project).unlink(missing_ok=True)
+
+
+def put_back(path, text):
+    """Bring a file back to the text it had, or remove it when it had none."""
+    if text is None:
+        path.unlink(missing_ok=True)
+    else:
+        jig_files.replace_file(path, text)
+
+
+def take(project, end, actor):
+    """Take the end point file for one action; return the name it was taken to, or None
+    when another actor took it first or it changed since it was read.
+
+    The rename is atomic, so of the loop and jig batch only one gets the file. A file
+    that was replaced between the read and the rename is a new end point: it goes back
+    in place, unless a still newer one is there already.
+    """
+    path = end_file(project)
+    taken = path.with_name(f".{path.name}.{actor}-{os.getpid()}")
+    try:
+        os.rename(path, taken)
+    except FileNotFoundError:
+        return None
+    try:
+        text = taken.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        text = None
+    if text != end.text:
+        try:
+            os.link(taken, path)
+        except FileExistsError:
+            pass
+        taken.unlink(missing_ok=True)
+        return None
+    return taken
+
+
+def act(project, end, actor):
+    """Carry out the end point: take its file, hold or unhold, and remove the file.
+
+    Return the event line, None when another actor acts, or raise OSError when the hold
+    file cannot be changed; the end point is then put back, so that the next look tries
+    again instead of losing it.
+    """
+    taken = take(project, end, actor)
+    if taken is None:
+        return None
+    hold = hold_file(project)
+    try:
+        if end.kind == UNHOLD_AT:
+            line = read_hold(project)
+            if line is not None and line != end.owned:
+                event = "still held: the hold file holds a hold that this end point does not own"
+            else:
+                hold.unlink(missing_ok=True)
+                event = f"unheld: the time {clock(end.moment())} came"
+        else:
+            if not hold.exists():
+                jig_files.replace_file(hold, f"held {stamp(now())} at the end point "
+                                             f"{end.kind} {end.value}\n")
+            if end.kind == HOLD_AT_OK:
+                event = f"held: {end.value} reported OK"
+            else:
+                event = f"held: the time {clock(end.moment())} came"
+    except OSError:
+        path = end_file(project)
+        try:
+            os.link(taken, path)
+        except FileExistsError:
+            pass
+        taken.unlink(missing_ok=True)
+        raise
+    taken.unlink(missing_ok=True)
+    return f"hold: {project} {event}"
+
+
+def restore(project, end):
+    """Write the owned line of an unhold end point again when its time has not come and
+    the hold file is gone, as after a reboot; return True when it wrote the line."""
+    if end.kind != UNHOLD_AT or end.owned is None or end.due(now()):
+        return False
+    hold = hold_file(project)
+    if hold.exists():
+        return False
+    jig_files.replace_file(hold, end.owned + "\n")
+    return True
+
+
 def parse_args(argv, name):
-    parser = argparse.ArgumentParser(prog=name)
+    # --help shows the text above after its usage line, for jig unhold too: the forms of
+    # --until, the end point file and the hold lines.
+    parser = argparse.ArgumentParser(prog=name, description=__doc__.split("\n\n", 2)[2],
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("project")
+    parser.add_argument("--until", metavar="<ID> | <time>" if name == "jig unhold" else "<time>")
     args = parser.parse_args(argv)
     if not jig_units.PROJECT.fullmatch(args.project):
         parser.error(f"bad project: {args.project}")
+    args.moment = None
+    if args.until is not None:
+        args.moment = parse_time(args.until)
+        if args.moment is None and not TIME_FORM.fullmatch(args.until) \
+                and record_ids.is_unit_id(args.until):
+            if name == "jig hold":
+                parser.error("jig hold --until takes a time; an ID is only for jig unhold")
+        elif args.moment is None:
+            parser.error(f"--until {args.until} is neither a time YYYY-MM-DDTHH:MM[:SS]"
+                         f"[+HH:MM] nor an ID")
     return args
+
+
+def check_later(name, moment):
+    if moment <= now():
+        raise Refusal(f"{name}: refused: the time {stamp(moment)} is not later than now")
 
 
 def hold(project):
     path = hold_file(project)
+    try:
+        remove_end(project)
+    except OSError as error:
+        print(f"jig hold: refused: cannot remove {end_file(project)}: {error.strerror}",
+              file=sys.stderr)
+        return 1
     if path.exists():
         print(f"jig hold: {project} is held already ({path})")
         return 0
-    now = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
     try:
-        path.write_text(f"held {now}\n", encoding="utf-8")
+        path.write_text(f"held {stamp(now())}\n", encoding="utf-8")
     except OSError as error:
         print(f"jig hold: refused: cannot write {path}: {error.strerror}", file=sys.stderr)
         return 1
@@ -51,8 +363,45 @@ def hold(project):
     return 0
 
 
+def hold_until(project, moment):
+    """Hold now and write the end point that unholds at the moment."""
+    check_later("jig hold", moment)
+    path = hold_file(project)
+    old = read_hold(project)
+    line = f"held {stamp(now())} until {stamp(moment)}"
+    owned = line if old is None or owned_by_an_end_point(old) else None
+    old_end = read_text(end_file(project))
+    try:
+        if owned:
+            jig_files.replace_file(path, line + "\n")
+        try:
+            write_end(project, UNHOLD_AT, stamp(moment), owned)
+        except OSError:
+            if owned:
+                put_back(path, None if old is None else old + "\n")
+            raise
+    except OSError as error:
+        put_back_end(project, old_end)
+        raise Refusal(f"jig hold: refused: cannot write the hold: "
+                      f"{error.strerror or error}") from error
+    if owned:
+        print(f"jig hold: {project} is held until {clock(moment)}; jig batch starts no "
+              f"further unit ({path})")
+    else:
+        print(f"jig hold: {project} is held already by a hold that this end point does "
+              f"not own, so that hold stays after {clock(moment)} ({path})")
+    print(state_line(project))
+    return 0
+
+
 def unhold(project):
     path = hold_file(project)
+    try:
+        remove_end(project)
+    except OSError as error:
+        print(f"jig unhold: refused: cannot remove {end_file(project)}: {error.strerror}",
+              file=sys.stderr)
+        return 1
     if not path.exists():
         print(f"jig unhold: {project} is not held")
         return 0
@@ -65,9 +414,54 @@ def unhold(project):
     return 0
 
 
+def unhold_until(project, until, moment):
+    """Unhold now and write the end point that holds again at the report or the time."""
+    if moment is not None:
+        check_later("jig unhold", moment)
+    old_end = read_text(end_file(project))
+    try:
+        # The end point first: when it cannot be written, the hold stays as it was.
+        if moment is None:
+            write_end(project, HOLD_AT_OK, until, None)
+        else:
+            write_end(project, HOLD_AT, stamp(moment), None)
+        hold_file(project).unlink(missing_ok=True)
+    except OSError as error:
+        put_back_end(project, old_end)
+        raise Refusal(f"jig unhold: refused: cannot write the end point: "
+                      f"{error.strerror or error}") from error
+    then = f"{until} reports OK" if moment is None else clock(moment)
+    print(f"jig unhold: {project} is no longer held; it is held again when {then}")
+    print(state_line(project))
+    return 0
+
+
+def read_text(path):
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def put_back_end(project, text):
+    try:
+        put_back(end_file(project), text)
+    except OSError:
+        pass
+
+
 def main(argv, clear=False):
-    args = parse_args(argv, "jig unhold" if clear else "jig hold")
-    return unhold(args.project) if clear else hold(args.project)
+    name = "jig unhold" if clear else "jig hold"
+    args = parse_args(argv, name)
+    try:
+        if args.until is None:
+            return unhold(args.project) if clear else hold(args.project)
+        if clear:
+            return unhold_until(args.project, args.until, args.moment)
+        return hold_until(args.project, args.moment)
+    except Refusal as refusal:
+        print(refusal, file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

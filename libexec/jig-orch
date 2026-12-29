@@ -26,9 +26,13 @@ usage: jig orch <project> start | stop | status | events [--old | --next [<ID>[:
           last line of its log; then a line with the activity state of the project and
           its since, and a line for each wait: the other project, its state and since,
           and what is waited for; then the line "watcher: " with runs, none, none
-          since <HH:MM> and the wake lines typed, or unknown; last the line
+          since <HH:MM> and the wake lines typed, or unknown; then the line
           "waiting: " with the line of orch/waiting, or "waiting: none" when that
-          file is missing
+          file is missing; last the line "hold: held (<line of the hold file>)" or
+          "hold: not held", followed by the end point of the hold when there is one:
+          " until <ID> reports OK, then held", " until <HH:MM>, then held" or
+          " until <HH:MM>, then unheld", with the date before <HH:MM> when it is not
+          today
   events  the session's watcher on the event file, orch/events.log: prints each line
           after the last line "start <session ID>", or from the top when there is none,
           then each new line as it is appended, and runs until it is stopped, its
@@ -283,6 +287,25 @@ fetched, and each log commit made before the loop's start; a log commit made aft
 start that only the new branch holds gets its line. A conf file that cannot be read
 keeps the branch of the last poll, with one line in the log for each run of failures.
 
+The end point of a hold. jig hold --until and jig unhold --until write the end point
+of the project's hold, <JIG_SRV>/hold/<project>.until (jig hold tells its form), and
+the loop carries it out, because it runs all the time. At each activity poll it reads
+the file again and acts at an end point of a time at the first poll at or after that
+time; at each fetch of the reports it acts at an end point of an ID once a commit "log:
+<ID>" made after the end point was written has a report with the status OK. Before it
+acts, it renames the file to a name of its own, so that jig batch, which holds at the
+same report, and the loop never both act. A hold writes the hold file when it is
+missing; an unhold removes the hold file only while it holds the line that the end
+point wrote. Each action appends one line to the event file: "hold: <project> held:
+<ID> reported OK", "hold: <project> held: the time <HH:MM> came", "hold: <project>
+unheld: the time <HH:MM> came", or "hold: <project> still held: the hold file holds a
+hold that this end point does not own", when someone else, such as the weekly credit
+stop, holds the project. At its start, the loop reads the file at once, and acts at an
+end point that came while no loop ran. A reboot empties /run/jig/hold, so at its start
+the loop also writes the hold line that an unhold end point owns again, when the hold
+file is missing and the time has not come. A file that does not parse holds no end
+point: one line in the log says so, and nothing changes.
+
 Hourly. Every JIG_ORCH_HOURLY seconds the loop ticks. The tick never wakes the model:
 the orchestrator writes its updates when a result changes what Eric expects, not by the
 clock, so the tick appends no event of its own. When something changed since the last
@@ -337,7 +360,7 @@ of the loop and of the commands, in seconds (10); JIG_ORCH_STALL_SECONDS the sta
 time in seconds, in place of ORCH_STALL_MINUTES; JIG_ORCH_WAIT the command that events --next runs as
 jig wait, with <project> <ID> as its arguments (jig-wait of this tree); JIG_BATCH_DIR
 the folder of the account files of running batches, which events --next reads
-(/run/jig/batch).
+(/run/jig/batch); JIG_HOLD_DIR the folder of the hold files (/run/jig/hold).
 
 Activity. Once an activity poll, the loop writes its project's state to orch/activity:
 one line of three fields split by tabs, the state, since and written, the times in
@@ -1763,6 +1786,9 @@ class Orch:
         # When this loop last appended a report line, kept in memory only: a restarted
         # loop has none until it appends one.
         self.last_report = None
+        # The last problem of the end point file of the hold, logged once, and whether
+        # the hold line of an end point is still to be written again after a reboot.
+        self.hold_problem, self.hold_restore = None, True
         # When the role keys were last read with success, and whether the reads fail
         # now, so that a run of failed reads logs one line.
         self.keys_read, self.keys_failing = datetime.datetime.now().astimezone(), False
@@ -2474,6 +2500,71 @@ class Orch:
             status = closing.report_status(self.clone, commit, unit) or "unreadable"
             self.pending.add(commit)
             self.queue.append((f"report: {unit} {status}", commit))
+        self.hold_at_report(commits)
+
+    # The end point of a hold: jig hold --until and jig unhold --until write it, and the
+    # loop carries it out, because it runs all the time.
+
+    def watch_hold(self):
+        """Read the end point of the project's hold again, and act at one whose time came.
+
+        A file that does not parse holds no end point and gets one log line. At the start
+        of the loop, the hold line that an unhold end point owns is written again when
+        the hold file is gone, as after a reboot, which empties /run; a write that fails
+        there is tried again at the next activity poll, so that the hold is not lost.
+        """
+        tool = holding()
+        end, problem = tool.read_end(self.project)
+        if problem != self.hold_problem:
+            self.hold_problem = problem
+            if problem:
+                self.log(f"hold: {problem}; it holds no end point, and nothing changes")
+        if self.hold_restore and end is not None:
+            try:
+                if tool.restore(self.project, end):
+                    self.log(f"hold: wrote {tool.hold_file(self.project)} again with the "
+                             f"line of the end point: {end.owned}")
+            except OSError as error:
+                self.problem("hold restore", f"hold: cannot write "
+                             f"{tool.hold_file(self.project)} again: "
+                             f"{error.strerror or error}; tried again at the next poll")
+                return
+        self.hold_restore = False
+        if end is not None and end.kind != tool.HOLD_AT_OK and end.due(tool.now()):
+            self.act_at_end(end)
+
+    def hold_at_report(self, commits):
+        """Act at an end point that waits for a report OK, once origin has a commit
+        "log: <ID>" of its ID made after the end point was written, with the status OK.
+
+        All log commits count, not only new ones, so that a report that landed while no
+        loop ran is found at the first fetch.
+        """
+        tool = holding()
+        end, _ = tool.read_end(self.project)
+        if end is None or end.kind != tool.HOLD_AT_OK:
+            return
+        written = end.written.timestamp()
+        for commit, moment, unit in commits:
+            if unit == end.value and moment > written and \
+                    closing.report_status(self.clone, commit, unit) == jig_unit_log.OK:
+                self.act_at_end(end)
+                return
+
+    def act_at_end(self, end):
+        """Carry out the end point and queue its event line; jig batch may act first, and
+        then nothing happens here."""
+        try:
+            line = holding().act(self.project, end, "loop")
+        except OSError as error:
+            self.problem("hold act", f"hold: cannot act at the end point {end.kind} "
+                         f"{end.value}: {error.strerror or error}; tried again at the "
+                         f"next poll")
+            return
+        if line:
+            # No mark: the line goes into no record, and it is news for the hourly tick.
+            self.queue.append((line, None))
+            self.log(f"queued: {line}")
 
     # The hourly tick. Something changed since the last tick when the loop appended an
     # inbox, readback or report line to the event file, or when origin got a commit that
@@ -2689,6 +2780,10 @@ class Orch:
         started = datetime.datetime.now().astimezone()
         self.idle = Idle(self.project, stall_override or seconds, started)
         self.account_idle = AccountIdle(self.project, stall_override or seconds, started)
+        # The end point of a hold is read at the start too, so that one whose time came
+        # while no loop ran is carried out at once, and the hold line that a reboot
+        # removed is written again.
+        self.watch_hold()
         try:
             return self.supervise(poll)
         except Exception as error:
@@ -2857,6 +2952,7 @@ class Orch:
         self.next_activity = moment + self.activity_poll
         now = datetime.datetime.now().astimezone()
         self.read_role_keys(now)
+        self.watch_hold()
         busy = busy_accounts(self.conf, self.project, now)
         state = "unit" if busy else self.read_state
         self.judge_others(now)
@@ -3200,6 +3296,7 @@ class Orch:
         print(f"jig orch: {self.project}: watcher: "
               f"{watcher_line(self.state / WATCHER_FILE, now, poll)}")
         print(f"jig orch: {self.project}: waiting: {waiting_line(self.state / WAITING_FILE)}")
+        print(f"jig orch: {self.project}: {holding().state_line(self.project)}")
         return NO_LOOP if descriptor is not None else DONE
 
     def inside(self, pane):
@@ -3367,6 +3464,21 @@ def batching():
         script = pathlib.Path(__file__).resolve().parent / "jig-batch"
         _batching = jig_load.load_script(script)
     return _batching
+
+
+_holding = None
+
+
+def holding():
+    """Return jig hold loaded as a module, the first time the end point of a hold is read.
+
+    The loop, jig batch and jig hold read and carry out an end point with the same
+    code, so that they never disagree on its file or on the hold line that it owns.
+    """
+    global _holding
+    if _holding is None:
+        _holding = jig_load.load_script(pathlib.Path(__file__).resolve().parent / "jig-hold")
+    return _holding
 
 
 def batch_rows(project):

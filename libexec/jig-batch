@@ -127,6 +127,14 @@ after, so that the two never fetch the clone at the same time. jig batch exits o
 when every worker that reported is closed, after a stop too. The hold file is
 <JIG_HOLD_DIR>/<project> (/run/jig/hold).
 
+The end point of a hold. After jig unhold <project> --until <ID> (jig hold tells the
+end point), the report OK of the row <ID> holds the project at once, before any next
+start, with the line "hold: <project> held: <ID> reported OK" on stdout and in the
+event file; the batch then stops as at a hold. The loop of jig orch acts at the same
+report too, but only at its next fetch, which can come after the next start; the end
+point file is taken by a rename, so only one of the two acts. The file is
+<JIG_SRV>/hold/<project>.until (/srv/jig/hold).
+
 Account files. A second jig batch of the project may run beside this one only in other
 accounts. Before its first start, the batch makes <JIG_BATCH_DIR>/<project>-<account>
 (/run/jig/batch by default) for each account of its rows, each created only when it
@@ -224,6 +232,8 @@ import record_ids  # noqa: E402
 # batch reads a prompt and the origin history exactly as jig close does.
 closing = jig_load.load_script(LIBEXEC / "jig-close")
 helpers = closing.helpers
+# jig hold reads and carries out the end point of a hold, for the loop of jig orch too.
+holding = jig_load.load_script(LIBEXEC / "jig-hold")
 
 (DONE, REFUSED, USAGE, NEEDS_ERIC, REPORT_FAILED, HOLD, DIALOG, TIMEOUT, ENDED, UNREACHABLE,
  WAIT_REFUSED, START_REFUSED, CLOSE_REFUSED, ROWS_LEFT, ORIGIN, FINDINGS,
@@ -728,6 +738,7 @@ class Batch:
         self.left_open.discard(row.unit)
         if status == jig_unit_log.OK:
             self.reported_ok.add(row.unit)
+            self.hold_at_report(row.unit)
         elif status == jig_unit_log.NEEDS_SPEC:
             self.needs_spec.add(row.unit)
             self.not_run.add(row.unit)
@@ -750,6 +761,26 @@ class Batch:
         else:
             raise Stop(REPORT_FAILED, f"stop: {row.unit}: status {status!r} is not OK, "
                                       f"STOPPED, NEEDS ERIC or NEEDS SPEC")
+
+    def hold_at_report(self, unit):
+        """Hold the project when the end point of its hold waits for this report OK.
+
+        The loop of jig orch acts at the same report, but it fetches the reports only
+        every so often, and this batch could start its next row in between. The hold
+        comes before any next start, so the batch then stops as at a hold.
+        """
+        end, _ = holding.read_end(self.project)
+        if end is None or end.kind != holding.HOLD_AT_OK or end.value != unit:
+            return
+        try:
+            line = holding.act(self.project, end, "batch")
+        except OSError as error:
+            raise Stop(HOLD, f"stop: {self.project}: {unit} reported OK, the end point of "
+                             f"its hold, but the hold file cannot be written: "
+                             f"{error.strerror or error}") from error
+        if line:
+            say(line)
+            announce(self.project, line)
 
     def check_findings(self, row):
         """Stop the batch when the findings of a pre-check or review row must be handled.

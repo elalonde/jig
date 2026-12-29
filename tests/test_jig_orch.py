@@ -3548,3 +3548,195 @@ class TestStopThroughAWrapper(OrchTestCase):
         self.assertTrue(claude_noted.exists())
         self.assertFalse(wrapper_noted.exists())
         self.assertTrue(self.pane()["dead"])
+
+
+def later(seconds):
+    """Return the time that many seconds from now, in the form that --until takes."""
+    moment = datetime.datetime.now().astimezone() + datetime.timedelta(seconds=seconds)
+    return moment.isoformat(timespec="seconds")
+
+
+def clock(until):
+    """Return a time of --until as the hold lines show it: HH:MM, with the date before
+    it when it is not today."""
+    moment = datetime.datetime.fromisoformat(until).astimezone()
+    if moment.date() == datetime.date.today():
+        return moment.strftime("%H:%M")
+    return moment.strftime("%Y-%m-%d %H:%M")
+
+
+class TestHoldEndPoint(ReportTestCase):
+    """The loop carries out the end point of a hold that jig hold --until and jig unhold
+    --until wrote, and jig orch status shows it.
+
+    The hold folder and the root of the end point file are the test's own, and the loop
+    reads the end point at an activity poll of one second.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.hold_dir = self.tmp / "hold"
+        self.hold_dir.mkdir()
+        self.hold = self.hold_dir / PROJECT
+        self.end = self.srv / "hold" / f"{PROJECT}.until"
+
+    def base_env(self):
+        env = super().base_env()
+        env.update(JIG_ORCH_ACTIVITY="1", JIG_HOLD_DIR=str(self.hold_dir))
+        return env
+
+    def tool(self, name, *args):
+        result = run([ROOT / "libexec" / f"jig-{name}", PROJECT, *args], env=self.base_env())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def line(self):
+        return self.read(self.hold).rstrip("\n")
+
+    def came(self, text):
+        self.until(lambda: f"hold: {PROJECT} {text}" in self.events(), what=f"the line {text}")
+
+    def still_held(self):
+        line = (f"hold: {PROJECT} still held: the hold file holds a hold that this end "
+                f"point does not own")
+        return self.events().count(line)
+
+    def after_the_end_point(self):
+        """Wait one second, so that a log commit comes later than the end point by its
+        commit time, which git keeps in whole seconds."""
+        time.sleep(1.1)
+
+    def test_unhold_until_an_id_holds_again_at_its_report_ok_and_not_at_needs_spec(self):
+        # The report NEEDS SPEC of u7 changes nothing; at its report OK the loop holds
+        # with its own line and removes the end point. A hold until a time then takes
+        # over that line, and at that time the loop removes the hold.
+        self.hold.write_text("held 2026-12-01T10:00:00+00:00\n", encoding="utf-8")
+        self.start()
+        self.tool("unhold", "--until", "u7")
+        self.assertFalse(self.hold.exists())
+        self.assertTrue(self.end.exists())
+        self.after_the_end_point()
+        self.push_log("u7", "NEEDS SPEC: IQ-1")
+        self.until(lambda: "report: u7 NEEDS SPEC" in self.events(), what="the report line")
+        self.settle()
+        self.assertFalse(self.hold.exists())
+        self.assertTrue(self.end.exists())
+        self.push_log("u7", "OK: done")
+        self.came("held: u7 reported OK")
+        self.assertRegex(self.line(), r"^held \S+ at the end point hold-at-ok u7$")
+        self.assertFalse(self.end.exists())
+        until = later(3)
+        self.tool("hold", "--until", until)
+        self.assertRegex(self.line(), r"^held \S+ until " + re.escape(until) + "$")
+        self.came(f"unheld: the time {clock(until)} came")
+        self.assertFalse(self.hold.exists())
+
+    def test_hold_until_a_time_unholds_at_the_first_poll_after_that_time(self):
+        self.start()
+        until = later(3)
+        self.tool("hold", "--until", until)
+        self.assertRegex(self.line(), r"^held \S+ until " + re.escape(until) + "$")
+        self.came(f"unheld: the time {clock(until)} came")
+        self.assertGreaterEqual(datetime.datetime.now().astimezone(),
+                                datetime.datetime.fromisoformat(until))
+        self.assertFalse(self.hold.exists())
+        self.assertFalse(self.end.exists())
+
+    def test_a_hold_line_that_the_end_point_does_not_own_stays(self):
+        # First the test writes another line over the owned one, then a plain hold comes
+        # before the hold until a time: each time the hold stays, with the line still
+        # held, and the end point is used up.
+        self.start()
+        self.tool("hold", "--until", later(3))
+        self.hold.write_text("held by the weekly credit stop\n", encoding="utf-8")
+        self.until(lambda: self.still_held() == 1, what="the line still held")
+        self.assertEqual(self.line(), "held by the weekly credit stop")
+        self.assertFalse(self.end.exists())
+        self.tool("unhold")
+        self.tool("hold")
+        plain = self.line()
+        self.tool("hold", "--until", later(3))
+        self.assertEqual(self.line(), plain)
+        self.until(lambda: self.still_held() == 2, what="the second line still held")
+        self.assertEqual(self.line(), plain)
+        self.assertFalse(self.end.exists())
+
+    def test_unhold_until_a_time_holds_again_at_that_time(self):
+        self.hold.write_text("held 2026-12-01T10:00:00+00:00\n", encoding="utf-8")
+        self.start()
+        until = later(3)
+        self.tool("unhold", "--until", until)
+        self.assertFalse(self.hold.exists())
+        self.came(f"held: the time {clock(until)} came")
+        self.assertRegex(self.line(),
+                         r"^held \S+ at the end point hold-at " + re.escape(until) + "$")
+        self.assertFalse(self.end.exists())
+
+    def test_a_loop_that_starts_after_an_end_point_came_acts_at_its_first_poll(self):
+        # Both end points came while no loop ran: the time of a hold until a time, and
+        # then the report OK of an ID.
+        until = later(2)
+        self.tool("hold", "--until", until)
+        self.until(lambda: datetime.datetime.now().astimezone()
+                   > datetime.datetime.fromisoformat(until), what="the time")
+        self.start()
+        self.came(f"unheld: the time {clock(until)} came")
+        self.assertFalse(self.hold.exists())
+        self.orch("stop")
+        self.until(lambda: not self.loop_runs(), what="the end of the loop")
+        self.tool("unhold", "--until", "u7")
+        self.after_the_end_point()
+        self.push_log("u7", "OK: done")
+        self.start()
+        self.came("held: u7 reported OK")
+        self.assertRegex(self.line(), r"^held \S+ at the end point hold-at-ok u7$")
+
+    def test_after_a_reboot_the_loop_writes_the_owned_hold_line_again(self):
+        # A reboot empties the hold folder, which the host makes again; the end point
+        # file is on disk and stays, and its time has not come.
+        self.tool("hold", "--until", later(600))
+        owned = self.line()
+        shutil.rmtree(self.hold_dir)
+        self.hold_dir.mkdir()
+        self.start()
+        self.until(self.hold.exists, what="the hold file")
+        self.assertEqual(self.line(), owned)
+        self.assertTrue(self.end.exists())
+
+    def test_an_end_point_file_that_does_not_parse_gets_one_log_line(self):
+        self.end.parent.mkdir(parents=True)
+        self.end.write_text("next sunday\n", encoding="utf-8")
+        self.hold.write_text("held 2026-12-01T10:00:00+00:00\n", encoding="utf-8")
+        self.start()
+        self.until(lambda: "does not parse" in self.log(), what="the log line")
+        time.sleep(QUIET)
+        self.assertEqual(self.log().count("does not parse"), 1, self.log())
+        self.assertEqual(self.line(), "held 2026-12-01T10:00:00+00:00")
+        self.assertTrue(self.end.exists())
+        self.assertEqual([line for line in self.events() if line.startswith("hold:")], [])
+
+    def test_status_prints_each_form_of_the_hold_line(self):
+        def shown():
+            result = self.orch("status")
+            prefix = f"jig orch: {PROJECT}: "
+            lines = [line[len(prefix):] for line in result.stdout.splitlines()
+                     if line.startswith(f"{prefix}hold: ")]
+            self.assertEqual(len(lines), 1, result.stdout)
+            self.assertIn(f"{prefix}waiting: ", result.stdout.split(lines[0])[0])
+            return lines[0]
+
+        self.assertEqual(shown(), "hold: not held")
+        self.tool("hold")
+        self.assertEqual(shown(), f"hold: held ({self.line()})")
+        self.tool("unhold", "--until", "u7")
+        self.assertEqual(shown(), "hold: not held until u7 reports OK, then held")
+        soon = later(600)
+        self.tool("unhold", "--until", soon)
+        self.assertEqual(shown(), f"hold: not held until {clock(soon)}, then held")
+        result = self.tool("hold", "--until", soon)
+        self.assertEqual(shown(), f"hold: held ({self.line()}) until {clock(soon)}, then unheld")
+        self.assertEqual(result.stdout.splitlines()[-1], shown())
+        tomorrow = later(26 * 3600)
+        self.tool("hold", "--until", tomorrow)
+        self.assertEqual(shown(), f"hold: held ({self.line()}) until {tomorrow[:10]} "
+                                  f"{tomorrow[11:16]}, then unheld")

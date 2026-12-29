@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Clear a project's hold, so that the next run of jig batch can start units again.
 
-usage: jig unhold <project>
+usage: jig unhold <project> [--until <ID> | --until <time>]
 
-It removes the file that jig hold wrote; jig hold holds the details.
+It removes the file that jig hold wrote, and the end point of the hold when there is
+one. With --until it writes an end point at which the project is held again: the
+report OK of the unit <ID>, or the time <time>, YYYY-MM-DDTHH:MM with optional :SS and
+an optional offset such as -08:00. jig hold holds the details.
 Exits 0 when the hold is cleared or was not set, 1 on a refusal, 2 on a usage error.
 """
 

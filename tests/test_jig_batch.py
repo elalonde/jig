@@ -207,8 +207,9 @@ class BatchCase(UnitsTestCase):
         self.tree = self.tmp / "tree"
         (self.tree / "libexec").mkdir(parents=True)
         (self.tree / "lib").symlink_to(ROOT / "lib")
-        shutil.copy(ROOT / "libexec" / "jig-batch", self.tree / "libexec" / "jig-batch")
-        double = DOUBLE.replace("@REAL_CLOSE@", str(ROOT / "libexec" / "jig-close")) \
+        for name in ("jig-batch", "jig-hold", "jig-unhold"):
+            shutil.copy(ROOT / "libexec" / name, self.tree / "libexec" / name)
+        double =DOUBLE.replace("@REAL_CLOSE@", str(ROOT / "libexec" / "jig-close")) \
             .replace("@LIMIT@", str(LIMIT)).replace("@POLL@", str(POLL))
         for name in ("start", "wait", "report", "close"):
             path = self.tree / "libexec" / f"jig-{name}"
@@ -221,6 +222,14 @@ class BatchCase(UnitsTestCase):
         self.hold_dir.mkdir()
         self.prompts = self.home / "ws" / "prompts" / "jig"
         self.prompts.mkdir(parents=True)
+        self.srv = self.tmp / "srv"
+
+    def base_env(self, **extra):
+        # jig batch reads the end point of a hold under JIG_SRV at each report OK, and
+        # must never read the host's.
+        # The setup of the base class calls this before self.srv is set.
+        extra.setdefault("JIG_SRV", str(self.tmp / "srv"))
+        return super().base_env(**extra)
 
     def prompt(self, unit, account="implementer", role="impl"):
         (self.prompts / f"{unit}.md").write_text(
@@ -1002,6 +1011,42 @@ class BatchOtherBatchTest(BatchEventsCase):
         self.assertEqual(result.returncode, 13, result.stdout + result.stderr)
         self.assertIn("not started a1: its depends-on ID b1 is not closed OK", result.stdout)
         self.assertEqual(self.calls(), [])
+
+
+class BatchHoldEndPointTest(BatchEventsCase):
+    """jig unhold --until <ID> writes an end point that jig batch carries out at the
+    report OK of that ID."""
+
+    def unhold_until(self, unit):
+        (self.hold_dir / "jig").write_text("held 2026-12-01T10:00:00+00:00\n")
+        unhold = run([self.tree / "libexec" / "jig-unhold", "jig", "--until", unit],
+                     env=self.base_env(JIG_HOLD_DIR=str(self.hold_dir)))
+        self.assertEqual(unhold.returncode, 0, unhold.stderr)
+        self.assertFalse((self.hold_dir / "jig").exists())
+
+    def test_the_report_ok_that_the_end_point_names_holds_before_the_next_start(self):
+        # At the report OK of u7 the batch holds the project before u8 starts, takes
+        # the end point away, appends the event line, and stops as at a hold.
+        self.unhold_until("u7")
+        result = self.batch(self.row("u7"), self.row("u8"))
+        self.assert_stopped(result, 5, "jig is held")
+        self.assertEqual(self.calls(), self.one_unit("u7"))
+        line = (self.hold_dir / "jig").read_text(encoding="utf-8")
+        self.assertRegex(line, r"^held \S+ at the end point hold-at-ok u7\n$")
+        self.assertFalse((self.srv / "hold" / "jig.until").exists())
+        self.assertIn("hold: jig held: u7 reported OK", self.event_lines())
+        self.assertIn("hold: jig held: u7 reported OK", result.stdout)
+
+    def test_the_report_of_another_row_or_not_ok_leaves_the_end_point(self):
+        # u7 reports NEEDS SPEC and u8 reports OK; the end point names u7, so nothing
+        # is held and the end point stays for the loop.
+        self.unhold_until("u7")
+        self.control("status-u7", "NEEDS_SPEC:_IQ-1")
+        result = self.batch(self.row("u7"), self.row("u8"))
+        self.assertEqual(result.returncode, 13, result.stdout + result.stderr)
+        self.assertEqual(self.calls(), self.one_unit("u7") + self.one_unit("u8"))
+        self.assertFalse((self.hold_dir / "jig").exists())
+        self.assertTrue((self.srv / "hold" / "jig.until").exists())
 
 
 class BatchDependsTest(BatchCase):

@@ -1106,16 +1106,18 @@ class TestStatusLines(OrchTestCase):
                                    f"waited on since {orch.stamp(now)}: a block")
 
     def test_status_prints_the_line_of_the_waiting_file_or_none(self):
-        # With no waiting file the last line says none; with one, it is the file's line
-        # as the orchestrator wrote it, whatever its time.
+        # With no waiting file the line before the hold line, which comes last, says
+        # none; with one, it is the file's line as the orchestrator wrote it, whatever
+        # its time.
         orch_files = self.reviews / "orch"
         orch_files.mkdir()
         result = self.orch("status")
-        self.assertEqual(result.stdout.splitlines()[-1], f"jig orch: {PROJECT}: waiting: none")
+        self.assertEqual(result.stdout.splitlines()[-2], f"jig orch: {PROJECT}: waiting: none")
+        self.assertTrue(result.stdout.splitlines()[-1].startswith(f"jig orch: {PROJECT}: hold: "))
         line = "2026-11-19T20:41:07-08:00 waits on Eric: the yes for the release"
         (orch_files / "waiting").write_text(line + "\n", encoding="utf-8")
         result = self.orch("status")
-        self.assertEqual(result.stdout.splitlines()[-1],
+        self.assertEqual(result.stdout.splitlines()[-2],
                          f"jig orch: {PROJECT}: waiting: {line}")
 
 
