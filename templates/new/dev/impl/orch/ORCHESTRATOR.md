@@ -669,6 +669,32 @@ line above it that names the account and the machine.
   `# as @OWNER@ on <machine>` above the line `jigblock @PROJECT@ <ID> <hash>`.
   `jigblock` checks the hash, runs the block, and copies the readback to the
   same path by scp.
+- A block that needs Eric's own terminal, for example for a login that reads
+  the terminal, cannot run behind the pipe of `jig run`; Eric runs it with
+  `bash`. Write such a block so that it sends its readback to
+  `jig readback @PROJECT@ <ID>` at each exit, also at an early one: the block
+  appends one line for each step to a temporary file of its own, the name of
+  the step and its exit code, and a trap on `EXIT` sends that file to
+  `jig readback @PROJECT@ <ID>`. So a step that fails, an exit by `set -e` and
+  a Ctrl-C each still give a readback, with the exit code of the step that
+  ended the block. The readback never holds a secret: no token, no password,
+  and no output of a command that can print one. The other rules of this
+  part hold for such a block, and its readback still proves every step that
+  ran, in order. Its frame:
+
+  ```bash
+  set -e
+  steps=$(mktemp)
+  trap 'echo "exit: $?" >>"$steps"
+    jig readback @PROJECT@ <ID> <"$steps"; rm -f -- "$steps"' EXIT
+  step() {
+    local code=0
+    "${@:2}" || code=$?
+    echo "$1: exit $code" >>"$steps"
+    return "$code"
+  }
+  step "the login" gh auth login
+  ```
 - First line `# <ID>  as <account> on <machine> — role: <role>`; last line
   `# end <ID>`. No placeholders: ask for the missing fact first.
 - Every command that can read stdin gets `</dev/null` or its own input. sudo

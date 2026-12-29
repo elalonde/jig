@@ -1,0 +1,62 @@
+#!/bin/bash
+# Keep what a block sends on stdin as its readback, for a block that runs in
+# plain bash rather than under jig run.
+#
+# usage: jig readback <project> <ID>
+#
+# A block that needs the person's own terminal, for example for a login that
+# reads it, cannot run behind the pipe of jig run, so the person runs it with
+# bash. Such a block appends one line per step, with its exit code, to a file
+# of its own, and a trap on EXIT sends that file here. This writes it to
+# <root>/out/<project>/<ID>.txt, the readback that jig run writes and that the
+# supervisor announces as "readback: <ID>"; JIG_SRV names <root> (default
+# /srv/jig).
+#
+# The project and the ID must have the forms that jig run accepts. A stdin that
+# is a terminal is refused, since a person who starts this by hand with no input
+# would otherwise wait on a prompt that never comes. An empty stdin gives an
+# empty readback. Exits 0 when the readback is in place, 1 on a refusal or a
+# failed write, with one line on stderr and no readback written, and 2 for a
+# usage error.
+set -euo pipefail
+
+root=${JIG_SRV:-/srv/jig}
+
+usage() {
+    echo "usage: jig readback <project> <ID>" >&2
+    exit 2
+}
+
+refuse() {
+    echo "jig readback: $*; no readback written" >&2
+    exit 1
+}
+
+[ "$#" -eq 2 ] || usage
+project=$1
+id=$2
+# The same two forms as jig run, so that a name either tool accepts names the
+# same readback file, and no name reaches outside the out directory.
+[[ "$project" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || refuse "bad project: $project"
+[[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || refuse "bad ID: $id"
+if [ -t 0 ]; then
+    echo "jig readback: stdin is a terminal; send the readback with a pipe" >&2
+    exit 1
+fi
+
+out_dir=$root/out/$project
+readback=$out_dir/$id.txt
+# As with jig run, the text goes to a dot name, which the supervisor does not
+# watch, and gets its own name only once stdin has ended, so the supervisor
+# never announces half a readback. A new file each time gives a readback sent
+# again a new inode, which the supervisor announces again.
+partial=$out_dir/.$id.txt
+{ mkdir -p -- "$out_dir"; } 2>/dev/null || refuse "cannot make $out_dir"
+if ! { rm -f -- "$partial" && cat >"$partial"; } 2>/dev/null; then
+    rm -f -- "$partial" 2>/dev/null || true
+    refuse "cannot write $partial"
+fi
+if ! { mv -f -- "$partial" "$readback"; } 2>/dev/null; then
+    rm -f -- "$partial" 2>/dev/null || true
+    refuse "cannot rename $partial to $readback"
+fi

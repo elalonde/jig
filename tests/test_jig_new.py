@@ -1005,6 +1005,20 @@ class JigNewTest(JigNewCase):
                       "a future failure", made)
         self.assertNotIn("at the release commit", made)
 
+    def test_standing_prompt_gives_the_readback_rule_of_a_block_in_plain_bash(self):
+        # A block that Eric runs with bash writes no readback of its own, so the
+        # orchestrator would never wake when it ends; the part on blocks tells it to send
+        # the step file to jig readback from a trap on EXIT, and to keep secrets out.
+        part = self.flat_part("## Blocks", "## Inbox")
+        for line in ("Write such a block so that it sends its readback to `jig readback "
+                     "demo <ID>` at each exit, also at an early one:",
+                     "the block appends one line for each step to a temporary file of its "
+                     "own, the name of the step and its exit code, and a trap on `EXIT` "
+                     "sends that file to `jig readback demo <ID>`.",
+                     "The readback never holds a secret: no token, no password, and no "
+                     "output of a command that can print one."):
+            self.assertIn(line, part)
+
     def test_standing_prompt_reads_the_report_file_of_a_unit_that_stopped_at_exit_9(self):
         # A unit that could not push writes its report into the reviews directory, and
         # the orchestrator reads it there also when the wait ends with exit 9.

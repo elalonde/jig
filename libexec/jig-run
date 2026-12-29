@@ -9,6 +9,10 @@
 # names <root> (default /srv/jig).
 # <hash> is the first 8 hex digits of the block's sha256. The exit code is
 # the block's, or 1 when nothing ran, or 2 for a usage error.
+#
+# A block that needs the person's own terminal cannot run behind the pipe
+# below; it runs in plain bash and sends its readback to the same path with
+# jig readback.
 set -euo pipefail
 
 root=${JIG_SRV:-/srv/jig}
@@ -27,6 +31,7 @@ refuse() {
 project=$1
 id=$2
 want=${3,,}
+# jig readback accepts the same two forms; change them in both tools at once.
 [[ "$project" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || refuse "bad project: $project"
 [[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || refuse "bad ID: $id"
 [[ "$want" =~ ^[0-9a-f]{8}$ ]] || refuse "bad hash: $3 (8 hex digits)"
