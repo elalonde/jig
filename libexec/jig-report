@@ -32,7 +32,10 @@ was written during the current run. A checks: or context: value other than none 
 the unit's and stays as written.
 
 The filled report is committed alone as "report: <ID>" in the orchestrator's clone and
-pushed. A refused push gets one fetch and one rebase with --autostash, so an uncommitted
+pushed. The exit code of git commit alone says whether that commit was made: when the
+git add before it fails and the commit works, the commit is pushed as any other; when
+the commit fails, the report file is put back as at HEAD and the refusal has the
+failure kind commit, with no local commit. A refused push gets one fetch and one rebase with --autostash, so an uncommitted
 change in the clone, such as the idle lines that jig orch appends to
 impl/orch/updates.log, stays in place and uncommitted. When a "report: <ID>" commit already follows the newest "log: <ID>", this says
 so and does nothing. Before it reads the report, the clone is brought to origin by a
@@ -490,10 +493,15 @@ def commit_report(clone, branch, unit, lines):
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     message = f"report: {unit}\n\n{start.CO_AUTHOR}"
     # With nothing to fill the commit is empty, and it still marks the report as checked.
-    added = helpers.git(clone, "add", "--", report_path(unit))
+    # The add only stages the file for a reader of the index; commit --only reads the
+    # working file itself. An add can fail while another git command holds the index
+    # for a moment, and the commit after it still works. Refusing then would leave that
+    # commit local, unpushed, where the next jig report refuses it, so only the commit
+    # decides.
+    helpers.git(clone, "add", "--", report_path(unit))
     committed = helpers.git(clone, "commit", "-q", "--allow-empty", "-m", message,
                             "--only", "--", report_path(unit))
-    if added.returncode != 0 or committed.returncode != 0:
+    if committed.returncode != 0:
         helpers.git(clone, "checkout", "-q", "HEAD", "--", report_path(unit))
         refuse("commit", f"cannot commit {report_path(unit)}: {helpers.last_line(committed)}")
     push(clone, branch)

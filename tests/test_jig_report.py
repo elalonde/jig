@@ -1,6 +1,7 @@
 import datetime
 import json
 import os
+import shutil
 import subprocess
 import time
 
@@ -581,6 +582,68 @@ class ReportRefusalTest(ReportCase):
     def test_report_rejects_a_bad_id_as_a_usage_error(self):
         result = self.report(unit="TooLong7")
         self.assertEqual(result.returncode, 2, result.stderr)
+
+
+# A git that fails the first "add" or "commit" of the clone while a flag file of that
+# name is there, as when another git command holds the index for a moment, and uses the
+# flag up; every other call runs the real git.
+FLAKY_GIT = """#!/bin/bash
+args=("$@")
+while [ "${#args[@]}" -gt 1 ] && { [ "${args[0]}" = -C ] || [ "${args[0]}" = -c ]; }; do
+    args=("${args[@]:2}")
+done
+flag="@FLAGS@/fail-${args[0]:-none}"
+if [ -e "$flag" ]; then
+    rm -f -- "$flag"
+    echo "fatal: Unable to create '.git/index.lock': File exists." >&2
+    exit 128
+fi
+exec @GIT@ "$@"
+"""
+
+
+class ReportCommitDecisionTest(ReportCase):
+    def setUp(self):
+        super().setUp()
+        self.flags = self.tmp / "git-flags"
+        self.flags.mkdir()
+        self.script("git", FLAKY_GIT.replace("@FLAGS@", str(self.flags))
+                    .replace("@GIT@", shutil.which("git")))
+
+    def fail_next(self, subcommand):
+        (self.flags / f"fail-{subcommand}").touch()
+
+    def assert_clone_at(self, commit):
+        """The orchestrator's clone is at that commit, with no change and no local commit."""
+        self.assertEqual(self.ok(["git", "-C", self.orch_clone, "rev-parse", "HEAD"]), commit)
+        self.assertEqual(self.ok(["git", "-C", self.orch_clone, "status", "--porcelain"]), "")
+
+    def test_a_failed_add_before_a_commit_that_works_still_pushes_the_report(self):
+        # The add of the filled report fails and the commit after it works: the report
+        # commit reaches origin, and the clone keeps no local commit and no change.
+        self.begin()
+        self.exit_file("demo-make-check.exit", 0)
+        self.push_report()
+        self.fail_next("add")
+        result = self.report()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.flags / "fail-add").exists(), "the add did not run")
+        self.assertEqual(self.origin_subjects()[0], "report: demo")
+        self.assertEqual(self.header(6), "checks: make-check=0")
+        self.assert_clone_at(self.origin_head())
+
+    def test_a_failed_commit_restores_the_report_and_refuses(self):
+        # The add and the commit both fail: the refusal names the commit, the report
+        # file is as at HEAD, and neither origin nor the clone has a report commit.
+        self.begin()
+        self.exit_file("demo-make-check.exit", 0)
+        before = self.push_report()
+        self.fail_next("add")
+        self.fail_next("commit")
+        result = self.report()
+        self.assert_refused_unchanged(result, "commit", before)
+        self.assertFalse((self.flags / "fail-commit").exists(), "the commit did not run")
+        self.assert_clone_at(before)
 
 
 class ReportWorkerAloneTest(ReportCase):
