@@ -576,6 +576,38 @@ class BatchEventsCase(BatchCase):
     def spec_row(self, unit, depends="-"):
         return self.row(unit, depends=depends, account="specwriter", role="spec")
 
+    def start_batch(self, name, *rows, delay="0", **extra):
+        """Start jig batch on a file of the rows in the background; return the process,
+        the path of its batch file and the file of its output."""
+        path = self.tmp / name
+        path.write_text("".join(row + "\n" for row in rows), encoding="utf-8")
+        output = self.tmp / f"{name}.out"
+        env = self.base_env(DOUBLE_CLONE=str(self.seed), JIG_HOLD_DIR=str(self.hold_dir),
+                            JIG_BATCH_CLOSE_DELAY=delay, **extra)
+        with open(output, "w", encoding="utf-8") as stream:
+            process = subprocess.Popen([self.tree / "libexec" / "jig-batch", "jig", path],
+                                       env=env, stdout=stream, stderr=subprocess.STDOUT)
+
+        def end():
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+        self.addCleanup(end)
+        return process, path, output
+
+    def until(self, test, what):
+        if not wait_for(test):
+            self.fail(f"{what} did not come within {LIMIT} s")
+
+    def another_batch(self):
+        """Return the pid of a process that looks like a running jig batch."""
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
+                                    "jig-batch"])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process.pid
+
 
 class BatchAtOnceTest(BatchEventsCase):
     """Rows of different accounts run at the same time; one account runs one row."""
@@ -588,14 +620,6 @@ class BatchAtOnceTest(BatchEventsCase):
     def first_report(self):
         return next(index for index, call in enumerate(self.calls())
                     if call.startswith("report "))
-
-    def another_batch(self):
-        """Return the pid of a process that looks like a running jig batch."""
-        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)",
-                                    "jig-batch"])
-        self.addCleanup(process.wait)
-        self.addCleanup(process.kill)
-        return process.pid
 
     def test_a_spec_row_and_an_implementer_row_with_no_dependency_start_at_once(self):
         # The spec row's wait runs on until the implementer row has started, so a batch
@@ -721,30 +745,6 @@ class BatchFreeAccountTest(BatchEventsCase):
         self.ours = self.batch_dir / "jig-implementer"
         self.spec_file = self.batch_dir / "jig-specwriter"
 
-    def start_batch(self, name, *rows, delay="0"):
-        """Start jig batch on a file of the rows in the background; return the process,
-        the path of its batch file and the file of its output."""
-        path = self.tmp / name
-        path.write_text("".join(row + "\n" for row in rows), encoding="utf-8")
-        output = self.tmp / f"{name}.out"
-        env = self.base_env(DOUBLE_CLONE=str(self.seed), JIG_HOLD_DIR=str(self.hold_dir),
-                            JIG_BATCH_CLOSE_DELAY=delay)
-        with open(output, "w", encoding="utf-8") as stream:
-            process = subprocess.Popen([self.tree / "libexec" / "jig-batch", "jig", path],
-                                       env=env, stdout=stream, stderr=subprocess.STDOUT)
-
-        def end():
-            if process.poll() is None:
-                process.kill()
-            process.wait()
-
-        self.addCleanup(end)
-        return process, path, output
-
-    def until(self, test, what):
-        if not wait_for(test):
-            self.fail(f"{what} did not come within {LIMIT} s")
-
     def freed_at_close(self, unit, reports):
         """Wait until the batch has run jig report on the unit that many times, check
         that the file of the implementer account is still there in the delay before
@@ -864,6 +864,144 @@ class BatchFreeAccountTest(BatchEventsCase):
         calls = self.calls()
         self.assertNotIn("start c1", calls)
         self.assertLess(calls.index("report b1"), calls.index("start a2"), calls)
+
+
+class BatchOtherBatchTest(BatchEventsCase):
+    """A row whose depends-on ID is a row of another batch that runs now waits for it.
+
+    The batch A runs in the implementer account and B in the spec account, each in the
+    background, and each looks at origin every half second while a row waits.
+    """
+
+    LOOK = "0.5"
+
+    def setUp(self):
+        super().setUp()
+        self.go = self.tmp / "go"
+
+    def start(self, name, *rows):
+        return self.start_batch(name, *rows, JIG_BATCH_LOOK=self.LOOK)
+
+    def text(self, output):
+        return output.read_text(encoding="utf-8")
+
+    def finish(self, process, output, code):
+        """Wait for the background batch to end and check its exit code."""
+        try:
+            process.wait(timeout=LIMIT)
+        except subprocess.TimeoutExpired:
+            self.fail(f"the batch did not end within {LIMIT} s:\n{self.text(output)}")
+        self.assertEqual(process.returncode, code, self.text(output))
+
+    def b1_runs(self):
+        """Start the batch B with the row b1, which runs until the file go is written."""
+        self.wait_until("b1", self.go, "go")
+        b, b_path, b_output = self.start("b.tsv", self.spec_row("b1"))
+        self.until(lambda: "start b1" in self.calls(), "the start of b1")
+        return b, b_path, b_output
+
+    def test_a_row_waits_while_the_row_of_another_batch_runs_and_starts_after_its_close(self):
+        # a1 depends on b1 of B. While b1 runs, a1 does not start, and A keeps its
+        # account file. Once B closes b1 OK, a1 starts and A ends with 0.
+        b, b_path, b_output = self.b1_runs()
+        a, _, a_output = self.start("a.tsv", self.row("a1", depends="b1"))
+        self.until(lambda: f"waits a1: its depends-on ID b1 is a row of the running batch "
+                           f"{b_path}" in self.text(a_output), "the wait of a1")
+        time.sleep(QUIET)
+        self.assertNotIn("start a1", self.calls())
+        self.assertTrue((self.batch_dir / "jig-implementer").exists())
+        self.assertIsNone(a.poll())
+        self.go.write_text("go", encoding="utf-8")
+        self.finish(b, b_output, 0)
+        self.finish(a, a_output, 0)
+        calls = self.calls()
+        self.assertLess(calls.index("close b1"), calls.index("start a1"), calls)
+        self.assertIn("close a1", calls)
+
+    def test_a_row_does_not_start_when_the_row_it_waits_for_ends_not_ok(self):
+        # b1 reports NEEDS SPEC, so B frees its account and ends with 13. a1 then
+        # waits for no running batch and does not start, and A ends with 13 too.
+        self.control("status-b1", "NEEDS_SPEC:_IQ-1")
+        b, _, b_output = self.b1_runs()
+        a, _, a_output = self.start("a.tsv", self.row("a1", depends="b1"))
+        self.until(lambda: "waits a1" in self.text(a_output), "the wait of a1")
+        self.go.write_text("go", encoding="utf-8")
+        self.finish(b, b_output, 13)
+        self.finish(a, a_output, 13)
+        self.assertIn("not started a1: its depends-on ID b1 is not closed OK",
+                      self.text(a_output))
+        self.assertNotIn("start a1", self.calls())
+
+    def test_an_id_of_no_running_batch_gives_the_line_not_started_at_once(self):
+        # x9 is a row of no batch and not closed OK. A does not wait for B, which runs
+        # on, and ends at once with 13.
+        b, _, b_output = self.b1_runs()
+        a, _, a_output = self.start("a.tsv", self.row("a1", depends="x9"))
+        self.finish(a, a_output, 13)
+        self.assertIn("not started a1: its depends-on ID x9 is not closed OK",
+                      self.text(a_output))
+        self.assertIsNone(b.poll())
+        self.go.write_text("go", encoding="utf-8")
+        self.finish(b, b_output, 0)
+
+    def test_two_batches_whose_rows_wait_for_each_other_each_start_neither_row(self):
+        # a1 depends on b1 and b1 on a1. Both batches have made their account files
+        # before either looks at origin, because the test holds the lock of the clone
+        # until then. Each writes its own line of the cycle, starts its other row, and
+        # ends with 13 once that row is done.
+        holder = hold_clone_lock(self, self.base_env(), project="jig")
+        self.wait_until("a2", self.go, "go")
+        self.wait_until("b2", self.go, "go")
+        a, a_path, a_output = self.start("a.tsv", self.row("a1", depends="b1"),
+                                         self.row("a2"))
+        b, b_path, b_output = self.start("b.tsv", self.spec_row("b1", depends="a1"),
+                                         self.spec_row("b2"))
+        self.until(lambda: (self.batch_dir / "jig-implementer").exists()
+                   and (self.batch_dir / "jig-specwriter").exists(), "both account files")
+        holder.kill()
+        self.until(lambda: "start a2" in self.calls() and "start b2" in self.calls(),
+                   "the starts of a2 and b2")
+        self.go.write_text("go", encoding="utf-8")
+        self.finish(a, a_output, 13)
+        self.finish(b, b_output, 13)
+        self.assertIn(f"not started a1: its depends-on ID b1 of the running batch {b_path} "
+                      f"waits for this batch", self.text(a_output))
+        self.assertIn(f"not started b1: its depends-on ID a1 of the running batch {a_path} "
+                      f"waits for this batch", self.text(b_output))
+        self.assertNotIn("start a1", self.calls())
+        self.assertNotIn("start b1", self.calls())
+
+    def test_a_wait_for_a_row_that_waits_for_a_row_that_ended_not_ok_is_no_wait(self):
+        # b1 of B depends on a0 of A, and a1 of A on b1. a0 reports NEEDS SPEC, so b1
+        # can never be closed OK while A runs, and B would wait for A as long as A
+        # waits for B. A sees this, does not start a1 and ends; then a0 is a row of no
+        # running batch, and B does not start b1 and ends too.
+        self.control("status-a0", "NEEDS_SPEC:_IQ-1")
+        self.wait_until("a0", self.go, "go")
+        a, _, a_output = self.start("a.tsv", self.row("a0"), self.row("a1", depends="b1"))
+        self.until(lambda: "start a0" in self.calls(), "the start of a0")
+        b, b_path, b_output = self.start("b.tsv", self.spec_row("b1", depends="a0"))
+        self.until(lambda: "waits b1" in self.text(b_output), "the wait of b1")
+        self.go.write_text("go", encoding="utf-8")
+        self.finish(a, a_output, 13)
+        self.finish(b, b_output, 13)
+        self.assertIn(f"not started a1: its depends-on ID b1 of the running batch {b_path} "
+                      f"waits for this batch", self.text(a_output))
+        self.assertIn("not started b1: its depends-on ID a0 is not closed OK",
+                      self.text(b_output))
+        self.assertNotIn("start a1", self.calls())
+        self.assertNotIn("start b1", self.calls())
+
+    def test_a_batch_file_of_another_batch_that_cannot_be_read_gives_no_rows(self):
+        # The account file names a running jig batch whose batch file is gone, so b1
+        # is a row of no running batch: a1 does not start, and A ends with 13.
+        pid = self.another_batch()
+        (self.batch_dir / "jig-specwriter").write_text(f"{pid} {self.tmp / 'gone.tsv'}\n",
+                                                       encoding="utf-8")
+        result = self.batch(self.row("a1", depends="b1"), JIG_BATCH_LOOK=self.LOOK)
+        self.assertEqual(result.returncode, 13, result.stdout + result.stderr)
+        self.assertIn("not started a1: its depends-on ID b1 is not closed OK", result.stdout)
+        self.assertEqual(self.calls(), [])
 
 
 class BatchDependsTest(BatchCase):

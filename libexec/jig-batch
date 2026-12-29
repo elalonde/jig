@@ -32,9 +32,31 @@ commit lands, then jig report.
 
 A row is ready when each ID it depends on is closed OK: its row reported OK in this
 run, or origin shows it closed OK as above. An ID that is not a row of the file names a
-task of another batch file or one that jig start started alone; jig batch does not wait
-for it, so the row does not start when origin does not show it closed OK. A row may
-depend on a row later in the file, and waits for it. jig batch starts every ready row
+task of another batch file or one that jig start started alone. When that ID is a row
+of another jig batch of the project that runs now, the row waits for it; else the row
+does not start when origin does not show it closed OK, with the line "not started
+<ID>: its depends-on ID <X> is not closed OK". A row may depend on a row later in the
+file, and waits for it.
+
+A row of another running batch. The other batches are found by their account files
+(below): each file whose pid is a running jig batch other than this one names its
+batch file, which is read as this batch reads its own, a relative path from the folder
+that the other batch runs in. A file that cannot be read or does not parse gives no
+rows. A waiting row is not ready, keeps its account, and keeps the batch from ending.
+While a row waits, the batch looks at origin at least every JIG_BATCH_LOOK seconds (60
+by default): it reads the account files first and then fetches and reads status.log,
+because the other batch writes the end line of a row at its close, before it removes
+its account file, so this order never misses the end of the row. Once status.log shows
+the ID closed OK, the row is ready. Once the ID is a row of no running batch and is
+still not closed OK, the row does not start, with the line above. Before each wait and
+at each look, the batch follows the depends-on IDs from the row that it waits for,
+through its own rows and the rows of each running batch file. When they lead back to a
+row of this batch that waits for another batch, or to a row of this batch that will not
+end OK in this run, the two batches would wait for each other until one is stopped by
+hand. Then the row does not start, with the line "not started <ID>: its depends-on ID
+<X> of the running batch <batch file> waits for this batch", and the batch goes on with
+its other rows. Each batch of such a pair finds this by itself, so neither waits for the
+other. jig batch starts every ready row
 whose account has no running row of the batch, so a spec row and an implementer row can
 run at the same time, while two rows of one account never do; of two ready rows in one
 account, the one first in the file starts first. A report that passed jig report with
@@ -78,7 +100,7 @@ and a STOPPED report then gets no start again. When rows run at a stop, the batc
 appends "batch: <batch file> stopping: <the stop line>; waits for <ID> ..." to the event
 file below. It exits with the code of the first stop. A hold file stops the batch as
 soon as a row is left to start, also while other rows run. The batch ends when no row
-runs and none is ready.
+runs, none is ready and none waits for a row of another running batch.
 
 A pre-check or review session writes its findings to impl/log/<ID>-findings.md and
 commits the file with its report. Once such a row has reported OK, and again whenever a
@@ -195,6 +217,7 @@ import jig_clone_lock  # noqa: E402
 import jig_files  # noqa: E402
 import jig_load  # noqa: E402
 import jig_unit_log  # noqa: E402
+import jig_units  # noqa: E402
 import record_ids  # noqa: E402
 
 # jig close holds the prompt reader and the status.log and commit lookups, so the
@@ -273,6 +296,9 @@ END_GRACE_SECONDS = 10.0
 # How often the batch looks at its running jig wait processes, the hold file and the
 # closes that fall due. Each look reads only local state, so it costs next to nothing.
 LOOK_SECONDS = 0.2
+# While a row waits for a row of another running batch, the longest time between two
+# looks at origin, so that the row starts soon after the other row is closed OK.
+WAIT_LOOK_SECONDS = 60.0
 # What a process holds in /proc/<pid>/cmdline when it is a jig batch.
 BATCH_COMMAND = b"jig-batch"
 # The signals that end a batch with the exit code 128 plus their number.
@@ -436,7 +462,20 @@ class Batch:
         self.origin = f"refs/remotes/origin/{self.branch}"
         self.clone_lock = jig_clone_lock.CloneLock(project, "batch", "-", self.clone)
         self.delay = close_delay()
-        self.hold = pathlib.Path(os.environ.get("JIG_HOLD_DIR", "/run/jig/hold")) / project
+        try:
+            self.wait_look = jig_units.setting("JIG_BATCH_LOOK", WAIT_LOOK_SECONDS)
+        except jig_units.Refused as error:
+            raise Stop(REFUSED, str(error).removeprefix("refused: ")) from error
+        # The running other batches as the last look found them, each as the batch file
+        # that its account file names and its rows by ID.
+        self.others = []
+        # The rows that the last look found waiting for a row of another running batch,
+        # and those whose wait was already announced on stdout.
+        self.waiting = set()
+        self.told_waits = set()
+        # Whether origin shows an ID closed OK, as the fetch of the current look saw it.
+        self.ok_seen = {}
+        self.hold =pathlib.Path(os.environ.get("JIG_HOLD_DIR", "/run/jig/hold")) / project
         self.batch_dir = pathlib.Path(os.environ.get("JIG_BATCH_DIR", "/run/jig/batch"))
         # The account files this batch made, by account, and the first line of each.
         self.claimed = {}
@@ -476,6 +515,7 @@ class Batch:
         return subprocess.run([str(LIBEXEC / f"jig-{name}"), *args], check=False).returncode
 
     def fetch(self):
+        self.ok_seen = {}
         try:
             closing.fetch(self.clone)
         except helpers.Refused as error:
@@ -492,8 +532,92 @@ class Batch:
         return jig_clone_lock.held(self.clone_lock, stop)
 
     def closed_ok(self, unit):
-        """Say whether origin shows the unit closed with status OK and a passed report."""
-        return jig_unit_log.closed_ok(self.clone, self.origin, unit)
+        """Say whether origin shows the unit closed with status OK and a passed report.
+
+        The answer is kept until the next fetch, because the test for a cycle of waits
+        asks about the same IDs many times in one look.
+        """
+        if unit not in self.ok_seen:
+            self.ok_seen[unit] = jig_unit_log.closed_ok(self.clone, self.origin, unit)
+        return self.ok_seen[unit]
+
+    def other_batches(self):
+        """Return each other jig batch of the project that runs now, as the batch file
+        that its account file names and its rows by ID.
+
+        Any one account file of a batch is enough to find it, because a batch removes
+        the file of an account that it no longer needs. A batch file that cannot be
+        read or does not parse gives no rows, and so does the batch of another project
+        whose name starts with this one: its rows name prompts of that project, which
+        the reader refuses here.
+        """
+        try:
+            names = sorted(entry.name for entry in self.batch_dir.iterdir()
+                           if entry.name.startswith(f"{self.project}-"))
+        except OSError:
+            return []
+        found, seen = [], {os.getpid()}
+        for name in names:
+            holder = running_batch(self.batch_dir / name)
+            if holder is None or holder[0] in seen:
+                continue
+            pid, shown = holder
+            seen.add(pid)
+            try:
+                where = pathlib.Path(os.readlink(f"/proc/{pid}/cwd"))
+                rows = read_batch(self.project, where / os.path.expanduser(shown))
+            except (OSError, Stop):
+                continue
+            found.append((shown, {row.unit: row for row in rows}))
+        return found
+
+    def other_row(self, unit):
+        """Return the batch file and the row of a running other batch that has the ID,
+        or None when no running other batch has it."""
+        for shown, rows in self.others:
+            if unit in rows:
+                return shown, rows[unit]
+        return None
+
+    def waits_for_other(self, row):
+        """Say whether a row of this batch that has not run yet waits for a row of a
+        running other batch that origin does not show closed OK."""
+        return row.state == PENDING and any(
+            unit not in self.by_id and not self.closed_ok(unit)
+            and self.other_row(unit) is not None for unit in row.depends)
+
+    def comes_back(self, row, unit):
+        """Say whether a wait of the row for the ID of another running batch is a cycle.
+
+        The depends-on IDs are followed from that ID through the rows of this batch and
+        of every running batch file. The wait is a cycle when they reach a row of this
+        batch that waits for another batch, the row itself among them, or a row of this
+        batch that will not end OK in this run: the other batch then waits for this one
+        as long as this one waits for it. An ID that is closed OK, a row of this batch
+        that runs, reported OK or can start, and an ID of no running batch end a path,
+        because each of them ends its wait by itself.
+        """
+        seen, todo = set(), [unit]
+        while todo:
+            current = todo.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            own = self.by_id.get(current)
+            if own is not None:
+                if own is row or self.waits_for_other(own):
+                    return True
+                if own.state == FINISHED and own.unit not in self.reported_ok:
+                    return True
+                if own.state == PENDING:
+                    todo.extend(own.depends)
+                continue
+            if self.closed_ok(current):
+                continue
+            found = self.other_row(current)
+            if found is not None:
+                todo.extend(found[1].depends)
+        return False
 
     def close(self, account, unit, why=None):
         self.pending = [item for item in self.pending if item[1] != unit]
@@ -651,8 +775,8 @@ class Batch:
     def readiness(self, row):
         """Return True when every ID the row depends on is OK, False when one never will
         be, with a line that says why, and None while a row of the file it depends on
-        has not reported yet."""
-        waiting = False
+        has not reported yet or a row of another running batch is not closed OK yet."""
+        waiting, other_wait = False, None
         for unit in row.depends:
             if unit in self.reported_ok:
                 continue
@@ -662,6 +786,15 @@ class Batch:
                 continue
             if other is None and self.closed_ok(unit):
                 continue
+            found = self.other_row(unit) if other is None else None
+            if found is not None and self.comes_back(row, unit):
+                say(f"not started {row.unit}: its depends-on ID {unit} of the running batch "
+                    f"{found[0]} waits for this batch")
+                return False
+            if found is not None:
+                waiting = True
+                other_wait = other_wait or (unit, found[0])
+                continue
             if unit in self.needs_spec:
                 say(f"blocked {row.unit}: {unit} reported NEEDS SPEC")
             elif unit in self.stopped_out:
@@ -669,10 +802,16 @@ class Batch:
             elif unit in self.not_run:
                 say(f"blocked {row.unit}: {unit} did not run")
             else:
-                # jig batch does not wait for a task outside its file: the orchestrator
-                # starts the row again once that task is closed OK.
+                # A task that is no row of a running batch has no batch that would close
+                # it: the orchestrator starts the row again once that task is closed OK.
                 say(f"not started {row.unit}: its depends-on ID {unit} is not closed OK")
             return False
+        if other_wait is not None:
+            self.waiting.add(row.unit)
+            if row.unit not in self.told_waits:
+                self.told_waits.add(row.unit)
+                say(f"waits {row.unit}: its depends-on ID {other_wait[0]} is a row of the "
+                    f"running batch {other_wait[1]}")
         return None if waiting else True
 
     def next_ready(self):
@@ -682,7 +821,14 @@ class Batch:
             return self.next_ready_at_origin()
 
     def next_ready_at_origin(self):
-        """Find the next row with the lock of the clone held, for next_ready."""
+        """Find the next row with the lock of the clone held, for next_ready.
+
+        The account files are read before the fetch. The other batch writes the end
+        line of a row at its close and removes its account file only after that, so
+        an ID whose batch has ended is either closed OK in this fetch or truly not.
+        """
+        self.others = self.other_batches()
+        self.waiting = set()
         self.fetch()
         busy = {row.account for row in self.running()}
         for row in self.left_to_start():
@@ -775,8 +921,10 @@ class Batch:
 
     def look(self):
         """Wait until a jig wait exits, a close falls due or the project is held, and
-        take in what happened."""
+        take in what happened. While a row waits for another batch, it also returns once
+        the time between two looks at origin has passed."""
         self.start_waits()
+        until = time.monotonic() + self.wait_look if self.waits() else None
         while True:
             ended = self.ended_waits()
             for row, code in ended:
@@ -790,19 +938,27 @@ class Batch:
                 return
             if ended:
                 return
+            if until is not None and time.monotonic() >= until:
+                return
             if self.stop is None:
                 self.check_hold()
             time.sleep(LOOK_SECONDS)
 
+    def waits(self):
+        """Say whether a row waits for a row of another running batch; after a stop no
+        row starts, so no row waits."""
+        return self.stop is None and bool(self.waiting)
+
     def run(self):
-        """Run the rows until none runs and none is ready; return the first stop."""
+        """Run the rows until none runs, none is ready and none waits for another batch;
+        return the first stop."""
         while True:
             if self.stop is None:
                 try:
                     self.start_ready()
                 except Stop as stop:
                     self.stopping(stop)
-            if not self.running():
+            if not self.running() and not self.waits():
                 break
             self.free_accounts()
             try:
@@ -899,7 +1055,7 @@ class Batch:
         later. At the end of the batch the exit removes the files that are left, and
         its line ended: tells the orchestrator that all are free.
         """
-        if not self.running():
+        if not self.running() and not self.waits():
             return
         for account in list(self.claimed):
             if not self.holds(account):
