@@ -927,6 +927,32 @@ class BatchOtherBatchTest(BatchEventsCase):
         self.assertLess(calls.index("close b1"), calls.index("start a1"), calls)
         self.assertIn("close a1", calls)
 
+    def test_a_row_with_no_report_beside_a_waiting_row_stops_the_batch(self):
+        # a1 waits for b1 of B, which runs on, and a2 runs beside it. a2 is in a third
+        # account, because the batch passes over a row whose account is busy, and such
+        # a row does not count as waiting. The wait of a2 sees that a2 stopped with no
+        # report only after 2 seconds of its own life, as the real jig wait needs its
+        # quiet time, while A looks at origin every half second. Those looks leave the
+        # wait alone: it runs once and stops A with the code of a unit that stopped
+        # without a report while b1 still runs, and A prints no line that it ended the
+        # wait for a look at origin.
+        b, _, b_output = self.b1_runs()
+        self.control("sleep/wait-a2", " ".join(["2"] * 10))
+        self.control("codes/wait-a2", "9")
+        a, _, a_output = self.start("a.tsv", self.row("a1", depends="b1"),
+                                    self.row("a2", account="reviewer"))
+        self.finish(a, a_output, 8)
+        output = self.text(a_output)
+        self.assertIn("a2: the unit stopped without a report", output)
+        self.assertNotIn("for a look at origin", output)
+        calls = self.calls()
+        self.assertEqual(calls.count("wait a2"), 1, calls)
+        self.assertNotIn("ended wait a2", calls)
+        self.assertNotIn("close b1", calls)
+        self.assertNotIn("start a1", calls)
+        self.go.write_text("go", encoding="utf-8")
+        self.finish(b, b_output, 0)
+
     def test_a_row_does_not_start_when_the_row_it_waits_for_ends_not_ok(self):
         # b1 reports NEEDS SPEC, so B frees its account and ends with 13. a1 then
         # waits for no running batch and does not start, and A ends with 13 too.

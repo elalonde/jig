@@ -46,7 +46,10 @@ rows. A waiting row is not ready, keeps its account, and keeps the batch from en
 While a row waits, the batch looks at origin at least every JIG_BATCH_LOOK seconds (60
 by default): it reads the account files first and then fetches and reads status.log,
 because the other batch writes the end line of a row at its close, before it removes
-its account file, so this order never misses the end of the row. Once status.log shows
+its account file, so this order never misses the end of the row. A look that only this
+time brings leaves the running jig waits alone, because a jig wait counts the quiet
+time of a unit that stopped with no report from its own start, and a wait started
+again each minute would never see that stop. Once status.log shows
 the ID closed OK, the row is ready. Once the ID is a row of no running batch and is
 still not closed OK, the row does not start, with the line above. Before each wait and
 at each look, the batch follows the depends-on IDs from the row that it waits for,
@@ -882,11 +885,19 @@ class Batch:
                 self.not_run.add(row.unit)
         return None
 
-    def start_ready(self):
-        """Close the workers whose close fell due, then start every ready row."""
+    def start_ready(self, timed=False):
+        """Close the workers whose close fell due, then start every ready row.
+
+        timed says that only the time between two looks at origin brought the batch
+        here. Then the running jig waits go on: a jig wait counts the quiet time of a
+        unit with no report from its own start, so ending it at every such look would
+        keep it from ever seeing that the unit stopped. Its fetch goes into a ref of its
+        own, so it does not race with this look.
+        """
         self.close_due()
-        # The look at origin fetches the clone that each jig wait fetches too.
-        if any(row.child is not None for row in self.running()):
+        # A look that the end of a jig wait or a close brought ends the waits, as it
+        # did before a row could wait for another batch.
+        if not timed and any(row.child is not None for row in self.running()):
             self.end_waits("a look at origin")
         while self.stop is None:
             row = self.next_ready()
@@ -953,7 +964,7 @@ class Batch:
     def look(self):
         """Wait until a jig wait exits, a close falls due or the project is held, and
         take in what happened. While a row waits for another batch, it also returns once
-        the time between two looks at origin has passed."""
+        the time between two looks at origin has passed; only then does it return True."""
         self.start_waits()
         until = time.monotonic() + self.wait_look if self.waits() else None
         while True:
@@ -966,11 +977,11 @@ class Batch:
             due = self.next_due()
             if due is not None and due <= time.monotonic():
                 self.close_due()
-                return
+                return False
             if ended:
-                return
+                return False
             if until is not None and time.monotonic() >= until:
-                return
+                return True
             if self.stop is None:
                 self.check_hold()
             time.sleep(LOOK_SECONDS)
@@ -983,17 +994,19 @@ class Batch:
     def run(self):
         """Run the rows until none runs, none is ready and none waits for another batch;
         return the first stop."""
+        timed = False
         while True:
             if self.stop is None:
                 try:
-                    self.start_ready()
+                    self.start_ready(timed)
                 except Stop as stop:
                     self.stopping(stop)
             if not self.running() and not self.waits():
                 break
             self.free_accounts()
+            timed = False
             try:
-                self.look()
+                timed = self.look()
             except Stop as stop:
                 self.stopping(stop)
         if self.stop is not None:
