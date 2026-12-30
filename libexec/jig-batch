@@ -488,7 +488,7 @@ class Batch:
         self.told_waits = set()
         # Whether origin shows an ID closed OK, as the fetch of the current look saw it.
         self.ok_seen = {}
-        self.hold =pathlib.Path(os.environ.get("JIG_HOLD_DIR", "/run/jig/hold")) / project
+        self.hold = pathlib.Path(os.environ.get("JIG_HOLD_DIR", "/run/jig/hold")) / project
         self.batch_dir = pathlib.Path(os.environ.get("JIG_BATCH_DIR", "/run/jig/batch"))
         # The account files this batch made, by account, and the first line of each.
         self.claimed = {}

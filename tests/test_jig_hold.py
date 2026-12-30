@@ -5,7 +5,9 @@ own in place of /srv/jig, where --until writes the end point of a hold.
 """
 
 import datetime
+import os
 import re
+import unittest
 
 from tests.support import ROOT, TempTestCase, run
 
@@ -143,6 +145,32 @@ class HoldTest(TempTestCase):
         self.assertEqual(self.tool("unhold", "demo", "--until", "u7").returncode, 0)
         self.assertEqual(self.tool("unhold", "demo").returncode, 0)
         self.assertFalse(self.end_file().exists())
+
+    @unittest.skipIf(os.geteuid() == 0, "root removes files from a read-only folder")
+    def test_a_failed_removal_of_the_end_point_still_leaves_the_project_held(self):
+        # The folder of the end points is read-only, as for an account that can write
+        # only the hold folder. Plain jig hold exits 1 with the line that names the end
+        # point it cannot remove, and the project is held with a plain line, both with
+        # no hold file before and over the line that an end point of hold --until owns,
+        # which that end point could otherwise remove at its time.
+        for before in ("unhold", "hold"):
+            with self.subTest(before):
+                (self.hold_dir / "demo").unlink(missing_ok=True)
+                self.assertEqual(self.tool(before, "demo", "--until", later(600))
+                                 .returncode, 0)
+                if before == "hold":
+                    self.assertRegex(self.hold_line(), r"^held \S+ until \S+$")
+                folder = self.end_file().parent
+                folder.chmod(0o555)
+                try:
+                    result = self.tool("hold", "demo")
+                finally:
+                    folder.chmod(0o755)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f"jig hold: refused: cannot remove {self.end_file()}",
+                              result.stderr)
+                self.assertRegex(self.hold_line(), r"^held \S+$")
+                self.assertTrue(self.end_file().exists())
 
     def test_a_time_that_has_passed_is_refused_and_changes_nothing(self):
         (self.hold_dir / "demo").write_text("held 2026-12-01T10:00:00+00:00\n")

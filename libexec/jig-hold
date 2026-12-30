@@ -22,7 +22,9 @@ this bug, then pause until Sunday 8am":
 -08:00; with no offset it is local time. Another value is an ID when it has the form of
 a unit ID; else, and for jig hold with an ID, it is a usage error. A time that is not
 later than now is refused and changes nothing. A new --until replaces the end point
-before it, and plain jig hold and jig unhold remove it.
+before it, and plain jig hold and jig unhold remove it. Plain jig hold writes its plain
+line first, also over a line that an end point wrote, and removes the end point after:
+when that removal fails, it exits 1 and the project is held all the same.
 
 The end point is one line in <JIG_SRV>/hold/<project>.until (/srv/jig/hold), on disk
 so that it outlives a reboot, which empties /run: "<written> <kind> <value> <hold
@@ -344,22 +346,34 @@ def check_later(name, moment):
 
 
 def hold(project):
+    """Hold the project with a plain line, then remove its end point.
+
+    The hold comes first, so that an account that can write the hold folder but not the
+    folder of the end points, such as the one of the weekly credit stop, still holds
+    the project when the removal fails. A line that an end point wrote is replaced by a
+    plain one for the same reason: an end point that stays removes only its own line.
+    """
     path = hold_file(project)
+    line = read_hold(project)
+    if line is not None and not owned_by_an_end_point(line):
+        print(f"jig hold: {project} is held already ({path})")
+    else:
+        try:
+            if line is None:
+                path.write_text(f"held {stamp(now())}\n", encoding="utf-8")
+            else:
+                jig_files.replace_file(path, f"held {stamp(now())}\n")
+        except OSError as error:
+            print(f"jig hold: refused: cannot write {path}: {error.strerror}",
+                  file=sys.stderr)
+            return 1
+        print(f"jig hold: {project} is held; jig batch starts no further unit ({path})")
     try:
         remove_end(project)
     except OSError as error:
         print(f"jig hold: refused: cannot remove {end_file(project)}: {error.strerror}",
               file=sys.stderr)
         return 1
-    if path.exists():
-        print(f"jig hold: {project} is held already ({path})")
-        return 0
-    try:
-        path.write_text(f"held {stamp(now())}\n", encoding="utf-8")
-    except OSError as error:
-        print(f"jig hold: refused: cannot write {path}: {error.strerror}", file=sys.stderr)
-        return 1
-    print(f"jig hold: {project} is held; jig batch starts no further unit ({path})")
     return 0
 
 

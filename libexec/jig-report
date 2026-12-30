@@ -37,14 +37,15 @@ the unit's and stays as written.
 The filled report is committed alone as "report: <ID>" in the orchestrator's clone and
 pushed. The exit code of git commit alone says whether that commit was made: when the
 git add before it fails and the commit works, the commit is pushed as any other; when
-the commit fails, the report file is put back as at HEAD and the refusal has the
-failure kind commit, with no local commit. A refused push gets one fetch and one rebase with --autostash, so an uncommitted
-change in the clone, such as the idle lines that jig orch appends to
-impl/orch/updates.log, stays in place and uncommitted. When a "report: <ID>" commit already follows the newest "log: <ID>", this says
-so and does nothing. Before it reads the report, the clone is brought to origin by a
-fast-forward; when the clone holds commits that origin does not have, the refusal is
-"the -dev clone <path> has <N> local commits; push them first", and the clone does not
-change. JIG_SSH holds the ssh command, and tests set it.
+the commit fails, the report file is put back as at HEAD and the refusal has the failure
+kind commit, with no local commit. A refused push gets one fetch and one rebase with
+--autostash, so an uncommitted change in the clone, such as the idle lines that jig orch
+appends to impl/orch/updates.log, stays in place and uncommitted. When a "report: <ID>"
+commit already follows the newest "log: <ID>", this says so and does nothing. Before it
+reads the report, the clone is brought to origin by a fast-forward; when the clone holds
+commits that origin does not have, the refusal is "the -dev clone <path> has <N> local
+commits; push them first", and the clone does not change. JIG_SSH holds the ssh command,
+and tests set it.
 
 Before its first fetch in the orchestrator's clone, this takes the lock of that clone,
 ~/.cache/jig/<project>/clone.lock, and holds it until its push, so that a jig start,

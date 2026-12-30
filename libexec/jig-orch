@@ -66,26 +66,27 @@ usage: jig orch <project> start | stop | status | events [--old | --next [<ID>[:
           batch ended before this row started" after the lines that end it in the
           same look, and exits 0.
           It holds a line "report: <ID> OK" (or "OK: <note>"), and a line "ctx:
-          <ID> ...: soft line sent" or "...: hard line sent", when <ID> is a row of
-          a running jig batch of the project; the OK report of an <ID> given on the
-          command line is never held, and ends it as any line that it does not
-          hold, while the ctx lines of such an <ID> are still held. It also holds "report: <ID> STOPPED"
-          of an <ID> given that is such a row, when it is the report of an earlier
-          start that jig batch starts again: a lock names a session of <ID> and
-          origin has no "log: <ID>" after the newest "status: <ID> start" (one
-          fetch for each such line), or no lock names one yet; it prints that line
-          at its next end, not at once. A report with another status that is not
-          OK, a ctx line "... not sent: <reason>", and the reports of an <ID> whose
-          wait ended at its report in this run, end it as before. At a held line it
-          goes on, and the mark stays before that line. It prints the held lines, in the order of the file, with the
-          next line that it does not hold, or with the output of a wait that ends
-          other than at the report, or when the batch of a held line no longer
-          runs; a held line stays after the mark when the command ends before.
-          Held lines have no time limit: they come out with the line "idle:
-          <account>: ..." that the loop appends for a worker account with no unit
-          while another account runs one. The children end with the command, also
-          at SIGTERM, SIGHUP or SIGINT. It also ends, with no line, when its
-          parent process ends
+          <ID> ...: soft line sent" or "...: hard line sent", when <ID> is a
+          row of a running jig batch of the project; the OK report of an <ID>
+          given on the command line is never held, and ends it as any line that
+          it does not hold, while the ctx lines of such an <ID> are still held.
+          It also holds "report: <ID> STOPPED" of an <ID> given that is such a
+          row, when it is the report of an earlier start that jig batch starts
+          again: a lock names a session of <ID> and origin has no "log: <ID>"
+          after the newest "status: <ID> start" (one fetch for each such line),
+          or no lock names one yet; it prints that line at its next end, not at
+          once. A report with another status that is not OK, a ctx line
+          "... not sent: <reason>", and the reports of an <ID> whose wait ended
+          at its report in this run, end it as before. At a held line it goes
+          on, and the mark stays before that line. It prints the held lines, in
+          the order of the file, with the next line that it does not hold, or
+          with the output of a wait that ends other than at the report, or when
+          the batch of a held line no longer runs; a held line stays after the
+          mark when the command ends before. Held lines have no time limit: they
+          come out with the line "idle: <account>: ..." that the loop appends
+          for a worker account with no unit while another account runs one. The
+          children end with the command, also at SIGTERM, SIGHUP or SIGINT. It
+          also ends, with no line, when its parent process ends
   rollover
           run by the session itself to end its own Claude Code session, so that the
           loop starts the next one as on any exit; first stop every background shell
@@ -1392,11 +1393,12 @@ class AccountIdle:
     idle at every poll of the last stall time while a unit ran in another account, no
     running batch holds it, and the waiting file was not written after the last end of
     a unit in it, or a report line came after that file and the stall time has passed
-    again since that report. A poll with no unit in another account starts the count again: else
-    the first start after a quiet time would give the line of every other account at
-    once, also while jig batch is about to start a row in one of them. Like the idle
-    event, it keeps all of this in memory only, so a restarted loop can give the line
-    of the same period once more, one stall time after its start at the earliest.
+    again since that report. A poll with no unit in another account starts the count
+    again: else the first start after a quiet time would give the line of every other
+    account at once, also while jig batch is about to start a row in one of them. Like
+    the idle event, it keeps all of this in memory only, so a restarted loop can give
+    the line of the same period once more, one stall time after its start at the
+    earliest.
     """
 
     def __init__(self, project, stall_seconds, started):
@@ -3682,10 +3684,10 @@ def next_events(project, path, mark_path, out, units, poll=FOLLOW_SECONDS):
 
     An OK report or a sent ctx line of a row of a running batch is held, other than the
     OK report of a unit given, and so is a STOPPED report of an earlier start of a unit
-    given: the run goes on, and the mark
-    stays before that line. The held lines come out with the next line that is not
-    held, or when the batch of one of them no longer runs. A run that ends while it
-    holds lines leaves them after the mark, so the next run holds them again.
+    given: the run goes on, and the mark stays before that line. The held lines come
+    out with the next line that is not held, or when the batch of one of them no longer
+    runs. A run that ends while it holds lines leaves them after the mark, so the next
+    run holds them again.
 
     A unit given that is a row of a running batch and has not started gets its jig wait
     only when a lock of a new start names it (waiting_starts). When its batch ends

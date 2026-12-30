@@ -209,7 +209,7 @@ class BatchCase(UnitsTestCase):
         (self.tree / "lib").symlink_to(ROOT / "lib")
         for name in ("jig-batch", "jig-hold", "jig-unhold"):
             shutil.copy(ROOT / "libexec" / name, self.tree / "libexec" / name)
-        double =DOUBLE.replace("@REAL_CLOSE@", str(ROOT / "libexec" / "jig-close")) \
+        double = DOUBLE.replace("@REAL_CLOSE@", str(ROOT / "libexec" / "jig-close")) \
             .replace("@LIMIT@", str(LIMIT)).replace("@POLL@", str(POLL))
         for name in ("start", "wait", "report", "close"):
             path = self.tree / "libexec" / f"jig-{name}"
