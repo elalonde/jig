@@ -5,6 +5,177 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.29
+
+What changed: eight changes to the loop and watcher of `jig orch`, to
+`jig batch`, `jig hold`, `jig unhold`, `jig report` and `jig run-check`,
+and a new command `jig readback`.
+
+The watcher of `jig orch <project> events --next <ID>` now ends at the
+line `report: <ID> OK` of each ID that it was given on its command line,
+also when that ID is a row of a running `jig batch`, with the held lines
+before it. Up to jig 0.10.28 it held that line as the report of any row,
+so the orchestrator that waited for the unit slept on while the unit's
+account had no work: one project lost 4.5 hours of an account that way,
+another 3 hours. The OK reports of the other rows, and a ctx line `soft
+line sent` or `hard line sent` of a given ID, are still held, and with
+no ID on the command line nothing changes.
+
+The waiting file `~/ws/reviews/<project>/orch/waiting` now holds a wait
+only while the loop has appended no line `report:` to its event file
+after the modification time of the file. A report changes what the
+orchestrator waits for, so a reason written before it can be stale: up
+to jig 0.10.28 such a file held back the idle line of an account for
+hours after the row that it named had reported. After such a report the
+stall time counts again from the report line: the idle event of the
+project comes one stall time after that line, and the line `idle:
+<account>: ...` when every activity poll of the last stall time came
+after it. A waiting file written after the report holds a wait again.
+The loop keeps the time of its last report line in memory only, so a
+restarted loop has none until it appends one, and a waiting file older
+than its start holds no wait, as before.
+
+The loop of `jig orch` now reads the keys `SPEC_ACCOUNT`, `IMPL_ACCOUNT`
+and `REV_ACCOUNT` of the project's conf file again at each activity
+poll, and the busy state of each account, the state `unit` and the idle
+line of each account use that read. Up to jig 0.10.28 it read them once
+at its start, so an implementer account added to `IMPL_ACCOUNT` while
+the loop ran got no idle line until the next start of the loop. An
+account that a key names and for which the loop keeps no state gets an
+idle period at that poll, with that poll as its last end of a unit, so
+its line comes one stall time later at the earliest; this holds also for
+an account that was removed from the keys and named again. An account
+that no key names any more gets no line. A conf file that cannot be read
+or does not parse keeps the keys of the last read that worked, and the
+loop goes on. The other keys of the conf file are read as before.
+
+`jig readback` writes the readback of a block that runs in plain bash. A
+block that needs Eric's own terminal, for example for a login that reads
+it, cannot run behind the pipe of `jig run`, so Eric runs it with
+`bash`, and up to jig 0.10.28 it wrote no readback: the supervisor
+appended no line `readback:`, and the orchestrator did not wake when the
+block ended. The new command `jig readback <project> <ID>` reads its
+stdin and writes it as the readback that `jig run` writes, through the
+same dot name and rename, so the supervisor announces it as `readback:
+<ID>`. It refuses a project or an ID that `jig run` refuses, and a stdin
+that is a terminal; a failed write names the path and leaves no
+readback. The part "Blocks" of the `ORCHESTRATOR.md` template of `jig
+new` holds the rule and the frame of such a block: each step appends its
+name and exit code to a file of the block, and a trap on `EXIT` sends
+that file to `jig readback`, so a failed step, an exit by `set -e` and a
+Ctrl-C each still give a readback with the exit code of the step that
+ended the block. The frame turns a Ctrl-C into exit 130 and a SIGTERM
+into exit 143 with `trap 'exit 130' INT` and `trap 'exit 143' TERM`, so
+that a stopped block never reads `exit: 0`, and its trap on `EXIT` keeps
+the code first, turns `set -e` off and ends with `exit "$code"`, so that
+a failed `jig readback` neither replaces the code of the step nor leaves
+the file of the block in `/tmp`. The readback never holds a secret.
+
+A row of `jig batch` whose depends-on IDs name a row of another batch of
+the project that runs now waits for that row, and starts once
+`status.log` on origin shows it closed OK; it gives the line `not
+started <ID>: its depends-on ID <X> is not closed OK` only when that row
+is no longer a row of a running batch and is not closed OK. Up to jig
+0.10.28 it gave that line at once. A waiting row keeps its account, and
+the batch does not end while a row waits. While a row waits, the batch
+looks at origin at least every `JIG_BATCH_LOOK` seconds; a look that only
+that time brings leaves the running `jig wait` of its other rows alone.
+Two batches whose rows would wait for each other each start no row of
+that cycle, write the line `not started <ID>: its depends-on ID <X> of
+the running batch <batch file> waits for this batch`, and go on with
+their other rows, so neither waits for the other.
+
+`jig report` decides by the commit alone: when the `git add` of the
+filled report fails and the `git commit --only` after it works, the
+report commit is pushed. Up to jig 0.10.28 such a report refused, put
+the file back and left the commit local in the orchestrator's clone,
+where the next `jig report` refused it. A failed commit still puts the
+file back and refuses with the failure kind `commit`.
+
+A hold and an unhold can have an end point: `jig unhold <project>
+--until <ID>` unholds now and holds again at the report `OK` of `<ID>`;
+`jig unhold <project> --until <time>` unholds now and holds again at
+that time; `jig hold <project> --until <time>` holds now and unholds at
+that time. Up to jig 0.10.28 a hold was only on or off, so the
+orchestrator had to remember the end point and act at it by hand. Plain
+`jig hold` and `jig unhold` work as before and remove the end point;
+plain `jig hold` writes its hold first, also over a hold line that an
+end point wrote, and removes the end point after, so a failed removal
+still exits 1 with its line but leaves the project held. The loop of
+`jig orch` acts at the end point, also at once at its start for an end
+point that came while it did not run, and `jig batch` holds the project
+at the report `OK` that a hold-at-ok end point names, before its next
+start. An end point removes only the hold line that it wrote itself, so
+a plain hold, such as that of the weekly credit stop, is never ended by
+an end point. After a reboot, the loop writes the hold line of an
+`unhold-at` end point again when its time has not come. `jig orch
+<project> status` prints the line `hold:`.
+
+`jig run-check` writes the product commit of a run into its exit file,
+and can skip a run that passed at the current product commit. The
+commit is HEAD of the product clone beside the `-dev` clone at the start
+of the command, after the wait for a heavy slot. With `jig run-check
+<project> <name> --skip-passed`, the run is skipped when the newest exit
+file of the row in the account has `0` and a commit, one fetch of the
+product's `origin/<BRANCH>` names that commit, and the product clone is
+at it with no change. A skip takes no heavy slot, runs no command,
+prints `skipped: passed at <commit>` and exits 0; when a condition does
+not hold, one line on stderr says why and the row runs. `jig report`
+fills `checks:` for a skip as for a run.
+
+Files and formats: the end point file `/srv/jig/hold/<project>.until`,
+one line `<written> <kind> <value> <hold line>`, with the kind
+`hold-at-ok`, `hold-at` or `unhold-at`, and `-` for no owned hold line;
+its directory is made with the mode 2775 and the file has the mode 664.
+The hold lines `held <now> until <time>` and `held <now> at the end
+point <kind> <value>` in `/run/jig/hold/<project>`, beside `held <time>`
+of plain `jig hold`. The event lines `hold: <project> held: <ID>
+reported OK`, `hold: <project> held: the time <HH:MM> came`, `hold:
+<project> unheld: the time <HH:MM> came` and `hold: <project> still
+held: the hold file holds a hold that this end point does not own`. The
+line `hold: held (<line>)` or `hold: not held` of `jig orch <project>
+status`, after its line `waiting:`, with ` until <ID> reports OK, then
+held`, ` until <HH:MM>, then held` or ` until <HH:MM>, then unheld` when
+an end point exists.
+
+The exit file `~/ws/reviews/<project>/<ID>-<name>.exit` holds the exit
+code on its first line, as before, the product commit of the run on its
+second line, as 40 hex digits or `-` when the run stands for no commit
+(no product clone, a change in it, or words after `<name>`), and
+`skipped` on a third line at a skip; at a skip the output file
+`<ID>-<name>.txt` holds the line `skipped: passed at <commit>` and
+`wall: 0s`. `jig report` also reads an exit file of one line, as jig
+0.10.28 writes it. The copy `/srv/jig/checks/<project>/<name>.exit` does
+not change: the exit code and the head commit of `-dev`.
+
+The new command `jig readback <project> <ID>`, which writes
+`/srv/jig/out/<project>/<ID>.txt` (`JIG_SRV` in place of `/srv/jig`).
+The log lines `conf: cannot read <path>: <reason>; the role keys of
+<time> stay` and `conf: read again` of the loop in
+`~/ws/reviews/<project>/orch/supervisor.log`, one of each for each run
+of failed reads; `<time>` is the time of the last read that worked, in
+the form of `date -Iseconds`. The stdout line `waits <ID>: its
+depends-on ID <X> is a row of the running batch <batch file>` of `jig
+batch`, once for each waiting row, and its setting `JIG_BATCH_LOOK`, the
+longest time in seconds between two looks at origin while a row waits
+(60 when it is not set). The usage texts of `jig readback`, `jig run`,
+`jig run-check`, `jig report`, `jig batch`, `jig hold`, `jig unhold` and
+`jig orch` say what changed for each. No ledger format or config key
+changes.
+
+Migration: a full product check in the premise of a prompt runs `jig
+run-check <project> <name> --skip-passed`, and a project that keeps its
+own file of the last passed commit can remove that file and its rule.
+Each running project puts the rule of a block that runs in plain bash,
+with `jig readback`, into the part "Blocks" of its own
+`ORCHESTRATOR.md`. A prompt or a script that compares the whole exit
+file of a check with `0` reads its first line instead, since the file
+now has two or three lines. After the upgrade to 0.10.29, the
+orchestrator of each running project restarts its loop at its next batch
+boundary, because the new rule of the waiting file, the new read of the
+role keys and each end point of a time act only in a loop that started
+with 0.10.29; until then a hold with an end point of a time never ends.
+
 ## 0.10.28
 
 What changed: two kinds of state that jig kept implicit, spread over
