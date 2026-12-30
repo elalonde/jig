@@ -1008,13 +1008,16 @@ class JigNewTest(JigNewCase):
     def test_standing_prompt_gives_the_readback_rule_of_a_block_in_plain_bash(self):
         # A block that Eric runs with bash writes no readback of its own, so the
         # orchestrator would never wake when it ends; the part on blocks tells it to send
-        # the step file to jig readback from a trap on EXIT, and to keep secrets out.
+        # the step file to jig readback from a trap on EXIT, to end a Ctrl-C or a kill
+        # with its own code, and to keep secrets out.
         part = self.flat_part("## Blocks", "## Inbox")
         for line in ("Write such a block so that it sends its readback to `jig readback "
                      "demo <ID>` at each exit, also at an early one:",
                      "the block appends one line for each step to a temporary file of its "
                      "own, the name of the step and its exit code, and a trap on `EXIT` "
                      "sends that file to `jig readback demo <ID>`.",
+                     "The traps `trap 'exit 130' INT` and `trap 'exit 143' TERM` make a "
+                     "Ctrl-C end the block with 130 and a kill with 143:",
                      "The readback never holds a secret: no token, no password, and no "
                      "output of a command that can print one."):
             self.assertIn(line, part)

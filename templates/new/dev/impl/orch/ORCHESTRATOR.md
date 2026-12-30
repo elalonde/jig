@@ -677,7 +677,13 @@ line above it that names the account and the machine.
   the step and its exit code, and a trap on `EXIT` sends that file to
   `jig readback @PROJECT@ <ID>`. So a step that fails, an exit by `set -e` and
   a Ctrl-C each still give a readback, with the exit code of the step that
-  ended the block. The readback never holds a secret: no token, no password,
+  ended the block. The traps `trap 'exit 130' INT` and `trap 'exit 143' TERM`
+  make a Ctrl-C end the block with 130 and a kill with 143: without them, the
+  trap on `EXIT` reads the 0 of the last command that ended and the readback
+  says `exit: 0` for a block that Eric stopped. The trap on `EXIT` keeps the
+  code first with `code=$?`, turns `set -e` off so that a failed
+  `jig readback` still lets it remove the file, and ends with `exit "$code"`,
+  so that the block exits with the code of its step. The readback never holds a secret: no token, no password,
   and no output of a command that can print one. The other rules of this
   part hold for such a block, and its readback still proves every step that
   ran, in order. Its frame:
@@ -685,8 +691,11 @@ line above it that names the account and the machine.
   ```bash
   set -e
   steps=$(mktemp)
-  trap 'echo "exit: $?" >>"$steps"
-    jig readback @PROJECT@ <ID> <"$steps"; rm -f -- "$steps"' EXIT
+  trap 'code=$?; set +e; echo "exit: $code" >>"$steps"
+    jig readback @PROJECT@ <ID> <"$steps"; rm -f -- "$steps"
+    exit "$code"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   step() {
     local code=0
     "${@:2}" || code=$?

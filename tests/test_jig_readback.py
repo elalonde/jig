@@ -6,10 +6,11 @@ reads or writes a real out directory.
 
 import os
 import pty
+import signal
 import subprocess
 import unittest
 
-from tests.support import COMMAND_LIMIT, ROOT, TempTestCase, clean_env, run
+from tests.support import COMMAND_LIMIT, ROOT, TempTestCase, clean_env, run, wait_for
 from tests.test_jig_orch import PROJECT, OrchTestCase
 
 TOOL = ROOT / "libexec" / "jig-readback"
@@ -152,18 +153,30 @@ class ReadbackRefusalTest(ReadbackCase):
 # A block in the frame that the ORCHESTRATOR.md template gives: each step appends its
 # name and exit code to the step file, and the trap on EXIT sends that file to jig
 # readback. Its second step exits 3, so set -e ends the block early.
-BLOCK = """set -e
+FRAME = """set -e
 steps=$(mktemp)
-trap 'echo "exit: $?" >>"$steps"
-  @TOOL@ p1 b1 <"$steps"; rm -f -- "$steps"' EXIT
+trap 'code=$?; set +e; echo "exit: $code" >>"$steps"
+  @TOOL@ p1 b1 <"$steps"; rm -f -- "$steps"
+  exit "$code"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 step() {
   local code=0
   "${@:2}" || code=$?
   echo "$1: exit $code" >>"$steps"
   return "$code"
 }
-step "step 1" true
+"""
+
+BLOCK = FRAME + """step "step 1" true
 step "step 2" sh -c 'exit 3'
+step "step 3" true
+"""
+
+# The second step writes the file named by @STARTED@ and then sleeps, so that a test
+# knows when it is inside a command that a Ctrl-C ends.
+SLEEPING_BLOCK = FRAME + """step "step 1" true
+step "step 2" sh -c ': >"$0"; exec sleep 60' @STARTED@
 step "step 3" true
 """
 
@@ -179,12 +192,39 @@ class ReadbackBlockTest(ReadbackCase):
         self.assertEqual((self.out() / "b1.txt").read_text(encoding="utf-8"),
                          "step 1: exit 0\nstep 2: exit 3\nexit: 3\n")
 
+    def test_a_ctrl_c_in_a_step_gives_a_readback_with_exit_130(self):
+        # The block is stopped by SIGINT to its process group, as a Ctrl-C in Eric's
+        # terminal sends it, while its second step sleeps. The block exits 130, and the
+        # readback holds the first step and exit 130, never the 0 of the last command
+        # that ended before the signal.
+        block = self.tmp / "b1.sh"
+        started = self.tmp / "started"
+        block.write_text(SLEEPING_BLOCK.replace("@TOOL@", f"'{TOOL}'")
+                         .replace("@STARTED@", f"'{started}'"), encoding="utf-8")
+        process = subprocess.Popen(["bash", str(block)], env=self.env(JIG_SRV=str(self.srv)),
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
+        self.addCleanup(self.end_group, process)
+        if not wait_for(started.exists):
+            self.fail("the second step of the block never started")
+        os.killpg(process.pid, signal.SIGINT)
+        _, stderr = process.communicate(timeout=COMMAND_LIMIT)
+        self.assertEqual(process.returncode, 130, stderr)
+        self.assertEqual((self.out() / "b1.txt").read_text(encoding="utf-8"),
+                         "step 1: exit 0\nexit: 130\n")
+
+    @staticmethod
+    def end_group(process):
+        """Kill the block's process group when a failed test left it running."""
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+
     def test_the_template_gives_the_frame_of_the_block(self):
-        # The fixture block above is the template's frame; if the template's frame
-        # changes, this test must change with it, so that the test still runs it.
+        # The fixture frame above is the template's frame; if the template's frame
+        # changes, this test must change with it, so that the tests still run it.
         template = TEMPLATE.read_text(encoding="utf-8")
-        frame = BLOCK.split('step "step 1"', 1)[0].replace("@TOOL@ p1 b1",
-                                                         "jig readback @PROJECT@ <ID>")
+        frame = FRAME.replace("@TOOL@ p1 b1", "jig readback @PROJECT@ <ID>")
         indented = "".join(f"  {line}\n" for line in frame.splitlines())
         self.assertIn(indented, template)
 
