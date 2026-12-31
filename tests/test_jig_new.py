@@ -94,7 +94,7 @@ class TrustStepMixin:
         fake_ssh = ('ssh() {\n  while [ "$1" = -o ]; do shift 2; done\n  local home="$FAKE/accounts/${1%@*}"\n'
                     '  shift\n  [ -d "$home" ] || return 255\n'
                     '  (cd "$home" && HOME="$home" bash -c "$*")\n}\n')
-        prelude = (f"set -eu -o pipefail\nSPEC=specwriter\nIMPL=implementer\n"
+        prelude = (f"set -eu -o pipefail\nSPEC=specwriter\nIMPLS=(implementer)\n"
                     f"d=ws/src/{PROJECT}-dev\nKEX={ssh_support.HYBRID}\n")
         return run(["bash", "-c", prelude + fake_ssh + step], env=self.env(FAKE=str(self.fake)))
 
@@ -1733,8 +1733,9 @@ class JigNewTest(JigNewCase):
             command = line.strip()
             if re.match(r"(gh|ssh|git) ", command) and not command.endswith("\\"):
                 self.assertRegex(command, r"</dev/(null|tty)|<<|< ", command)
-        for home in (self.home, self.account("specwriter"), self.account("implementer")):
+        for home in (self.home, self.account("specwriter")):
             self.assertIn(f"={home}\n", text)
+        self.assertIn(f"IMPL_HOMES=({self.account('implementer')})\n", text)
         self.assertEqual(run(["bash", "-n", block]).returncode, 0)
         if shutil.which("shellcheck"):
             checked = run(["shellcheck", "-s", "bash", block])
@@ -1811,10 +1812,8 @@ class JigNewTest(JigNewCase):
         step = text.split('echo "step 5: clones"', 1)[1].split('echo "step 5 ok"', 1)[0]
         self.assertIn('hp="[ ! -d ~/$p/hooks ] || '
                       'git -C ~/$p config core.hooksPath hooks"', step)
-        self.assertIn('on "$ORCH" "$hp"\n', step)
-        self.assertIn('on "$IMPL" "$hp"\n', step)
-        self.assertLess(step.index("$c github-$P:$GH/$P ~/$p"),
-                        step.index('on "$IMPL" "$hp"'))
+        self.assertIn('for a in "$ORCH" "${IMPLS[@]}"; do\n  on "$a" "$hp"\ndone\n', step)
+        self.assertLess(step.index("$c github-$P:$GH/$P ~/$p"), step.index('on "$a" "$hp"'))
 
     def test_block_settings_step_writes_jig_status_line_and_no_other_hook(self):
         # The orchestrator has no settings yet; the spec writer holds only the hooks
@@ -2161,7 +2160,7 @@ class JigNewKexTest(JigNewCase):
             with self.subTest(form):
                 part = text[text.index("kex() {"):text.index('echo "new done"')]
                 prelude = (f"set -eu -o pipefail\nP={project}\nORCH={ORCH}\n"
-                           f"SPEC=specwriter\nIMPL=implementer\nKEX={ssh_support.HYBRID}\n")
+                           f"SPEC=specwriter\nIMPLS=(implementer)\nKEX={ssh_support.HYBRID}\n")
                 log = self.tmp / f"ssh-log-{form}"
                 result = run(["bash", "-c", prelude + READBACK_SSH + part + "echo end\n"],
                              env=self.env(SSH_LOG=str(log), NO_KEX="specwriter"))
@@ -2251,6 +2250,186 @@ class JigNewTrustTest(TrustStepMixin, JigNewCase):
         self.assertEqual(lines[1:], ["trust specwriter: not marked", "new: no ssh to implementer",
                                      "trust implementer: not marked"])
         self.assertEqual(state.read_text(encoding="utf-8"), "[]")
+
+
+# Stand-ins for the commands of a block, so that a whole block runs on no account and
+# no GitHub. Each call to an account prints its words; gh finds every repo and no
+# deploy key; git prints its words, which reads as a remote that has its heads
+# already; place, of the --existing form, finds every product place empty.
+BLOCK_STUBS = f"""
+id() {{ echo {OWNER}; }}
+on() {{ echo "on $1: $2"; }}
+ssh() {{ echo "ssh $*"; cat > /dev/null; }}
+gh() {{
+  case "$1 $2" in
+    "auth status" | "repo view" | "deploy-key list") return 0 ;;
+  esac
+  echo "gh $*"
+}}
+git() {{ echo "git $*"; }}
+place() {{ echo absent; }}
+"""
+
+
+class JigNewImplAccountsTest(JigNewCase):
+    """IMPL_ACCOUNT of host.conf as a list: each implementer account gets its part."""
+
+    ACCOUNTS = ("ia", "ib")
+
+    def setUp(self):
+        super().setUp()
+        for account in self.ACCOUNTS:
+            self.account(account).mkdir()
+
+    def with_accounts(self, value):
+        self.host_conf(ORCH_ACCOUNT=ORCH, OWNER=OWNER, HOST=HOST, GITHUB_OWNER=GITHUB,
+                       MODEL_POLICY=self.policy, IMPL_ACCOUNT=value)
+
+    def conf(self, home, project="p1"):
+        text = (home / ".config/jig" / f"{project}.conf").read_text(encoding="utf-8")
+        return dict(line.split("=", 1) for line in text.splitlines()
+                    if "=" in line and not line.startswith("#"))
+
+    def run_whole_block(self, project):
+        """Run the whole block of a project with BLOCK_STUBS; return its output."""
+        (self.home / ".tmux.conf").write_text("set -g mouse on\n", encoding="utf-8")
+        text = (self.srv / "blocks" / project / "new.sh").read_text(encoding="utf-8")
+        header = text[text.index("set -eu"):text.index('echo "step 1:')]
+        body = text[text.index('echo "step 1:'):]
+        result = run(["bash", "-c", header + BLOCK_STUBS + body],
+                     env=self.env(TMPDIR=str(self.tmp)))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def assert_steps_of_each_account(self, out, project, existing):
+        """Each implementer account has its line in each step and in the readback."""
+        homes = {account: self.account(account) for account in self.ACCOUNTS}
+        policy = self.policy.read_text(encoding="utf-8")
+        dev, product = f"ws/src/{project}-dev", f"ws/src/{project}"
+        lines = out.splitlines()
+        for account, home in homes.items():
+            with self.subTest(account=account):
+                wanted = [f"on {account}: true",
+                          f"key {account} {project}-dev made", f"key {account} {project} made",
+                          f"on {account}: [ -d ~/{dev} ] || git clone -q -b 0.1 "
+                          f"github-{project}-dev:{GITHUB}/{project}-dev ~/{dev}",
+                          f"rule {account} made", f"tmux {account} made",
+                          f"kex {account}@localhost: none",
+                          f"kex github-{project}-dev as {account}: none",
+                          f"kex github-{project} as {account}: none"]
+                if existing:
+                    wanted += [f"{account} product place: absent",
+                               f"on {account}: git clone -q github-{project}:{GITHUB}/"
+                               f"{project} ~/{product}"]
+                else:
+                    wanted += [f"on {account}: [ -d ~/{product} ] || git clone -q -b 0.1 "
+                               f"github-{project}:{GITHUB}/{project} ~/{product}",
+                               f"on {account}: [ ! -d ~/{product}/hooks ] || "
+                               f"git -C ~/{product} config core.hooksPath hooks"]
+                for line in wanted:
+                    self.assertIn(line, lines)
+                self.assertIn(f"{account}@localhost python3 -I - {account} $HOME/{dev}", out)
+                self.assertIn(f"{account}@localhost python3 -I - {JIG_STATUS_LINE}", out)
+                for word in ("statusLine", "head", "tmux") + (("product",) if existing else ()):
+                    self.assertTrue(any(line.startswith(f"{account} {word} ") for line in lines),
+                                    word)
+                self.assertIn(f'user = "{account}"\ncwd = "{home}/{dev}"\n'
+                              'role = "implementer"\n', policy)
+        self.assertIn("rules=4", lines)
+        for first, second in (("on ia: true", "on ib: true"),
+                              ("kex ia@localhost: none", "kex ib@localhost: none")):
+            self.assertLess(lines.index(first), lines.index(second))
+
+    def test_each_implementer_account_gets_its_part_in_the_order_of_the_list(self):
+        # With two implementer accounts, jig new runs the account part in ia and then in
+        # ib. Every conf file holds the whole list, the spec writer first in
+        # REV_ACCOUNT. The block, run with stand-ins for ssh and GitHub, does the steps
+        # of an implementer in each account. The checks of the seed name the first
+        # account, which can run them, and state.md has a login line for each.
+        self.with_accounts("ia ib")
+        self.assertEqual(self.new("p1").returncode, 0)
+        targets = (self.fake / "ssh-targets").read_text(encoding="utf-8").split()
+        self.assertEqual(targets, ["specwriter@localhost", "ia@localhost", "ib@localhost"])
+        for home in (self.home, self.account("specwriter"), *map(self.account, self.ACCOUNTS)):
+            conf = self.conf(home)
+            self.assertEqual(conf["IMPL_ACCOUNT"], "ia ib", home)
+            self.assertEqual(conf["REV_ACCOUNT"], "specwriter ia ib", home)
+        for account in self.ACCOUNTS:
+            self.assertTrue((self.account(account) / ".ssh/p1_dev_deploy").exists())
+            self.assertTrue((self.account(account) / ".ssh/p1_deploy").exists())
+        dev = self.home / "ws/src/p1-dev"
+        rows = (dev / "checks.tsv").read_text(encoding="utf-8").splitlines()[1:]
+        self.assertTrue(rows)
+        self.assertEqual({row.split("\t")[2] for row in rows}, {"ia"})
+        state = (dev / "impl/orch/state.md").read_text(encoding="utf-8")
+        self.assertIn("- The claude.ai login of ia: expires not known, no date.\n"
+                      "- The claude.ai login of ib: expires not known, no date.\n", state)
+        self.assertEqual(state.count("The claude.ai login of i"), 2)
+        # The homes are too long for one line of the block, and bash still reads both.
+        block = self.srv / "blocks/p1/new.sh"
+        text = block.read_text(encoding="utf-8")
+        self.assertEqual([line for line in text.splitlines() if len(line) >= 75], [])
+        header = text[text.index("set -eu"):text.index('echo "step 1:')]
+        listed = run(["bash", "-c", header + 'printf "%s\\n" "${IMPLS[@]}" "${IMPL_HOMES[@]}"'],
+                     env=self.env(TMPDIR=str(self.tmp)))
+        self.assertEqual(listed.stdout.splitlines(),
+                         ["ia", "ib", *(str(self.account(name)) for name in self.ACCOUNTS)])
+        self.assert_steps_of_each_account(self.run_whole_block("p1"), "p1", existing=False)
+
+    def test_existing_form_checks_and_clones_the_product_in_each_implementer_account(self):
+        # The same with --existing: step 1 looks at the product place of ia and of ib,
+        # and the clone step clones the product in each of them.
+        self.with_accounts("ia ib")
+        result = self.new("p1", "--existing")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for account in self.ACCOUNTS:
+            self.assertEqual(self.conf(self.account(account))["IMPL_ACCOUNT"], "ia ib")
+        self.assert_steps_of_each_account(self.run_whole_block("p1"), "p1", existing=True)
+
+    def test_without_the_key_the_one_implementer_account_is_implementer(self):
+        # A host.conf with no IMPL_ACCOUNT gives the conf files of before: one
+        # implementer account, named implementer.
+        self.assertEqual(self.new("p1").returncode, 0)
+        conf = self.conf(self.home)
+        self.assertEqual(conf["IMPL_ACCOUNT"], "implementer")
+        self.assertEqual(conf["REV_ACCOUNT"], "specwriter implementer")
+        text = (self.srv / "blocks/p1/new.sh").read_text(encoding="utf-8")
+        self.assertIn("IMPLS=(implementer)\n", text)
+
+    def test_a_list_that_repeats_an_account_or_names_the_spec_writer_is_refused(self):
+        # An account named twice, and the spec writer named as an implementer, are each
+        # refused with a line that names the account, and no file is written anywhere.
+        for value, account in (("ia ia", "ia"), ("specwriter ib", "specwriter"),
+                               (f"ia {ORCH}", ORCH), ("ia I/b", "I/b")):
+            with self.subTest(value):
+                self.with_accounts(value)
+                before = self.snapshot()
+                result = self.new("p1")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"IMPL_ACCOUNT", result.stderr)
+                self.assertIn(account, result.stderr)
+                self.assertEqual(len(result.stderr.strip().splitlines()), 1, result.stderr)
+                self.assertEqual(self.snapshot(), before)
+
+    def test_a_failure_in_the_second_account_stops_before_the_block(self):
+        # ib cannot be reached: jig new stops with a line that names ib, and writes no
+        # block, so the owner never runs a block for a half-made project.
+        self.with_accounts("ia ib")
+        shutil.rmtree(self.account("ib"))
+        result = self.new("p1")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("account ib", result.stderr)
+        self.assertFalse((self.srv / "blocks/p1/new.sh").exists())
+
+    def test_readme_gives_the_list_key_and_the_three_template_names(self):
+        text = (ROOT / "templates/new/README.md").read_text(encoding="utf-8")
+        self.assertIn("| `IMPL_ACCOUNT` | no | the implementer accounts: one or more account "
+                      "names, split by spaces, in order | `implementer` |", text)
+        self.assertIn("| `@IMPL@` | the first implementer account |", text)
+        self.assertIn("| `@IMPL_ACCOUNTS@` | the implementer accounts, split by spaces, in "
+                      "order |", text)
+        self.assertIn("| `@IMPL_HOMES@` | the homes of the implementer accounts, in the same "
+                      "order |", text)
 
 
 def prompt_section(text, name, following):

@@ -7,6 +7,17 @@ Run as the orchestrator account. In each role account it makes ~/ws/src,
 ~/ws/prompts/<project>, ~/ws/reviews/<project>, the conf file and the deploy
 keys (the spec writer also gets ~/ws/ref/<project>, mode 700); the other
 accounts are reached by ssh, with the command in JIG_SSH, as jig start does.
+
+IMPL_ACCOUNT of host.conf names one or more implementer accounts, split by
+spaces, in order, implementer without it. Projects share these accounts, so each
+of them gets the account part of an implementer, in that order, and the block does
+the owner's part in each. The conf file of every account holds the whole list in
+IMPL_ACCOUNT, and the spec writer and then the list in REV_ACCOUNT. A list that
+names an account twice, or names the orchestrator or the spec writer, is refused
+before any file is written, because the spec writer never works in an implementer
+account. The template name @IMPL@ is the first account of the list in every
+template, so that a row of checks.tsv names one account that can run it;
+@IMPL_ACCOUNTS@ and @IMPL_HOMES@ hold the accounts and their homes for the blocks.
 It makes blocks/, in/, out/ and checks/ for the project under JIG_SRV
 (default /srv/jig), and the seed repos ~/ws/src/<project>-dev and, beside it,
 the product clone ~/ws/src/<project>, from the templates in templates/new/; no
@@ -19,7 +30,8 @@ seed product clone, at the paths git names for them, with each path in
 keeps that hook and gets no jig commit-msg hook.
 
 What needs the owner's login (the GitHub repos, deploy keys, the first push,
-the clones in the other accounts and their trust marks, the model policy rules,
+the clones in the other accounts, each implementer account among them, and their
+trust marks, the model policy rules,
 jig's status line in each account's Claude Code settings, ~/.tmux.conf) goes into the
 block <srv>/blocks/<project>/new.sh, and the line that runs it is printed last. The
 settings get no hook of another tool. The status line is jig's own install,
@@ -60,10 +72,10 @@ GitHub owner of host.conf and with the project's name, and jig new writes no
 file into it. It makes everything of the -dev side as above, and no product
 clone, product seed or product hook. Its block, of its own form, first checks
 that the product repository exists and what stands at ~/ws/src/<project> in
-the orchestrator and implementer accounts, and stops before any change when a
-place holds something it may not keep. Then it makes only the -dev repository,
-adds the read-only product deploy keys, and in each of those two accounts
-clones the product, keeps a clone that already uses the block's URL, or
+the orchestrator account and in each implementer account, and stops before any
+change when a place holds something it may not keep. Then it makes only the -dev
+repository, adds the read-only product deploy keys, and in each of those
+accounts clones the product, keeps a clone that already uses the block's URL, or
 points a clone of the same repository at that URL. jig start installs the
 pre-commit hook in each product clone it uses. The option is explicit because
 the orchestrator account has no deploy key for the product before the block
@@ -112,7 +124,14 @@ NAME = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 NAME_MAX = 24
 # A value that goes into a block or a path: no space, no quote, no shell word.
 VALUE = re.compile(r"[A-Za-z0-9._/~-]+")
+# An account name as useradd takes it by default: a lower-case letter or an
+# underscore first, then lower-case letters, digits, underscores and hyphens.
+ACCOUNT = re.compile(r"[a-z_][a-z0-9_-]*")
 MARK = re.compile(r"@[A-Z_]+@")
+# A line of a block reaches this length or more only by a mistake, and is refused.
+LINE_MAX = 75
+# A bash array assignment on one line, such as the list of implementer homes.
+ARRAY = re.compile(r"([A-Z_]+=\()([^()]*)\)")
 
 REQUIRED = ("OWNER", "HOST", "GITHUB_OWNER", "MODEL_POLICY")
 MEANING = {
@@ -168,12 +187,39 @@ def read_host_conf(srv):
         if not values.get(key):
             raise Refusal(f"{path} sets no {key}\n{host_conf_keys()}")
     for key, value in values.items():
-        # The ssh keys have their own check, whose refusal names what ssh lacks.
-        if key in SSH_KEYS:
+        # The ssh keys have their own check, whose refusal names what ssh lacks, and
+        # IMPL_ACCOUNT is a list of words, checked below.
+        if key in SSH_KEYS or key == "IMPL_ACCOUNT":
             continue
         if not VALUE.fullmatch(value):
             raise Refusal(f"{path}: {key}={value!r} is not a plain word or path")
+    accounts = impl_accounts(values["IMPL_ACCOUNT"], values, path)
+    values["IMPL_ACCOUNT"] = " ".join(accounts)
+    values["IMPL_ACCOUNTS"] = accounts
     return values
+
+
+def impl_accounts(value, host, path):
+    """Return the implementer accounts that the value of IMPL_ACCOUNT names, in order.
+
+    An account named twice would get its part twice, and an implementer account
+    that is also the orchestrator or the spec writer would mix two roles in one
+    home, so both are refused with a line that names the account.
+    """
+    accounts = []
+    for account in value.split():
+        if not ACCOUNT.fullmatch(account):
+            raise Refusal(f"{path}: IMPL_ACCOUNT: {account!r} is not an account name")
+        if account in accounts:
+            raise Refusal(f"{path}: IMPL_ACCOUNT names the account {account} twice")
+        for key in ("ORCH_ACCOUNT", "SPEC_ACCOUNT"):
+            if account == host[key]:
+                raise Refusal(f"{path}: IMPL_ACCOUNT names the account {account}, "
+                              f"which is {key}")
+        accounts.append(account)
+    if not accounts:
+        raise Refusal(f"{path}: IMPL_ACCOUNT names no account")
+    return accounts
 
 
 def check_name(project):
@@ -270,6 +316,7 @@ def conf_text(project, host):
         "ORCH_ACCOUNT": host["ORCH_ACCOUNT"],
         "SPEC_ACCOUNT": host["SPEC_ACCOUNT"],
         "IMPL_ACCOUNT": host["IMPL_ACCOUNT"],
+        # A review runs as the spec writer or in any implementer account.
         "REV_ACCOUNT": f"{host['SPEC_ACCOUNT']} {host['IMPL_ACCOUNT']}",
     }
     for key, value in changes.items():
@@ -285,9 +332,8 @@ def account_command(account, host, kex, words):
             shlex.join(["python3", "-I", "-", *words])]
 
 
-def setup_account(project, role, host, conf, repos, key_type, kex):
-    """Run the account part; return the account's home."""
-    account = host[f"{role.upper()}_ACCOUNT"]
+def setup_account(project, role, account, host, conf, repos, key_type, kex):
+    """Run the account part in account, of the role orch, spec or impl; return its home."""
     words = [f"--key-type={key_type}", f"--kex={kex}", project, role, account, conf,
              *repos]
     with open(ACCOUNT_SCRIPT, "rb") as script:
@@ -364,6 +410,23 @@ def first_commit(path, env, subject, origin):
     git(env, "-C", str(path), "remote", "add", "origin", origin)
 
 
+def add_login_lines(state, accounts):
+    """Give each implementer account after the first its own login line in state.md.
+
+    Each account has its own claude.ai login, which expires on its own date, so each
+    needs an Open line. The template holds the line of the first account only,
+    because a template name holds one value; the others follow it, in the order of
+    the list. A template without that line is refused, so that no login is left out.
+    """
+    text = state.read_text(encoding="utf-8")
+    line = f"- The claude.ai login of {accounts[0]}: expires not known, no date.\n"
+    if line not in text:
+        raise Refusal(f"{state.name} of the templates has no login line of {accounts[0]}")
+    more = "".join(line.replace(f" {accounts[0]}:", f" {account}:")
+                   for account in accounts[1:])
+    state.write_text(text.replace(line, line + more, 1), encoding="utf-8")
+
+
 def install_pre_commit(product):
     """Put jig's pre-commit and commit-msg hooks in the seed product clone, kept out of
     the product.
@@ -401,6 +464,7 @@ def seed_repos(project, host, values, home, existing=False):
         work = scratch / target.name
         product = scratch / project
         write_tree(TEMPLATES / "dev", work, values)
+        add_login_lines(work / "impl" / "orch" / "state.md", host["IMPL_ACCOUNTS"])
         terms = sorted({host["OWNER"], host["HOST"], host["GITHUB_OWNER"]})
         with open(work / "terms.txt", "a", encoding="utf-8") as stream:
             stream.write("".join(f"{term}\n" for term in terms))
@@ -440,6 +504,30 @@ def mark_dev_clone(account, home, project):
     say(f"trust {account}: {value}")
 
 
+def wrap_array(line):
+    """Put the words of a long array assignment of a block one on a line.
+
+    A list of accounts or of their homes can be longer than a line of a block may
+    be. Inside the parentheses bash reads a line break as one more space, so the
+    array holds the same words.
+    """
+    match = ARRAY.fullmatch(line)
+    if len(line) < LINE_MAX or not match:
+        return line
+    return "\n".join([match.group(1), *(f"  {word}" for word in match.group(2).split()),
+                      ")"])
+
+
+def block_text(template, values):
+    """Return the text of a block from its template, with no line that is too long."""
+    text = render((TEMPLATES / template).read_text(encoding="utf-8"), values)
+    text = "\n".join(wrap_array(line) for line in text.split("\n"))
+    long = [line for line in text.splitlines() if len(line) >= LINE_MAX]
+    if long:
+        raise Refusal(f"a block line has {LINE_MAX} characters or more: {long[0]!r}")
+    return text
+
+
 def write_block(srv, project, values, template):
     """Write the block from its template; return its path and whether it was made now.
 
@@ -447,10 +535,7 @@ def write_block(srv, project, values, template):
     other form never replaces a block that the owner may be about to run.
     """
     path = srv / "blocks" / project / f"{BLOCK_ID}.sh"
-    text = render((TEMPLATES / template).read_text(encoding="utf-8"), values)
-    long = [line for line in text.splitlines() if len(line) >= 75]
-    if long:
-        raise Refusal(f"a block line has 75 characters or more: {long[0]!r}")
+    text = block_text(template, values)
     try:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o664)
     except FileExistsError:
@@ -468,8 +553,9 @@ def summary(existing):
         return ["The block {id} checks that the product repo exists and what each",
                 "product clone place holds, makes the -dev repo and the keys, pushes",
                 "the -dev seed, clones, keeps or repoints the product clone of the",
-                "orchestrator and the implementer, and sets the policy rules, jig's",
-                "status line and ~/.tmux.conf. It writes nothing into the product."]
+                "orchestrator and of each implementer account, and sets the policy",
+                "rules, jig's status line and ~/.tmux.conf.",
+                "It writes nothing into the product."]
     return ["The block {id} makes the GitHub repos and keys, pushes the seed repos,",
             "clones them in the other accounts, and sets the policy rules, jig's status",
             "line and ~/.tmux.conf."]
@@ -499,18 +585,26 @@ def new(project, existing=False):
     dev, product = f"{project}-dev", project
     keys = (key_type, kex)
     homes = {
-        "orch": setup_account(project, "orch", host, conf, [dev, product], *keys),
-        "spec": setup_account(project, "spec", host, conf, [dev], *keys),
-        "impl": setup_account(project, "impl", host, conf, [dev, product], *keys),
+        "orch": setup_account(project, "orch", host["ORCH_ACCOUNT"], host, conf,
+                              [dev, product], *keys),
+        "spec": setup_account(project, "spec", host["SPEC_ACCOUNT"], host, conf, [dev],
+                              *keys),
     }
+    # Each implementer account in the order of the list; a failure in one stops the
+    # run before the block is written.
+    impls = host["IMPL_ACCOUNTS"]
+    impl_homes = [setup_account(project, "impl", account, host, conf, [dev, product],
+                                *keys) for account in impls]
     values = {
         "PROJECT": project, "OWNER": host["OWNER"], "HOST": host["HOST"],
         "GITHUB_OWNER": host["GITHUB_OWNER"], "SRV": str(srv),
         "ORCH": host["ORCH_ACCOUNT"], "SPEC": host["SPEC_ACCOUNT"],
-        "IMPL": host["IMPL_ACCOUNT"], "POLICY": host["MODEL_POLICY"],
+        "IMPL": impls[0], "POLICY": host["MODEL_POLICY"],
         "STATUS_LINE": STATUS_LINE,
         "ORCH_HOME": homes["orch"], "SPEC_HOME": homes["spec"],
-        "IMPL_HOME": homes["impl"], "KEX_LINES": kex_lines(kex),
+        "IMPL_HOME": impl_homes[0],
+        "IMPL_ACCOUNTS": " ".join(impls), "IMPL_HOMES": " ".join(impl_homes),
+        "KEX_LINES": kex_lines(kex),
         "TRUST_STEP": TRUST_STEP.read_text(encoding="utf-8").rstrip("\n"),
         # Last, so that no other name is filled inside the preferences' text.
         "PREFS": prefs_text(),
@@ -539,7 +633,8 @@ USAGE = """usage: jig new <project> [--existing]
               file into it. The option is explicit because this account has no
               deploy key for the product before the block runs, so jig new
               cannot test the repo itself.
-host.conf: KEY_TYPE is the type of each deploy key (default ed25519); JIG_KEX
+host.conf: IMPL_ACCOUNT names the implementer accounts, split by spaces, in
+order (default implementer); each gets the part of an implementer. KEY_TYPE is the type of each deploy key (default ed25519); JIG_KEX
 the key exchanges of every ssh connection, split by commas (default the
 post-quantum hybrid ones that ssh -Q kex lists), with no fall back."""
 

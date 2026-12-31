@@ -61,7 +61,7 @@ the file or a needed key is missing, jig new refuses and prints this list.
 | `MODEL_POLICY` | yes | the model policy file the block adds rules to | |
 | `ORCH_ACCOUNT` | no | the orchestrator account | `orchestrator` |
 | `SPEC_ACCOUNT` | no | the spec writer account | `specwriter` |
-| `IMPL_ACCOUNT` | no | the implementer account | `implementer` |
+| `IMPL_ACCOUNT` | no | the implementer accounts: one or more account names, split by spaces, in order | `implementer` |
 | `KEY_TYPE` | no | the type of each ssh key that jig makes | `ed25519` |
 | `JIG_KEX` | no | the key exchanges of each ssh connection that jig sets up, split by commas | the post-quantum hybrid key exchanges that `ssh -Q kex` lists |
 
@@ -81,7 +81,17 @@ Each `@NAME@` is replaced when the file is written. The names:
 | --- | --- |
 | `@PROJECT@` | the project name |
 | `@OWNER@`, `@HOST@`, `@GITHUB_OWNER@` | from the host config, `<srv>/host.conf` |
-| `@ORCH@`, `@SPEC@`, `@IMPL@` | the role accounts |
+| `@ORCH@`, `@SPEC@` | the orchestrator and the spec writer accounts |
+| `@IMPL@` | the first implementer account |
+| `@IMPL_ACCOUNTS@` | the implementer accounts, split by spaces, in order |
+| `@IMPL_HOMES@` | the homes of the implementer accounts, in the same order |
 | `@SRV@` | the root of `blocks/`, `in/`, `out/` and `checks/` |
 
 jig new refuses to write a file that still holds a name after this step.
+
+`@IMPL@` holds one account in every template, because a row of `checks.tsv`
+must name one account that can run it, and `jig run-check` runs such a row in
+each implementer account. The two blocks hold the lists `@IMPL_ACCOUNTS@` and
+`@IMPL_HOMES@`, for the steps of each account. The `state.md` template
+holds the login line of `@IMPL@`, and jig new adds the same line for each other
+implementer account after it.

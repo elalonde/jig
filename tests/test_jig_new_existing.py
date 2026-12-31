@@ -180,8 +180,9 @@ class JigNewExistingTest(JigNewCase):
         keys = [line for line in text.splitlines() if line.startswith("key ")]
         self.assertEqual(keys, ['key "$ORCH" "$P-dev" --allow-write',
                                 'key "$SPEC" "$P-dev" --allow-write',
-                                'key "$IMPL" "$P-dev" --allow-write',
-                                'key "$ORCH" "$P"', 'key "$IMPL" "$P"'])
+                                'key "$ORCH" "$P"'])
+        self.assertEqual(re.findall(r'\n  key "\$a" .*', text),
+                         ['\n  key "$a" "$P-dev" --allow-write', '\n  key "$a" "$P"'])
         self.assertNotIn("core.hooksPath", text)
         self.assertNotIn("pre-commit", text.replace("installs the pre-commit", ""))
 
@@ -196,8 +197,9 @@ class JigNewExistingTest(JigNewCase):
         self.assertIsNone(PLACEHOLDER.search(text), PLACEHOLDER.search(text))
         self.assertIn("--- readback new", text)
         self.assertIn("# Readback. Expected:", text)
-        for home in (self.home, self.account("specwriter"), self.impl):
+        for home in (self.home, self.account("specwriter")):
             self.assertIn(f"={home}\n", text)
+        self.assertIn(f"IMPL_HOMES=({self.impl})\n", text)
         self.assertEqual(run(["bash", "-n", block]).returncode, 0)
         if shutil.which("shellcheck"):
             checked = run(["shellcheck", "-s", "bash", block])
@@ -215,7 +217,7 @@ class JigNewExistingTest(JigNewCase):
         self.git("-C", impl, "checkout", "-q", "phase-1")
         config = self.git("-C", impl, "config", "--local", "--list").splitlines()
         head = self.git("-C", self.bare, "rev-parse", "--short", "master").strip()
-        first = self.run_block_part('product "$ORCH"\nproduct "$IMPL"\n')
+        first = self.run_block_part('product "$ORCH"\nproduct "${IMPLS[0]}"\n')
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         self.assertEqual(first.stdout.splitlines(), [
             f"{ORCH} product cloned, head {head}",
@@ -231,7 +233,7 @@ class JigNewExistingTest(JigNewCase):
         self.assertEqual([line for line in changed if not line.startswith("remote.origin.url=")],
                          [line for line in config if not line.startswith("remote.origin.url=")])
         before = [tree_state(path) for path in (orch, impl)]
-        second = self.run_block_part('product "$ORCH"\nproduct "$IMPL"\n')
+        second = self.run_block_part('product "$ORCH"\nproduct "${IMPLS[0]}"\n')
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assertEqual(second.stdout.splitlines(), [
             f"{ORCH} product kept, head {head}", f"implementer product kept, head {head}"])
@@ -244,7 +246,7 @@ class JigNewExistingTest(JigNewCase):
         self.make_github()
         clone = self.clone_at(self.impl, PRODUCT_URL + ".git")
         before = tree_state(clone)
-        result = self.run_block_part('product "$IMPL"\n')
+        result = self.run_block_part('product "${IMPLS[0]}"\n')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(result.stdout.startswith("implementer product kept, head "))
         self.assertEqual(tree_state(clone), before)
@@ -270,7 +272,7 @@ class JigNewExistingTest(JigNewCase):
         self.make_github()
         local, clone = self.local_origin()
         kept = tree_state(local)
-        result = self.run_block_part('product "$IMPL"\n')
+        result = self.run_block_part('product "${IMPLS[0]}"\n')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"implementer product repointed from {local},", result.stdout)
         self.assertEqual(self.git("-C", clone, "remote", "get-url", "origin").strip(),
@@ -284,7 +286,7 @@ class JigNewExistingTest(JigNewCase):
         self.make_github()
         clone = self.clone_at(self.impl, f"github-other:{GITHUB}/other")
         before = tree_state(clone)
-        result = self.run_block_part('product "$IMPL"\necho after\n')
+        result = self.run_block_part('product "${IMPLS[0]}"\necho after\n')
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(result.stdout.splitlines(), [
             f"new: implementer: ~/ws/src/{PROJECT} has another origin, "
@@ -387,7 +389,7 @@ class JigNewExistingTest(JigNewCase):
                  self.commit_on_master(self.bare))
         local, clone = self.local_origin()
         self.git("-C", local, "symbolic-ref", "HEAD", "refs/heads/phase-1")
-        result = self.run_block_part('product "$IMPL"\n')
+        result = self.run_block_part('product "${IMPLS[0]}"\n')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"implementer product repointed from {local},", result.stdout)
         self.assertEqual(self.git("-C", clone, "remote", "get-url", "origin").strip(),

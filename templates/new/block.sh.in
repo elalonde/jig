@@ -4,9 +4,10 @@
 # push of the seed repos; 5 clones in the role accounts, with their
 # trust marks; 6 model policy rules; 7 jig's status line in each
 # account's Claude Code settings, and ~/.tmux.conf. The settings get no
-# hook of another tool. gh asks for a login only when it has none, and
-# logs out at the end. Safe to run twice: each step keeps what is
-# already there.
+# hook of another tool. Each implementer account of IMPLS gets the part
+# of an implementer, in the order of the list. gh asks for a login only
+# when it has none, and logs out at the end. Safe to run twice: each
+# step keeps what is already there.
 # Checked by jig new: the accounts answer by ssh; the deploy keys and
 # the seed repos exist; the policy file exists; ssh on this host knows
 # each key exchange of KEX, which every ssh of the block offers, with
@@ -19,10 +20,11 @@ P=@PROJECT@
 GH=@GITHUB_OWNER@
 ORCH=@ORCH@
 SPEC=@SPEC@
-IMPL=@IMPL@
+# The implementer accounts, and their homes in the same order.
+IMPLS=(@IMPL_ACCOUNTS@)
+IMPL_HOMES=(@IMPL_HOMES@)
 ORCH_HOME=@ORCH_HOME@
 SPEC_HOME=@SPEC_HOME@
-IMPL_HOME=@IMPL_HOME@
 POLICY=@POLICY@
 LINE=@STATUS_LINE@
 @KEX_LINES@
@@ -50,7 +52,7 @@ on() {
 echo "step 1: user=$(id -un)"
 [ "$(id -un)" = @OWNER@ ] || die "run as @OWNER@"
 [ -f ~/.tmux.conf ] || die "no ~/.tmux.conf to copy"
-for a in "$ORCH" "$SPEC" "$IMPL"; do
+for a in "$ORCH" "$SPEC" "${IMPLS[@]}"; do
   on "$a" true || die "no ssh to $a"
 done
 if ! gh auth status --hostname github.com </dev/null >/dev/null 2>&1
@@ -87,9 +89,13 @@ key() { # account repo [--allow-write]
 }
 key "$ORCH" "$P-dev" --allow-write
 key "$SPEC" "$P-dev" --allow-write
-key "$IMPL" "$P-dev" --allow-write
+for a in "${IMPLS[@]}"; do
+  key "$a" "$P-dev" --allow-write
+done
 key "$ORCH" "$P"
-key "$IMPL" "$P"
+for a in "${IMPLS[@]}"; do
+  key "$a" "$P"
+done
 
 echo "step 4: first push of the seed repos"
 push() { # repo path-in-orchestrator
@@ -117,23 +123,26 @@ d=ws/src/$P-dev
 p=ws/src/$P
 c="git clone -q -b 0.1"
 on "$SPEC" "[ -d ~/$d ] || $c github-$P-dev:$GH/$P-dev ~/$d"
-on "$IMPL" "[ -d ~/$d ] || $c github-$P-dev:$GH/$P-dev ~/$d"
-on "$IMPL" "[ -d ~/$p ] || $c github-$P:$GH/$P ~/$p"
+for a in "${IMPLS[@]}"; do
+  on "$a" "[ -d ~/$d ] || $c github-$P-dev:$GH/$P-dev ~/$d"
+  on "$a" "[ -d ~/$p ] || $c github-$P:$GH/$P ~/$p"
+done
 # A product that tracks its hooks directory gets git to read it in every
 # product clone, as in the seed clone. Otherwise jig start puts the
 # pre-commit hook in .git/hooks, and once the product's make check sets
 # the hooks path, git skips that hook for the rest of the first unit.
 # Setting the same value again is harmless, so the step can run twice.
 hp="[ ! -d ~/$p/hooks ] || git -C ~/$p config core.hooksPath hooks"
-on "$ORCH" "$hp"
-on "$IMPL" "$hp"
+for a in "$ORCH" "${IMPLS[@]}"; do
+  on "$a" "$hp"
+done
 # Claude Code asks whether a folder can be trusted at the first session
 # in it, and the session waits there. Each account that got its -dev
 # clone here marks that clone as trusted in its own ~/.claude.json, as
 # that account; a later run marks it again when the mark is gone. The
 # step prints "trust", the account and the value: trusted, kept or
 # not marked, after a line that names the file when it is not marked.
-for a in "$SPEC" "$IMPL"; do
+for a in "$SPEC" "${IMPLS[@]}"; do
   ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$a@localhost" \
     python3 -I - "$a" "\$HOME/$d" \
     <<'PY' || { echo "new: no ssh to $a"; echo "trust $a: not marked"; }
@@ -157,7 +166,10 @@ rule() { # account home role expect
 }
 rule "$ORCH" "$ORCH_HOME" orchestrator '["Opus"]'
 rule "$SPEC" "$SPEC_HOME" "spec writer" '["Opus", "Fable", "Sonnet"]'
-rule "$IMPL" "$IMPL_HOME" implementer '["Opus", "Fable", "Sonnet"]'
+for i in "${!IMPLS[@]}"; do
+  rule "${IMPLS[i]}" "${IMPL_HOMES[i]}" implementer \
+    '["Opus", "Fable", "Sonnet"]'
+done
 if ! python3 -I -c 'import sys, tomllib
 tomllib.load(open(sys.argv[1], "rb"))' "$POLICY"; then
   cp -p "$POLICY.new-$P.bak" "$POLICY"
@@ -166,7 +178,7 @@ fi
 
 echo "step 7: status line, ~/.tmux.conf"
 want=$(sha256sum < ~/.tmux.conf | cut -c1-8)
-for a in "$ORCH" "$SPEC" "$IMPL"; do
+for a in "$ORCH" "$SPEC" "${IMPLS[@]}"; do
   # Only the statusLine entry is written, so the settings get no hook.
   # A status line of another command is replaced; the file as it was
   # before the first change stays in settings.json.bak-new.
@@ -213,12 +225,13 @@ done
 # Readback. Expected: steps 1 to 7 in order; "made" lines on the first
 # run and "kept" lines on a second run; then one line per account:
 # the account, the word statusLine, and the command of LINE above; one
-# head per account, the same hash three times; rules=3; tmux equal to
-# want for each account; then one line kex for each account and for
-# each GitHub alias as each account that uses it, each with a name of
-# the list KEX, never "none" or a name outside KEX.
+# head per account, the same hash in each; rules= two more than the
+# implementer accounts; tmux equal to want for each account; then one
+# line kex for each account and for each GitHub alias as each account
+# that uses it, each with a name of the list KEX, never "none" or a
+# name outside KEX. Each implementer account of IMPLS has its lines.
 echo "--- readback new"
-for a in "$ORCH" "$SPEC" "$IMPL"; do
+for a in "$ORCH" "$SPEC" "${IMPLS[@]}"; do
   c=$(ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$a@localhost" \
     python3 -I - <<'PY'
 import json, os
@@ -232,11 +245,11 @@ PY
 )
   echo "$a statusLine $c"
 done
-for a in "$ORCH" "$SPEC" "$IMPL"; do
+for a in "$ORCH" "$SPEC" "${IMPLS[@]}"; do
   echo "$a head $(on "$a" "git -C ~/$d log -1 --format=%h")"
 done
 echo "rules=$(grep -cF "/ws/src/$P-dev\"" "$POLICY")"
-for a in "$ORCH" "$SPEC" "$IMPL"; do
+for a in "$ORCH" "$SPEC" "${IMPLS[@]}"; do
   echo "$a tmux $(on "$a" "sha256sum < ~/.tmux.conf | cut -c1-8")"
 done
 echo "want $want"
@@ -248,7 +261,7 @@ kex() { # destination, then the command of one connection with ssh -v
     head -n 1) || true
   echo "kex $1: ${n:-none}"
 }
-for a in "$ORCH" "$SPEC" "$IMPL"; do
+for a in "$ORCH" "$SPEC" "${IMPLS[@]}"; do
   kex "$a@localhost" ssh -v -o BatchMode=yes -o KexAlgorithms="$KEX" \
     "$a@localhost" true
 done
@@ -256,7 +269,9 @@ v="ssh -v -T -o BatchMode=yes -o KexAlgorithms=$KEX"
 kex "github-$P-dev as $ORCH" on "$ORCH" "$v github-$P-dev"
 kex "github-$P as $ORCH" on "$ORCH" "$v github-$P"
 kex "github-$P-dev as $SPEC" on "$SPEC" "$v github-$P-dev"
-kex "github-$P-dev as $IMPL" on "$IMPL" "$v github-$P-dev"
-kex "github-$P as $IMPL" on "$IMPL" "$v github-$P"
+for a in "${IMPLS[@]}"; do
+  kex "github-$P-dev as $a" on "$a" "$v github-$P-dev"
+  kex "github-$P as $a" on "$a" "$v github-$P"
+done
 echo "new done"
 # end new
