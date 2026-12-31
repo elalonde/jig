@@ -40,8 +40,10 @@ The readback is one line per clone, "clone <account> <path> <branch> <head> <sta
 then one line per conf file, "conf <account> <path> BRANCH=<value> <state>" with the
 state same, set or "failed: <reason>"; "-" stands for a value that does not exist.
 
-Environment: JIG_SSH (default ssh -o BatchMode=yes), JIG_LOCK_DIR (default
-/run/jig/lock), JIG_BATCH_DIR (default /run/jig/batch).
+Environment: JIG_SSH (default ssh -o BatchMode=yes -o KexAlgorithms=<list>, with the
+key exchanges of JIG_KEX in the host config, so that no connection falls back to a
+classical key exchange; a JIG_KEX that ssh cannot use is a refusal), JIG_LOCK_DIR
+(default /run/jig/lock), JIG_BATCH_DIR (default /run/jig/batch).
 
 Exits 0 when every conf file holds BRANCH=<line> and every clone is same, moved or
 missing; 1 after the readback otherwise, and on a refusal; 2 on a usage error.
@@ -58,6 +60,7 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 
+import jig_ssh  # noqa: E402
 import jig_units  # noqa: E402
 
 LINE = re.compile(r"[0-9]+\.[0-9]+")
@@ -302,8 +305,8 @@ def in_account(account, local, words, timeout):
     if local:
         command = [sys.executable, "-I", "-", *words]
     else:
-        ssh = shlex.split(os.environ.get("JIG_SSH", "ssh -o BatchMode=yes"))
-        command = [*ssh, f"{account}@localhost", shlex.join(["python3", "-I", "-", *words])]
+        command = [*ssh_words(), f"{account}@localhost",
+                   shlex.join(["python3", "-I", "-", *words])]
     try:
         result = subprocess.run(command, input=ACCOUNT_SCRIPT, capture_output=True,
                                 text=True, errors="replace", timeout=timeout, check=False)
@@ -343,11 +346,21 @@ def running_batch(path):
     return int(pid) if BATCH_COMMAND in command else None
 
 
+def ssh_words():
+    """Return the ssh command; a key exchange of host.conf that ssh cannot use refuses."""
+    try:
+        return jig_ssh.ssh_command()
+    except jig_ssh.SshError as error:
+        raise Refusal(str(error)) from None
+
+
 def check_refusals(project, line, orchestrator, accounts):
     for account in accounts:
         lock = jig_units.worker.lock_path(project, account)
         if lock.exists():
             raise Refusal(f"{lock} exists: a unit of {project} runs in {account}")
+    if any(account != orchestrator for account in accounts):
+        ssh_words()
     batch_dir = pathlib.Path(os.environ.get("JIG_BATCH_DIR", "/run/jig/batch"))
     batch = batch_dir / project
     if batch.exists():

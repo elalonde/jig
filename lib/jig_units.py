@@ -7,7 +7,9 @@ every tool reads a conf file, words a refusal and runs git the same way.
 jig status, jig wait and jig cat, which run in the orchestrator's account, use the rest:
 a running unit is a lock that jig start took in the lock directory. The lock names the
 session and its start, and the file beside it holds the expected minutes. The worker
-accounts are reached only by ssh, through JIG_SSH, as jig start reaches them.
+accounts are reached only by ssh, through JIG_SSH, as jig start reaches them; without
+JIG_SSH, by ssh with the key exchanges of JIG_KEX in the host config (lib/jig_ssh.py),
+and a JIG_KEX that ssh cannot use is a refusal.
 """
 
 import datetime
@@ -19,6 +21,7 @@ import subprocess
 
 import jig_files
 import jig_load
+import jig_ssh
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 WORKER_SCRIPT = ROOT / "libexec" / "jig-start-worker"
@@ -198,7 +201,10 @@ def origin_view(clone, branch, timeout=None):
 
 
 def remote_command(account, words):
-    ssh = shlex.split(os.environ.get("JIG_SSH", "ssh -o BatchMode=yes"))
+    try:
+        ssh = jig_ssh.ssh_command()
+    except jig_ssh.SshError as error:
+        raise Refused(f"refused: ssh: {error}") from None
     return [*ssh, f"{account}@localhost", shlex.join(words)]
 
 

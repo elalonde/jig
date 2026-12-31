@@ -10,11 +10,13 @@ import sys
 import time
 import unittest.mock
 
+from tests import ssh_support
 from tests.support import LIMIT, ROOT, SHORT_CAP, TempTestCase
 
 sys.path.insert(0, str(ROOT / "lib"))
 
 import jig_hosts  # noqa: E402
+import jig_ssh  # noqa: E402
 
 # A list with one host on the orchestrators' machine and one elsewhere.
 TWO_HOSTS = """\
@@ -122,18 +124,30 @@ class ReachTest(TempTestCase):
         self.args = self.tmp / "ssh-args"
 
     def ssh_double(self, body, name="ssh"):
-        """Write a stand-in for ssh that logs its arguments, one per line, then runs body."""
+        """Write a stand-in for ssh that logs its arguments, one per line, then runs body.
+
+        ssh -Q kex gets the hybrid key exchanges, unlogged, so the arguments are those
+        of the connection alone.
+        """
         path = self.bin / name
-        path.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{self.args}'\n{body}\n",
-                        encoding="utf-8")
+        kex = "\\n".join(ssh_support.HYBRID.split(","))
+        path.write_text(f"#!/bin/sh\nif [ \"$1\" = -Q ]; then printf '{kex}\\n'; exit 0; fi\n"
+                        f"printf '%s\\n' \"$@\" > '{self.args}'\n{body}\n", encoding="utf-8")
         path.chmod(0o755)
         return path
 
     def environment(self, **values):
-        """Run with the stand-in first on PATH and with JIG_SSH only when given."""
+        """Run with the stand-in first on PATH and with JIG_SSH only when given.
+
+        JIG_SRV names an empty folder, so no host.conf sets JIG_KEX, and the list of key
+        exchanges is read again in each test.
+        """
         patched = {key: value for key, value in os.environ.items() if key != "JIG_SSH"}
         patched["PATH"] = f"{self.bin}{os.pathsep}{os.environ['PATH']}"
+        patched["JIG_SRV"] = str(self.tmp)
         patched.update(values)
+        jig_ssh.host_kex.cache_clear()
+        self.addCleanup(jig_ssh.host_kex.cache_clear)
         return unittest.mock.patch.dict(os.environ, patched, clear=True)
 
     def logged_args(self):
@@ -144,8 +158,20 @@ class ReachTest(TempTestCase):
         with self.environment():
             self.assertEqual(jig_hosts.reach("relay", self.hosts), "192.0.2.7")
         self.assertEqual(jig_hosts.REACH_SECONDS, 10)
-        self.assertEqual(self.logged_args(), ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-                                              "192.0.2.7", "true"])
+        self.assertEqual(self.logged_args(), ["-o", "BatchMode=yes",
+                                              "-o", f"KexAlgorithms={ssh_support.HYBRID}",
+                                              "-o", "ConnectTimeout=10", "192.0.2.7", "true"])
+
+    def test_a_key_exchange_that_ssh_cannot_use_is_refused_before_ssh_connects(self):
+        # A JIG_KEX name that ssh -Q kex does not list stops the check with the host and
+        # the line about that name, and no connection is tried.
+        self.ssh_double("exit 0")
+        (self.tmp / "host.conf").write_text("JIG_KEX=nokex\n", encoding="utf-8")
+        with self.environment(), self.assertRaises(jig_hosts.HostError) as caught:
+            jig_hosts.reach("relay", self.hosts)
+        self.assertEqual(str(caught.exception), "cannot reach host relay: JIG_KEX: "
+                                                "ssh -Q kex on this host does not list nokex")
+        self.assertFalse(self.args.exists())
 
     def test_jig_ssh_names_the_ssh_command_and_keeps_its_own_words(self):
         double = self.ssh_double("exit 0", name="fake-ssh")

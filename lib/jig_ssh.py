@@ -1,19 +1,35 @@
-"""The ssh settings of the host: the type of each key that jig makes.
+"""The ssh settings of the host: the type of each key and the key exchange of each link.
 
 The host config /srv/jig/host.conf, or the one under JIG_SRV, holds one KEY=value per
 line, with spaces allowed around the = and a line that starts with # as a comment, as
-jig new reads it. KEY_TYPE names the type of each ssh key that jig makes, as a value
-of KEY_TYPES below. With no KEY_TYPE the type is ed25519, the only type jig made before
-the key existed.
+jig new reads it. Two of its keys are read here, and both may be missing:
 
-A command that makes a key checks the value before it changes anything, so a bad value
-stops it with nothing done. Each problem is an SshError whose message is the one line
-for the person who runs the command.
+- KEY_TYPE names the type of each ssh key that jig makes, as a value of KEY_TYPES
+  below. With no KEY_TYPE the type is ed25519, the only type jig made before the key
+  existed.
+- JIG_KEX lists the key exchanges that every ssh connection of jig offers, split by
+  commas, in the order of preference. With no JIG_KEX the list is each post-quantum
+  hybrid key exchange of HYBRID_KEX that ssh on this host knows. jig hands the list to
+  ssh as KexAlgorithms with no +, - or ^ before it, so it replaces the list of ssh
+  instead of adding to it: a connection to a server with none of the names fails, and
+  never falls back to a classical key exchange, whose recorded traffic a quantum
+  computer could later read.
+
+A command that makes a key or sets up ssh checks these before it changes anything, so
+a bad value stops it with nothing done. Each problem is an SshError whose message is
+the one line for the person who runs the command.
+
+JIG_SSH, when the environment sets it, is the ssh command of jig's tools with any
+words of its own, and stays as it is; tests point it at a stand-in. Without it the
+command is ssh in batch mode with the key exchanges of JIG_KEX (ssh_command below).
 """
 
+import functools
 import os
 import pathlib
+import shlex
 import subprocess
+import sys
 
 SRV_ROOT = "/srv/jig"
 
@@ -42,6 +58,13 @@ KEY_TYPES = {
     "mldsa87-p384": ("ssh-mldsa87-p384", ("-t", "mldsa87-p384"), False),
 }
 DEFAULT_KEY_TYPE = "ed25519"
+
+# The post-quantum hybrid key exchanges of OpenSSH, in the order jig prefers them.
+# mlkem768x25519-sha256 is the default of OpenSSH from 10.0. The two sntrup761 names
+# are one key exchange: OpenSSH 9.9 gave the older @openssh.com name a plain one, and
+# GitHub offers it under both.
+HYBRID_KEX = ("mlkem768x25519-sha256", "sntrup761x25519-sha512",
+              "sntrup761x25519-sha512@openssh.com")
 
 
 class SshError(Exception):
@@ -112,3 +135,53 @@ def check_key_type(value, deploy):
 def keygen_words(value):
     """Return the words of ssh-keygen that make a key of the checked type value."""
     return list(KEY_TYPES[value][1])
+
+
+def kex_list(value):
+    """Return the key exchanges for the value of JIG_KEX, None meaning no key, as one word.
+
+    The word is the names joined by commas, as KexAlgorithms takes them. A name that
+    ssh -Q kex does not list is refused, and so is a list with no name. A name that is
+    no hybrid key exchange is taken with a warning on stderr: with it, the owner lets
+    the connections to a server that has no hybrid one go on with a classical one.
+    """
+    known = listed("kex")
+    if value is None:
+        names = [name for name in HYBRID_KEX if name in known]
+    else:
+        names = [name.strip() for name in value.split(",") if name.strip()]
+    if not names:
+        raise SshError("JIG_KEX: no post-quantum hybrid key exchange on this host")
+    for name in names:
+        if name not in known:
+            raise SshError(f"JIG_KEX: ssh -Q kex on this host does not list {name}")
+    for name in names:
+        if name not in HYBRID_KEX:
+            print(f"JIG_KEX: {name} is not a post-quantum hybrid key exchange",
+                  file=sys.stderr, flush=True)
+    return ",".join(names)
+
+
+def default_ssh(kex):
+    """The ssh command of jig's tools for the list kex: batch mode and that list only.
+
+    In batch mode ssh never stops to ask for a password or a host key, which no one
+    would answer.
+    """
+    return ["ssh", "-o", "BatchMode=yes", "-o", f"KexAlgorithms={kex}"]
+
+
+@functools.cache
+def host_kex():
+    """Return the checked list of JIG_KEX of host.conf, read once in each process."""
+    return kex_list(host_value("JIG_KEX"))
+
+
+def ssh_command(kex=None):
+    """Return the words of the ssh command: JIG_SSH as it is, or the default for kex.
+
+    With no kex the list is that of host.conf, which is checked at the first call.
+    """
+    if "JIG_SSH" in os.environ:
+        return shlex.split(os.environ["JIG_SSH"])
+    return default_ssh(host_kex() if kex is None else kex)

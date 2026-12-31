@@ -56,6 +56,10 @@ dialog that nobody answers. Before it starts the session, the worker writes the 
 "starting <time>" to the unit's state file, ~/ws/reviews/<project>/<ID>-state, in place
 of an old one, and passes its path to Claude Code as JIG_UNIT_STATE, so that the hooks
 write the state of the session there. JIG_SSH holds the ssh command, and tests set it.
+Without it the command is ssh -o BatchMode=yes -o KexAlgorithms=<list>, with the key
+exchanges of JIG_KEX in the host config (lib/jig_ssh.py), so no connection falls back
+to a classical key exchange; a JIG_KEX that ssh cannot use refuses the start before
+any change.
 
 IMPL_ACCOUNT of the conf file may name more than one implementer account, split by
 spaces, so that two implementer units of one project run at once, one in each; each
@@ -77,7 +81,6 @@ nothing (lib/jig_clone_lock.py). Exits 1 on a refusal; 2 on a usage error.
 import argparse
 import base64
 import datetime
-import os
 import pathlib
 import re
 import shlex
@@ -106,6 +109,7 @@ import record_ids  # noqa: E402
 import jig_profile  # noqa: E402
 import jig_push  # noqa: E402
 import jig_spec_tag  # noqa: E402
+import jig_ssh  # noqa: E402
 import jig_unit_log  # noqa: E402
 
 # The worker script is the one place for what both parts need.
@@ -204,9 +208,16 @@ def own_version():
         return "<version>"
 
 
+def ssh_words():
+    """Return the ssh command; a key exchange of host.conf that ssh cannot use refuses."""
+    try:
+        return jig_ssh.ssh_command()
+    except jig_ssh.SshError as error:
+        refuse("ssh", str(error))
+
+
 def remote_command(account, words):
-    ssh = shlex.split(os.environ.get("JIG_SSH", "ssh -o BatchMode=yes"))
-    return [*ssh, f"{account}@localhost", shlex.join(words)]
+    return [*ssh_words(), f"{account}@localhost", shlex.join(words)]
 
 
 def select_model(text, given):
@@ -337,6 +348,9 @@ def start(args):
     conf = worker.read_conf(args.project)
     worker.check_lock(args.project, account)
     worker.check_account(conf, args.role, account)
+    # Checked here, before the lock and the status commit, so that a JIG_KEX that ssh
+    # cannot use stops the start with nothing changed.
+    ssh_words()
 
     role_line = role_section(text)
     # read_prompt runs jig validate prompt, which already refuses a word of no tag form

@@ -91,11 +91,11 @@ class TrustStepMixin:
         """
         text = (self.srv / "blocks/demo/new.sh").read_text(encoding="utf-8")
         step = text[text.index(TRUST_STEP_START):text.index('echo "step 5 ok"')]
-        fake_ssh = ('ssh() {\n  [ "$1" = -o ] && shift 2\n  local home="$FAKE/accounts/${1%@*}"\n'
+        fake_ssh = ('ssh() {\n  while [ "$1" = -o ]; do shift 2; done\n  local home="$FAKE/accounts/${1%@*}"\n'
                     '  shift\n  [ -d "$home" ] || return 255\n'
                     '  (cd "$home" && HOME="$home" bash -c "$*")\n}\n')
         prelude = (f"set -eu -o pipefail\nSPEC=specwriter\nIMPL=implementer\n"
-                    f"d=ws/src/{PROJECT}-dev\n")
+                    f"d=ws/src/{PROJECT}-dev\nKEX={ssh_support.HYBRID}\n")
         return run(["bash", "-c", prelude + fake_ssh + step], env=self.env(FAKE=str(self.fake)))
 
     def trust_entry(self, home):
@@ -1788,7 +1788,7 @@ class JigNewTest(JigNewCase):
         start = text.index('echo "--- readback new"')
         readback = text[start:text.index('  echo "$a head', start)]
         readback = readback[:readback.rindex("for a in")]
-        fake_ssh = ('ssh() {\n  [ "$1" = -o ] && shift 2\n  local home="$FAKE/accounts/${1%@*}"\n'
+        fake_ssh = ('ssh() {\n  while [ "$1" = -o ]; do shift 2; done\n  local home="$FAKE/accounts/${1%@*}"\n'
                     '  shift\n  (cd "$home" && HOME="$home" bash -c "$*")\n}\n')
         tmux = self.bin_dir / "tmux"
         tmux.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -2030,12 +2030,162 @@ class JigNewKeyTypeTest(JigNewCase):
         # The account part can also be run by hand; a value it has no words for stops
         # it with the line that names the value, before any directory is made.
         env = self.env(PATH=f"{self.bin_dir}:{os.environ['PATH']}")
-        result = run([sys.executable, ROOT / "libexec" / "jig-new-account",
-                      "--key-type=dsa", PROJECT, "orch", ORCH, "conf", "demo-dev"], env=env)
+        tool = ROOT / "libexec" / "jig-new-account"
+        result = run([sys.executable, tool, "--key-type=dsa", f"--kex={ssh_support.HYBRID}",
+                      PROJECT, "orch", ORCH, "conf", "demo-dev"], env=env)
         self.assert_one_line_failure(result, "KEY_TYPE=dsa: not a key type of jig")
         self.assertFalse((self.home / "ws").exists())
-        self.assertEqual(run([sys.executable, ROOT / "libexec" / "jig-new-account",
-                              PROJECT, "orch", ORCH, "conf"], env=env).returncode, 2)
+        # Without both words before the project, the run is a usage error.
+        for words in ([PROJECT, "orch", ORCH, "conf"],
+                      ["--key-type=ed25519", PROJECT, "orch", ORCH, "conf"]):
+            self.assertEqual(run([sys.executable, tool, *words], env=env).returncode, 2)
+
+
+# Stands in for ssh in the cut readback of a block. It names as the key exchange the
+# first name of KexAlgorithms, on stderr as ssh -v does, and none for the account in
+# NO_KEX; a call with -T exits 1, as ssh -T to GitHub does. on() runs its command here.
+READBACK_SSH = """ssh() {
+  local k= w
+  for w in "$@"; do
+    case $w in KexAlgorithms=*) k=${w#KexAlgorithms=}; k=${k%%,*} ;; esac
+  done
+  echo "$*" >> "$SSH_LOG"
+  case " $* " in
+    *" $NO_KEX@localhost "*) ;;
+    *" -v "*) echo "debug1: kex: algorithm: $k" >&2 ;;
+  esac
+  case " $* " in *" -T "*) return 1 ;; esac
+}
+on() { eval "$2"; }
+"""
+
+
+class JigNewKexTest(JigNewCase):
+    """The key exchanges of JIG_KEX in the Host entries and the blocks of jig new."""
+
+    def with_host_keys(self, **keys):
+        self.host_conf(ORCH_ACCOUNT=ORCH, OWNER=OWNER, HOST=HOST, GITHUB_OWNER=GITHUB,
+                       MODEL_POLICY=self.policy, **keys)
+
+    def kex_lines(self, home):
+        text = (home / ".ssh" / "config").read_text(encoding="utf-8")
+        return [line for line in text.splitlines() if "KexAlgorithms" in line]
+
+    def assert_host_entries(self, kex):
+        """Each Host entry of each account offers GitHub the list kex and no other."""
+        homes = {self.home: 2, self.account("specwriter"): 1, self.account("implementer"): 2}
+        for home, entries in homes.items():
+            self.assertEqual(self.kex_lines(home), [f"  KexAlgorithms {kex}"] * entries,
+                             home)
+
+    def test_each_host_entry_offers_the_hybrid_ones_of_the_host(self):
+        self.made()
+        self.assert_host_entries(ssh_support.HYBRID)
+
+    def test_a_host_without_ml_kem_gets_the_two_other_names(self):
+        ssh_support.set_lists(self.ssh_fixture, kex=[
+            name for name in ssh_support.HOST_KEX if name != "mlkem768x25519-sha256"])
+        self.made()
+        self.assert_host_entries("sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com")
+
+    def test_a_host_with_no_hybrid_one_is_refused_before_any_file(self):
+        ssh_support.set_lists(self.ssh_fixture, kex=["curve25519-sha256", "ecdh-sha2-nistp256"])
+        before = self.snapshot()
+        result = self.new(PROJECT)
+        self.assert_one_line_failure(
+            result, "jig new: JIG_KEX: no post-quantum hybrid key exchange on this host")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(ssh_support.calls(self.ssh_fixture, "ssh-keygen"), [])
+
+    def test_a_name_that_ssh_does_not_list_is_refused_before_any_file(self):
+        self.with_host_keys(JIG_KEX="nokex")
+        before = self.snapshot()
+        result = self.new(PROJECT)
+        self.assert_one_line_failure(
+            result, "jig new: JIG_KEX: ssh -Q kex on this host does not list nokex")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_classical_name_is_taken_with_a_warning_line(self):
+        # The owner may let the connections fall back by naming a classical key
+        # exchange; jig new takes it, says so once, and exits 0.
+        self.with_host_keys(JIG_KEX="curve25519-sha256")
+        result = self.made()
+        self.assertIn("JIG_KEX: curve25519-sha256 is not a post-quantum hybrid key exchange",
+                      result.stderr.splitlines())
+        self.assertEqual(result.stderr.count("JIG_KEX:"), 1, result.stderr)
+        self.assert_host_entries("curve25519-sha256")
+
+    def blocks(self):
+        """Make a project of each form; return the text of each block by its form."""
+        texts = {}
+        for form, project, words in (("new", "kexa", []), ("existing", "kexb", ["--existing"])):
+            result = self.new(project, *words)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            texts[form] = (project, (self.srv / "blocks" / project / "new.sh")
+                           .read_text(encoding="utf-8"))
+        return texts
+
+    def test_each_block_sets_the_list_on_every_ssh(self):
+        # GIT_SSH_COMMAND, on() and every other ssh line offer the list of KEX, which
+        # the block sets as a fact, one name a line, and to the list of the host.
+        for form, (_, text) in self.blocks().items():
+            with self.subTest(form):
+                self.assertIn('export GIT_SSH_COMMAND="ssh -o BatchMode=yes '
+                              '-o KexAlgorithms=$KEX"\n', text)
+                on = text[text.index("on() {"):]
+                on = on[:on.index("\n}\n")]
+                self.assertIn('ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$1@localhost"', on)
+                # The code of the block without its comments, whole-line or trailing.
+                code = [line.split(" # ", 1)[0] for line in text.splitlines()
+                        if not line.lstrip().startswith("#")]
+                ssh_lines = [line for line in code if re.search(r"\b(ssh|scp) -", line)]
+                self.assertGreater(len(ssh_lines), 6, form)
+                for line in ssh_lines:
+                    self.assertIn("KexAlgorithms", line)
+                facts = [line for line in code if line.startswith("KEX=")]
+                self.assertEqual(facts, ["KEX=mlkem768x25519-sha256",
+                                         "KEX=$KEX,sntrup761x25519-sha512",
+                                         "KEX=$KEX,sntrup761x25519-sha512@openssh.com"])
+                value = run(["bash", "-c", "\n".join(facts) + '\necho "$KEX"'],
+                            env=self.env())
+                self.assertEqual(value.stdout, ssh_support.HYBRID + "\n")
+
+    def test_each_readback_names_the_key_exchange_of_each_destination(self):
+        # The readback has one kex line for each account and for each GitHub alias as
+        # each account that uses it, with the name that ssh -v reports for a
+        # connection with the options of the block, and none for an account where
+        # ssh reports no key exchange. ssh -T to GitHub exits 1 and the readback goes
+        # on.
+        first = "mlkem768x25519-sha256"
+        for form, (project, text) in self.blocks().items():
+            with self.subTest(form):
+                part = text[text.index("kex() {"):text.index('echo "new done"')]
+                prelude = (f"set -eu -o pipefail\nP={project}\nORCH={ORCH}\n"
+                           f"SPEC=specwriter\nIMPL=implementer\nKEX={ssh_support.HYBRID}\n")
+                log = self.tmp / f"ssh-log-{form}"
+                result = run(["bash", "-c", prelude + READBACK_SSH + part + "echo end\n"],
+                             env=self.env(SSH_LOG=str(log), NO_KEX="specwriter"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [
+                    f"kex {ORCH}@localhost: {first}",
+                    "kex specwriter@localhost: none",
+                    f"kex implementer@localhost: {first}",
+                    f"kex github-{project}-dev as {ORCH}: {first}",
+                    f"kex github-{project} as {ORCH}: {first}",
+                    f"kex github-{project}-dev as specwriter: {first}",
+                    f"kex github-{project}-dev as implementer: {first}",
+                    f"kex github-{project} as implementer: {first}",
+                    "end"])
+                calls = log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(calls), 8)
+                for call in calls:
+                    self.assertIn("-v ", call)
+                    self.assertIn(f"-o KexAlgorithms={ssh_support.HYBRID} ", call)
+                comment = text[text.index("# Readback."):text.index('echo "--- readback')]
+                sentence = " ".join(line.lstrip("# ") for line in comment.splitlines())
+                self.assertIn("one line kex for each account and for each GitHub alias",
+                              sentence)
+                self.assertIn("each with a name of the list KEX", sentence)
 
 
 class JigNewTrustTest(TrustStepMixin, JigNewCase):

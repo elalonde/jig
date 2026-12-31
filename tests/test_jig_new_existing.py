@@ -24,7 +24,7 @@ PRODUCT_URL = f"github-{PROJECT}:{GITHUB}/{PROJECT}"
 SSH_USER = "git"
 SCP_URL = f"{SSH_USER}@github.com:{GITHUB}/{PROJECT}.git"
 # Replaces ssh in the cut steps: the command runs in the account's fixture home.
-FAKE_SSH = ('ssh() {\n  [ "$1" = -o ] && shift 2\n  local home="$FAKE/accounts/${1%@*}"\n'
+FAKE_SSH = ('ssh() {\n  while [ "$1" = -o ]; do shift 2; done\n  local home="$FAKE/accounts/${1%@*}"\n'
             '  shift\n  (cd "$home" && HOME="$home" bash -c "$*")\n}\n')
 # Stand in for gh and id in step 1: gh knows the repos listed under $FAKE/gh-repos and
 # is logged in; id names the owner.

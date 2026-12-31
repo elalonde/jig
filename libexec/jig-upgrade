@@ -34,8 +34,10 @@ unit can run during the command, each unit starts and ends with the hooks of one
 The GitHub repository is the origin of the product clone of ~/ws/src/jig-dev: the
 clone ~/ws/src/jig beside it. JIG_UPGRADE_REPO=<owner>/<repo> names another. The
 other places come from the environment too: JIG_ROOT (default /opt/jig), JIG_GITHUB_API (default
-https://api.github.com), JIG_SSH (default ssh -o BatchMode=yes) and JIG_LOCK_DIR
-(default /run/jig/lock).
+https://api.github.com), JIG_SSH (default ssh -o BatchMode=yes -o
+KexAlgorithms=<list>, with the key exchanges of JIG_KEX in the host config, so that
+no connection falls back to a classical key exchange; a JIG_KEX that ssh cannot use
+refuses the pin before any change) and JIG_LOCK_DIR (default /run/jig/lock).
 
 A new version can be installed before any installed version has this command, by
 running this file by its path from a clone:
@@ -65,6 +67,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 INSTALL = ROOT / "tools" / "install.sh"
 sys.path.insert(0, str(ROOT / "lib"))
 
+import jig_ssh  # noqa: E402
 import sibling_clones  # noqa: E402
 
 GITHUB_API = "https://api.github.com"
@@ -358,8 +361,16 @@ def account_command(account, orchestrator, words):
     """The command that runs the account script in an account; local for the orchestrator."""
     if account == orchestrator:
         return [sys.executable, "-I", "-", *words]
-    ssh = shlex.split(os.environ.get("JIG_SSH", "ssh -o BatchMode=yes"))
-    return [*ssh, f"{account}@localhost", shlex.join(["python3", "-I", "-", *words])]
+    return [*ssh_words(), f"{account}@localhost",
+            shlex.join(["python3", "-I", "-", *words])]
+
+
+def ssh_words():
+    """Return the ssh command; a key exchange of host.conf that ssh cannot use refuses."""
+    try:
+        return jig_ssh.ssh_command()
+    except jig_ssh.SshError as error:
+        raise Refusal(str(error)) from None
 
 
 def in_account(account, orchestrator, words):
@@ -384,6 +395,8 @@ def pin(project, version):
     # Every check comes before the install and before any write, so that a refusal
     # leaves every conf file as it was.
     check_locks(project, accounts)
+    if any(account != orchestrator for account in accounts):
+        ssh_words()
     for account in accounts:
         in_account(account, orchestrator, ["check", project, version])
     say(f"conf files of {project}: {', '.join(accounts)}")

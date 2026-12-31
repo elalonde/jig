@@ -21,6 +21,8 @@ import signal
 import subprocess
 import tomllib
 
+import jig_ssh
+
 # Where the host list lives when a caller names no other file. Tests replace it.
 HOSTS_FILE = "/srv/jig/hosts.toml"
 
@@ -102,11 +104,20 @@ def reach(name, path=None, limit=REACH_SECONDS):
     ssh runs in batch mode, so it never stops to ask for a password or a host key, and
     gets limit seconds both to connect and in all, so a host that answers but then
     stalls cannot hold the step either. JIG_SSH, when set, is the ssh command with any
-    words of its own, as everywhere in jig; tests point it at a stand-in.
+    words of its own, as everywhere in jig; tests point it at a stand-in. Without it,
+    ssh offers only the key exchanges of JIG_KEX in the host config (lib/jig_ssh.py),
+    so a host whose ssh server has none of them is not reached; the owner then adds a
+    classical name at the end of JIG_KEX.
     """
     address = host_address(name, path)
-    ssh = shlex.split(os.environ.get("JIG_SSH", "ssh"))
-    command = [*ssh, "-o", "BatchMode=yes", "-o", f"ConnectTimeout={limit}", address, "true"]
+    if "JIG_SSH" in os.environ:
+        ssh = [*shlex.split(os.environ["JIG_SSH"]), "-o", "BatchMode=yes"]
+    else:
+        try:
+            ssh = jig_ssh.ssh_command()
+        except jig_ssh.SshError as error:
+            raise HostError(f"cannot reach host {name}: {error}") from None
+    command = [*ssh, "-o", f"ConnectTimeout={limit}", address, "true"]
     try:
         # A session of its own, so that a timeout stops ssh and anything it started.
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL,

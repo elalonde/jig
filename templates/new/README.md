@@ -50,8 +50,8 @@ its own form at its top.
 jig new reads the facts of the host from `<srv>/host.conf` (`/srv/jig/host.conf`
 unless `JIG_SRV` names another root), so that they never appear in this tree.
 The file holds one `KEY=value` per line; `#` starts a comment line. Each value
-is a plain word or path. When the file or a needed key is missing, jig new
-refuses and prints this list.
+is a plain word or path, and `JIG_KEX` is a list of names split by commas. When
+the file or a needed key is missing, jig new refuses and prints this list.
 
 | Key | Needed | Value | Default |
 | --- | --- | --- | --- |
@@ -62,6 +62,8 @@ refuses and prints this list.
 | `ORCH_ACCOUNT` | no | the orchestrator account | `orchestrator` |
 | `SPEC_ACCOUNT` | no | the spec writer account | `specwriter` |
 | `IMPL_ACCOUNT` | no | the implementer account | `implementer` |
+| `KEY_TYPE` | no | the type of each ssh key that jig makes | `ed25519` |
+| `JIG_KEX` | no | the key exchanges of each ssh connection that jig sets up, split by commas | the post-quantum hybrid key exchanges that `ssh -Q kex` lists |
 
 The owner, the host name and the GitHub owner also go into the new project's
 `terms.txt`, so lint A keeps them out of its product.

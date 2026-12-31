@@ -14,7 +14,9 @@
 # hook. gh asks for a login only when it has none, and logs out at the
 # end. Safe to run twice: each step keeps what is already there.
 # Checked by jig new: the accounts answer by ssh; the deploy keys and
-# the -dev seed repo exist; the policy file exists. Not checked: that
+# the -dev seed repo exist; the policy file exists; ssh on this host
+# knows each key exchange of KEX, which every ssh of the block offers,
+# with no fall back to another. Not checked: that
 # the product repo exists, which step 1 checks; that the -dev name is
 # free on GitHub; that the status line command exists, which jig
 # upgrade installs; that it runs in a new session.
@@ -30,6 +32,7 @@ SPEC_HOME=@SPEC_HOME@
 IMPL_HOME=@IMPL_HOME@
 POLICY=@POLICY@
 LINE=@STATUS_LINE@
+@KEX_LINES@
 URL=https://github.com/$GH
 # Every product clone ends with this origin, the host alias of the
 # account's deploy key, so that each clone fetches with that key.
@@ -38,7 +41,7 @@ d=ws/src/$P-dev
 p=ws/src/$P
 G=(git -c credential.helper=
   -c "credential.helper=!gh auth git-credential")
-export GIT_SSH_COMMAND="ssh -o BatchMode=yes"
+export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o KexAlgorithms=$KEX"
 T=$(mktemp -d)
 LOGIN=
 cleanup() {
@@ -51,7 +54,10 @@ cleanup() {
 trap cleanup EXIT
 die() { echo "new: $*"; exit 1; }
 # shellcheck disable=SC2029  # the command expands in the account
-on() { ssh -o BatchMode=yes "$1@localhost" "$2" </dev/null; }
+on() {
+  ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$1@localhost" "$2" \
+    </dev/null
+}
 
 # The refs of a repo as sorted "ref hash" lines, from git ls-remote on
 # stdin. HEAD is left out because it names no branch of its own, and
@@ -92,7 +98,8 @@ same_refs() { # account old-url
 # change.
 place() { # account
   local o u
-  o=$(ssh -o BatchMode=yes "$1@localhost" bash -s -- "$p" <<'SH'
+  o=$(ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$1@localhost" \
+    bash -s -- "$p" <<'SH'
 cd ~ || exit 1
 if [ ! -e "$1" ] && [ ! -L "$1" ]; then
   echo absent
@@ -226,7 +233,8 @@ product "$IMPL"
 # step prints "trust", the account and the value: trusted, kept or
 # not marked, after a line that names the file when it is not marked.
 for a in "$SPEC" "$IMPL"; do
-  ssh -o BatchMode=yes "$a@localhost" python3 -I - "$a" "\$HOME/$d" \
+  ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$a@localhost" \
+    python3 -I - "$a" "\$HOME/$d" \
     <<'PY' || { echo "new: no ssh to $a"; echo "trust $a: not marked"; }
 @TRUST_STEP@
 PY
@@ -261,7 +269,8 @@ for a in "$ORCH" "$SPEC" "$IMPL"; do
   # Only the statusLine entry is written, so the settings get no hook.
   # A status line of another command is replaced; the file as it was
   # before the first change stays in settings.json.bak-new.
-  ssh -o BatchMode=yes "$a@localhost" python3 -I - "$LINE" <<'PY'
+  ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$a@localhost" \
+    python3 -I - "$LINE" <<'PY'
 import json, os, shutil, sys
 line = sys.argv[1]
 f = os.path.expanduser("~/.claude/settings.json")
@@ -293,7 +302,7 @@ PY
     echo "tmux $a kept"
     continue
   fi
-  ssh -o BatchMode=yes "$a@localhost" \
+  ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$a@localhost" \
     'cat > ~/.tmux.conf.new && mv ~/.tmux.conf.new ~/.tmux.conf' \
     < ~/.tmux.conf
   on "$a" "tmux source-file ~/.tmux.conf 2>/dev/null || true"
@@ -308,10 +317,14 @@ done
 # statusLine, and the command of LINE above; one -dev head per
 # account, the same hash three times; one product line each for the
 # orchestrator and the implementer, with the same head and the origin
-# PURL above; rules=3; tmux equal to want for each account.
+# PURL above; rules=3; tmux equal to want for each account; then one
+# line kex for each account and for each GitHub alias as each account
+# that uses it, each with a name of the list KEX, never "none" or a
+# name outside KEX.
 echo "--- readback new"
 for a in "$ORCH" "$SPEC" "$IMPL"; do
-  c=$(ssh -o BatchMode=yes "$a@localhost" python3 -I - <<'PY'
+  c=$(ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$a@localhost" \
+    python3 -I - <<'PY'
 import json, os
 f = os.path.expanduser("~/.claude/settings.json")
 try:
@@ -335,5 +348,23 @@ for a in "$ORCH" "$SPEC" "$IMPL"; do
   echo "$a tmux $(on "$a" "sha256sum < ~/.tmux.conf | cut -c1-8")"
 done
 echo "want $want"
+# The key exchange of each connection, from the line of ssh -v; ssh -T
+# to GitHub exits 1, as GitHub gives no shell, and still prints it.
+kex() { # destination, then the command of one connection with ssh -v
+  local n
+  n=$("${@:2}" 2>&1 </dev/null | sed -n 's/^.*kex: algorithm: //p' |
+    head -n 1) || true
+  echo "kex $1: ${n:-none}"
+}
+for a in "$ORCH" "$SPEC" "$IMPL"; do
+  kex "$a@localhost" ssh -v -o BatchMode=yes -o KexAlgorithms="$KEX" \
+    "$a@localhost" true
+done
+v="ssh -v -T -o BatchMode=yes -o KexAlgorithms=$KEX"
+kex "github-$P-dev as $ORCH" on "$ORCH" "$v github-$P-dev"
+kex "github-$P as $ORCH" on "$ORCH" "$v github-$P"
+kex "github-$P-dev as $SPEC" on "$SPEC" "$v github-$P-dev"
+kex "github-$P-dev as $IMPL" on "$IMPL" "$v github-$P-dev"
+kex "github-$P as $IMPL" on "$IMPL" "$v github-$P"
 echo "new done"
 # end new

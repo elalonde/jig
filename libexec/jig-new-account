@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """jig new, account part: the directories, the conf file and the deploy keys of one account.
 
-usage: jig-new-account --key-type=<type> <project> <role> <account> <conf text>
-                       [<repo> ...]
+usage: jig-new-account --key-type=<type> --kex=<list> <project> <role> <account>
+                       <conf text> [<repo> ...]
 
 Sent over ssh by jig new and read from stdin, or run in the orchestrator's own
 account. It never changes a file that exists, with one exception: it writes jig's
@@ -14,12 +14,15 @@ and keeps every other key and every other hook there. Each path is reported as
 --key-type is the type of each deploy key it makes: the value of KEY_TYPE in the
 host config, which jig new has checked against what ssh on the host can make. When
 ssh-keygen refuses to make a key, the run stops with the line of ssh-keygen, before
-the key gets an entry in ~/.ssh/config.
+the key gets an entry in ~/.ssh/config. --kex is the list of key exchanges of JIG_KEX,
+split by commas, which jig new has checked; each Host entry that it writes for a
+deploy key offers GitHub those key exchanges and no other.
 """
 
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -65,11 +68,16 @@ KEYGEN_WORDS = {
 }
 
 
+# The list goes into ~/.ssh/config as one word, so it holds names of key exchanges
+# split by commas and nothing that could end the line or add another word.
+KEX_LIST = re.compile(r"[A-Za-z0-9][A-Za-z0-9@._-]*(?:,[A-Za-z0-9][A-Za-z0-9@._-]*)*")
+
+
 class KeygenError(Exception):
     pass
 
 
-def deploy_key(home, account, repo, key_type):
+def deploy_key(home, account, repo, key_type, kex):
     """Make the key this account uses for one repo, and its host alias in ~/.ssh/config."""
     ssh = home / ".ssh"
     directory(ssh, 0o700)
@@ -97,7 +105,7 @@ def deploy_key(home, account, repo, key_type):
         return
     stanza = (f"Host {alias}\n  HostName github.com\n  User git\n"
               f"  IdentityFile ~/.ssh/{key.name}\n  IdentitiesOnly yes\n"
-              "  StrictHostKeyChecking accept-new\n")
+              f"  StrictHostKeyChecking accept-new\n  KexAlgorithms {kex}\n")
     separator = "" if not text else "\n" if text.endswith("\n") else "\n\n"
     descriptor = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
@@ -201,14 +209,20 @@ def usage():
 
 
 def main(argv):
-    if len(argv) < 5 or not argv[0].startswith("--key-type="):
+    if len(argv) < 6 or not argv[0].startswith("--key-type=") \
+            or not argv[1].startswith("--kex="):
         return usage()
     key_type = argv[0][len("--key-type="):]
+    kex = argv[1][len("--kex="):]
     if key_type not in KEYGEN_WORDS:
         print(f"jig new: KEY_TYPE={key_type}: not a key type of jig", file=sys.stderr)
         return 1
-    project, role, account, conf = argv[1:5]
-    repos = argv[5:]
+    if not KEX_LIST.fullmatch(kex):
+        print(f"jig new: --kex={kex!r} is not a list of key exchanges split by commas",
+              file=sys.stderr)
+        return 1
+    project, role, account, conf = argv[2:6]
+    repos = argv[6:]
     home = pathlib.Path(os.path.expanduser("~"))
     print(f"home={home}", flush=True)
     try:
@@ -222,7 +236,7 @@ def main(argv):
         directory(home / ".config" / "jig")
         new_file(home / ".config" / "jig" / f"{project}.conf", conf)
         for repo in repos:
-            deploy_key(home, account, repo, key_type)
+            deploy_key(home, account, repo, key_type, kex)
         unit_hooks(home)
     except (OSError, ValueError, KeygenError) as error:
         print(f"jig new: {error}", file=sys.stderr)

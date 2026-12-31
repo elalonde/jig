@@ -36,7 +36,18 @@ not change the exit code.
 Each deploy key is of the type that KEY_TYPE of <srv>/host.conf names, ed25519
 without it (lib/jig_ssh.py has the table of types). A type that is not in the
 table, that ssh -Q key on this host does not list, or that GitHub documents no
-deploy key for, is refused before any change.
+deploy key for, is refused before any change. JIG_KEX of host.conf lists the key
+exchanges, split by commas, of every ssh connection that jig new and its block
+set up; without it, the post-quantum hybrid key exchanges that ssh -Q kex lists.
+Each Host entry of a deploy key gets the line KexAlgorithms with that list, and
+the block sets it in GIT_SSH_COMMAND, in on() and in each ssh line, and reads
+back the key exchange of each connection with ssh -v: "kex <account>@localhost:
+<name>" and "kex <alias> as <account>: <name>". With no fall back, a connection
+to a server with none of the names fails. A name that ssh -Q kex does not list,
+or a list with no name, is refused before any change; a name that is no hybrid
+key exchange is taken with a warning line on stderr. JIG_SSH, when the
+environment sets it, stays as it is; without it the accounts are reached with
+ssh -o BatchMode=yes -o KexAlgorithms=<list>.
 
 The owner's login, the host name, the GitHub owner and the model policy file
 come from <srv>/host.conf, so they never appear in this tree. A file that exists is never
@@ -116,7 +127,7 @@ DEFAULTS = {
     "IMPL_ACCOUNT": "implementer",
 }
 # The optional keys that lib/jig_ssh.py checks against the ssh of the host.
-SSH_KEYS = ("KEY_TYPE",)
+SSH_KEYS = ("KEY_TYPE", "JIG_KEX")
 
 # Lint A and the hook of the product are jig's own, so a fix reaches every project.
 LINT_FILES = ("tools/comment-lint.sh", "lib/comment_lint.py", "lib/record_ids.py",
@@ -266,20 +277,21 @@ def conf_text(project, host):
     return text
 
 
-def account_command(account, host, words):
+def account_command(account, host, kex, words):
     """The command that runs the account part in an account; local for the orchestrator."""
     if account == host["ORCH_ACCOUNT"]:
         return [sys.executable, "-I", "-", *words]
-    ssh = shlex.split(os.environ.get("JIG_SSH", "ssh -o BatchMode=yes"))
-    return [*ssh, f"{account}@localhost", shlex.join(["python3", "-I", "-", *words])]
+    return [*jig_ssh.ssh_command(kex), f"{account}@localhost",
+            shlex.join(["python3", "-I", "-", *words])]
 
 
-def setup_account(project, role, host, conf, repos, key_type):
+def setup_account(project, role, host, conf, repos, key_type, kex):
     """Run the account part; return the account's home."""
     account = host[f"{role.upper()}_ACCOUNT"]
-    words = [f"--key-type={key_type}", project, role, account, conf, *repos]
+    words = [f"--key-type={key_type}", f"--kex={kex}", project, role, account, conf,
+             *repos]
     with open(ACCOUNT_SCRIPT, "rb") as script:
-        result = subprocess.run(account_command(account, host, words), stdin=script,
+        result = subprocess.run(account_command(account, host, kex, words), stdin=script,
                                 capture_output=True, text=True, check=False)
     if result.returncode != 0:
         detail = result.stderr.strip() or f"exit {result.returncode}"
@@ -293,6 +305,15 @@ def setup_account(project, role, host, conf, repos, key_type):
     if not VALUE.fullmatch(home):
         raise Refusal(f"account {account}: home {home!r} is not a plain path")
     return home
+
+
+def kex_lines(kex):
+    """The lines of the block that set KEX to the list, one name a line.
+
+    The three hybrid names together are longer than a line of a block may be.
+    """
+    first, *rest = kex.split(",")
+    return "\n".join([f"KEX={first}", *(f"KEX=$KEX,{name}" for name in rest)])
 
 
 def prefs_text():
@@ -468,6 +489,7 @@ def new(project, existing=False):
             raise Refusal(f"{srv / part} is not a directory")
     try:
         key_type = jig_ssh.check_key_type(host.get("KEY_TYPE"), deploy=True)
+        kex = jig_ssh.kex_list(host.get("JIG_KEX"))
     except jig_ssh.SshError as error:
         raise Refusal(str(error)) from None
 
@@ -475,10 +497,11 @@ def new(project, existing=False):
     checks_dirs(srv, project)
     conf = conf_text(project, host)
     dev, product = f"{project}-dev", project
+    keys = (key_type, kex)
     homes = {
-        "orch": setup_account(project, "orch", host, conf, [dev, product], key_type),
-        "spec": setup_account(project, "spec", host, conf, [dev], key_type),
-        "impl": setup_account(project, "impl", host, conf, [dev, product], key_type),
+        "orch": setup_account(project, "orch", host, conf, [dev, product], *keys),
+        "spec": setup_account(project, "spec", host, conf, [dev], *keys),
+        "impl": setup_account(project, "impl", host, conf, [dev, product], *keys),
     }
     values = {
         "PROJECT": project, "OWNER": host["OWNER"], "HOST": host["HOST"],
@@ -487,7 +510,7 @@ def new(project, existing=False):
         "IMPL": host["IMPL_ACCOUNT"], "POLICY": host["MODEL_POLICY"],
         "STATUS_LINE": STATUS_LINE,
         "ORCH_HOME": homes["orch"], "SPEC_HOME": homes["spec"],
-        "IMPL_HOME": homes["impl"],
+        "IMPL_HOME": homes["impl"], "KEX_LINES": kex_lines(kex),
         "TRUST_STEP": TRUST_STEP.read_text(encoding="utf-8").rstrip("\n"),
         # Last, so that no other name is filled inside the preferences' text.
         "PREFS": prefs_text(),
@@ -515,7 +538,10 @@ USAGE = """usage: jig new <project> [--existing]
   --existing  the product repo exists on GitHub already, and jig new writes no
               file into it. The option is explicit because this account has no
               deploy key for the product before the block runs, so jig new
-              cannot test the repo itself."""
+              cannot test the repo itself.
+host.conf: KEY_TYPE is the type of each deploy key (default ed25519); JIG_KEX
+the key exchanges of every ssh connection, split by commas (default the
+post-quantum hybrid ones that ssh -Q kex lists), with no fall back."""
 
 
 def main(argv):
