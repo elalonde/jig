@@ -578,6 +578,97 @@ class ValidatePromptTest(ValidateCase):
         self.assert_valid("prompt", text)
 
 
+class ValidateImplementerAccountsTest(ValidateCase):
+    """The rule of the two CLAUDE.md sections for each implementer account of a project.
+
+    The implementer accounts are the ones that IMPL_ACCOUNT names in the project's conf
+    file, and the one account implementer when there is no conf file or no key.
+    """
+
+    SECTION_RULE = "a prompt for the implementer account must name the section "
+
+    def prompt_without_the_sections(self, account):
+        """Return the good prompt for account, with a ROLE section that names neither section."""
+        first, blocks, last = prompt_parts()
+        first = f"# demo  paste into: jig-impl-demo ({account}, ~/ws/src/jig-dev)"
+        blocks["ROLE"] = ["ROLE: implementer. Rules: CLAUDE.md, the section Unit rules.",
+                          "  Spec tag: spec-p0.", *blocks["ROLE"][2:]]
+        return prompt_text(first, blocks, last)
+
+    def set_implementer_accounts(self, accounts):
+        write_conf_file(self.home, "jig", self.profile_clone, IMPL_ACCOUNT=f'"{accounts}"')
+
+    def section_lines(self, account):
+        """Run the check on the prompt for account, and return its lines of the section rule."""
+        result = self.validate("prompt", self.prompt_without_the_sections(account))
+        self.assertNotIn("Traceback", result.stderr)
+        lines = [line for line in result.stderr.splitlines() if self.SECTION_RULE in line]
+        self.assertEqual(result.returncode, 1 if lines else 0, result.stderr)
+        return lines
+
+    def assert_refused_for_both_sections(self, account):
+        lines = self.section_lines(account)
+        self.assertEqual(len(lines), 2, lines)
+        self.assertTrue(lines[0].endswith(
+            "line 7: " + self.SECTION_RULE + "Comment standard of CLAUDE.md in its ROLE "
+            "section"), lines)
+        self.assertTrue(lines[1].endswith(
+            "line 7: " + self.SECTION_RULE + "Commit message standard of CLAUDE.md in its "
+            "ROLE section"), lines)
+
+    def test_a_second_implementer_account_of_the_key_is_held_to_the_sections(self):
+        # With two implementer accounts in the key, the prompt for the second one that
+        # names neither section is refused with one line for each, as for the first.
+        self.set_implementer_accounts("implementer implementer2")
+        self.assert_refused_for_both_sections("implementer2")
+        self.assert_refused_for_both_sections("implementer")
+
+    def test_an_account_of_another_role_is_not_held_to_the_sections(self):
+        # The same prompt for the spec writer, with two implementer accounts in the key,
+        # gets no line of the section rule.
+        self.set_implementer_accounts("implementer implementer2")
+        self.assertEqual(self.section_lines("specwriter"), [])
+
+    def test_each_of_three_implementer_accounts_is_held_to_the_sections(self):
+        # With three accounts in the key, the prompt of each is refused, and an account
+        # that the key does not name gets no line of the section rule.
+        self.set_implementer_accounts("implementer implementer2 implementer3")
+        for account in ("implementer", "implementer2", "implementer3"):
+            with self.subTest(account):
+                self.assert_refused_for_both_sections(account)
+        self.assertEqual(self.section_lines("implementer4"), [])
+
+    def test_the_key_replaces_the_default_account(self):
+        # A key that does not name implementer makes it an account like any other: its
+        # prompt gets no line of the section rule, and the accounts of the key get both.
+        self.set_implementer_accounts("implementer2 implementer3")
+        self.assertEqual(self.section_lines("implementer"), [])
+        self.assert_refused_for_both_sections("implementer3")
+
+    def test_with_no_conf_file_only_the_account_implementer_is_held_to_the_sections(self):
+        # With no conf file of the project, the prompt for implementer is refused with
+        # both lines, and the prompt for implementer2 gets no line of the section rule.
+        (self.home / ".config" / "jig" / "jig.conf").unlink()
+        self.assert_refused_for_both_sections("implementer")
+        self.assertEqual(self.section_lines("implementer2"), [])
+
+    def test_a_conf_file_with_no_key_leaves_the_account_implementer(self):
+        # A conf file without IMPL_ACCOUNT, as projects set up with one account have, holds
+        # only implementer to the rule.
+        self.assert_refused_for_both_sections("implementer")
+        self.assertEqual(self.section_lines("implementer2"), [])
+
+    def test_the_help_says_that_each_implementer_account_is_held_to_the_sections(self):
+        # The help of the command names the key that lists the implementer accounts, and
+        # the default account when there is none.
+        result = run([TOOL, "--help"], env=self.env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = " ".join(result.stdout.split())
+        self.assertIn("each account that IMPL_ACCOUNT names", text)
+        self.assertIn("With no conf file, or no key, the one implementer account is "
+                      "implementer.", text)
+
+
 class ValidateReportTest(ValidateCase):
     def test_validate_report_accepts_the_good_fixture(self):
         self.assert_valid("report", fixture("good-report.md"))

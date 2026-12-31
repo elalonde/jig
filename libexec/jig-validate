@@ -24,10 +24,15 @@ lib/jig_dirs.py): a session of that account gets them from jig start, so its pro
 may name them. The rule for ~/ws/ref comes first, so such a folder under ~/ws/ref is
 still refused while the clean room is on, for the spec writer too.
 
-A prompt whose first line names the implementer account must also name the
+A prompt whose first line names an implementer account must also name the
 sections "Comment standard" and "Commit message standard" of CLAUDE.md in its ROLE
 section: that session writes product code and its commit messages, and those
-sections hold the rules they follow.
+sections hold the rules they follow. A project can have more than one implementer
+account: each account that IMPL_ACCOUNT names, in the conf file of the project of the
+first line, is one, so a prompt for implementer2 is held to this rule when the key
+names that account. The conf file is the one of the account that runs this check, as
+for the folders of the section "Directories". With no conf file, or no key, the one
+implementer account is implementer.
 
 The words "Spec tag:" in the ROLE section stand on one line, because jig start reads
 the approved tag only from such a line; a ROLE section that ends one line with "Spec"
@@ -73,10 +78,13 @@ LAST_LINE = re.compile(r"# end (?P<id>\S+)")
 ROLE_IN_NAME = r"[a-z0-9]+(?:-[a-z0-9]+)*"
 
 # The account in the first line's parentheses decides whether the prompt is for a
-# session that writes product code. Such a prompt names each section of CLAUDE.md in
+# session that writes product code: it does when the account is one of the project's
+# implementer accounts. Such a prompt names each section of CLAUDE.md in
 # IMPLEMENTER_SECTIONS, which hold the rules for its comments and commit messages.
 # The words of a name may wrap onto the next line of the ROLE section, so any run of
-# whitespace may stand between them.
+# whitespace may stand between them. A first line of the wrong form names no project
+# whose conf file could be read, so then only the default account, the word
+# IMPLEMENTER, counts, wherever it stands in the parentheses.
 PARENTHESES = re.compile(r"\((?P<inside>[^)]*)\)")
 IMPLEMENTER = re.compile(r"(?<![A-Za-z0-9_-])implementer(?![A-Za-z0-9_-])")
 IMPLEMENTER_SECTIONS = tuple(
@@ -175,13 +183,37 @@ def section_text(lines, label):
     return start, "\n".join(text)
 
 
+def implementer_accounts_of(project):
+    """Return the implementer accounts of a project, in the order of its IMPL_ACCOUNT.
+
+    The conf file is read as jig start reads it. A conf file that cannot be read, or
+    that has no such key, leaves the one account implementer, the name that the conf
+    template gives, so a project set up before more accounts existed keeps its rule.
+    """
+    import jig_units  # loads jig start's worker part, which only the checks of a prompt need
+
+    try:
+        conf = jig_units.read_conf(project)
+    except jig_units.Refused:
+        return [jig_units.DEFAULT_IMPL_ACCOUNT]
+    return jig_units.implementer_accounts(conf)
+
+
+def is_implementer_prompt(first):
+    """Return whether the prompt's first line names an implementer account of its project."""
+    match = FIRST_LINE.fullmatch(first)
+    if match:
+        return match["account"] in implementer_accounts_of(match["project"])
+    inside = PARENTHESES.search(first)
+    return bool(inside and IMPLEMENTER.search(inside["inside"]))
+
+
 def implementer_section_failures(lines):
-    """Check that a prompt for the implementer account names the sections of its rules.
+    """Check that a prompt for an implementer account names the sections of its rules.
 
     Each section that the ROLE section does not name is one failure line.
     """
-    match = PARENTHESES.search(lines[0]) if lines else None
-    if not match or not IMPLEMENTER.search(match["inside"]):
+    if not lines or not is_implementer_prompt(lines[0]):
         return []
     number, text = section_text(lines, "ROLE")
     # A missing ROLE section is already a failure of its own.
@@ -515,8 +547,13 @@ def failures_of(kind, path):
 
 
 def main(argv):
+    # The help shows the rules of both checks, so that a refused prompt or report can be
+    # understood without the source. The usage lines of the text are left out, because
+    # argparse writes its own.
+    summary, _, *rules = __doc__.split("\n\n")
     parser = argparse.ArgumentParser(prog="jig validate",
-                                     description=__doc__.split("\n", 1)[0])
+                                     description="\n\n".join([summary, *rules]),
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("kind", choices=sorted(CHECKS))
     parser.add_argument("file")
     args = parser.parse_args(argv)
