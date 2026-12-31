@@ -16,8 +16,10 @@ works in this order:
    name the new account yet. A file that exists is kept.
 2. The block <srv>/blocks/<project>/add-<account>.sh, for what needs the owner:
    the deploy keys on GitHub, the two clones, the hook path, the trust mark, the
-   model policy rule, jig's status line and ~/.tmux.conf. The line that runs it is
-   printed. A second run writes the same text, so its hash stays the same.
+   model policy rule, jig's status line and ~/.tmux.conf, and last a copy of the
+   token file of the first implementer account, with the push URL of the product
+   clone pointed at it. The line that runs it is printed. A second run writes the
+   same text, so its hash stays the same.
 3. The check of the clones. When ~/ws/src/<project>-dev or ~/ws/src/<project> of
    the new account is not a clone of the host alias of its deploy key, the block
    has not run yet: the run ends with exit 0, and its last line says to run the
@@ -304,6 +306,8 @@ def add_account(project, account):
         "PROJECT": project, "OWNER": host["OWNER"], "HOST": host["HOST"],
         "GITHUB_OWNER": host["GITHUB_OWNER"], "ACCOUNT": account,
         "ACCOUNT_HOME": account_home, "BRANCH": conf["BRANCH"],
+        # The block copies the token file from this account, where a release runs.
+        "IMPL": conf["IMPL_ACCOUNT"].split()[0],
         "POLICY": host["MODEL_POLICY"], "STATUS_LINE": NEW.STATUS_LINE,
         "KEX_LINES": NEW.kex_lines(kex),
         "TRUST_STEP": NEW.TRUST_STEP.read_text(encoding="utf-8").rstrip("\n"),
@@ -313,7 +317,9 @@ def add_account(project, account):
     say("")
     say(f"The block add-{account} adds the deploy keys of {account} on GitHub, clones")
     say("both repos there, and sets its trust mark, policy rule, jig's status line and")
-    say(f"~/.tmux.conf. Its readback is in {srv / 'out' / project / f'add-{account}.txt'}.")
+    say(f"~/.tmux.conf. It copies the token file of {values['IMPL']} there and points the")
+    say("product clone's pushes at it, and prints no token. Its readback is in")
+    say(f"{srv / 'out' / project / f'add-{account}.txt'}.")
     say(f"# as {host['OWNER']} on {host['HOST']}")
     say(f"jig run {project} add-{account} {digest}")
 

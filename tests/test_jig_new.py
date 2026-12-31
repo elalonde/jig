@@ -1785,7 +1785,7 @@ class JigNewTest(JigNewCase):
         """
         text = (self.srv / "blocks/demo/new.sh").read_text(encoding="utf-8")
         header = text[text.index("set -eu"):text.index('echo "step 1:')]
-        step = text[text.index('echo "step 7:'):text.index("# Readback.")]
+        step = text[text.index('echo "step 7:'):text.index('echo "step 8:')]
         start = text.index('echo "--- readback new"')
         readback = text[start:text.index('  echo "$a head', start)]
         readback = readback[:readback.rindex("for a in")]
@@ -2270,6 +2270,52 @@ git() {{ echo "git $*"; }}
 place() {{ echo absent; }}
 """
 
+# The path at which a block runs push-on-token.sh: the script of jig's newest install.
+INSTALLED_PUSH = "/opt/jig/current/tools/push-on-token.sh"
+# A token of plain test text. A test greps every output of the copy for it.
+FIXTURE_TOKEN = "fixture-token-text-0451"
+# Runs a command of a block in the fixture home of its account. The ssh options are
+# dropped, and stdin goes through to the command, as the copy of the token needs.
+HOME_SSH = ('ssh() {\n  while [ "$1" = -o ]; do shift 2; done\n'
+            '  local home="$FAKE/accounts/${1%@*}"\n'
+            '  shift\n  (cd "$home" && HOME="$home" bash -c "$*")\n}\n')
+
+
+def run_token_step(case, text, step):
+    """Run the token step of a block and the token lines of its readback.
+
+    The step runs in the fixture homes under FAKE, with the push-on-token.sh of this
+    tree in place of the installed one, so no real account, file or clone is touched.
+    The block's own path of the script is checked first, as the test replaces it.
+    """
+    case.assertIn(f"PUSH={INSTALLED_PUSH}\n", text)
+    text = text.replace(f"PUSH={INSTALLED_PUSH}\n",
+                        f"PUSH={ROOT / 'tools' / 'push-on-token.sh'}\n")
+    header = text[text.index("set -eu"):text.index('echo "step 1:')]
+    body = text[text.index(f'echo "step {step}: token"'):text.index("# Readback.")]
+    readback = text[text.index("# Only whether"):text.index("# The key exchange")]
+    # The block of jig new sets the product clone's path in its clone step, which
+    # does not run here.
+    script = header + HOME_SSH + "p=ws/src/$P\n" + body + readback
+    return run(["bash", "-c", script],
+               env=case.env(FAKE=str(case.fake), TMPDIR=str(case.tmp)))
+
+
+def token_fixture(case, first, project, mode=0o600, text=FIXTURE_TOKEN):
+    """Give the first account a token file of the project with the given mode."""
+    path = case.account(first) / ".config/jig" / f"{project}-token"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def assert_no_token_text(case, result):
+    """Neither output of a run holds any of the token's text."""
+    for name, output in (("stdout", result.stdout), ("stderr", result.stderr)):
+        case.assertNotIn(FIXTURE_TOKEN, output, name)
+        case.assertNotIn("fixture-token", output, name)
+
 
 class JigNewImplAccountsTest(JigNewCase):
     """IMPL_ACCOUNT of host.conf as a list: each implementer account gets its part."""
@@ -2385,6 +2431,71 @@ class JigNewImplAccountsTest(JigNewCase):
         for account in self.ACCOUNTS:
             self.assertEqual(self.conf(self.account(account))["IMPL_ACCOUNT"], "ia ib")
         self.assert_steps_of_each_account(self.run_whole_block("p1"), "p1", existing=True)
+
+    def test_block_of_each_form_copies_the_token_to_each_account_after_the_first(self):
+        # With ia and ib, the block of either form, run with stand-ins, looks for the
+        # token file in ia, sends it to ib only, points the pushes of ib's product
+        # clone at ib's copy, and reads back one token line, for ib. The first
+        # account, ia, gets no copy, no push URL and no token line.
+        self.with_accounts("ia ib")
+        for project, form in (("p1", ()), ("p2", ("--existing",))):
+            with self.subTest(form=form):
+                self.assertEqual(self.new(project, *form).returncode, 0)
+                out = self.run_whole_block(project)
+                lines = out.splitlines()
+                token = f"~/.config/jig/{project}-token"
+                for line in ("step 8: token", f"on ia: [ -s {token} ]",
+                             "token ib copied from ia",
+                             f"on ib: {INSTALLED_PUSH} ~/ws/src/{project} {token}",
+                             "token ib: present"):
+                    self.assertIn(line, lines)
+                self.assertIn(f"ib@localhost f={token}\numask 077\n", out)
+                self.assertNotIn("token ia", out)
+                self.assertNotIn(f"on ia: {INSTALLED_PUSH}", out)
+                self.assertNotIn(f"ia@localhost f={token}", out)
+                self.assertLess(lines.index("step 8: token"),
+                                lines.index("--- readback new"))
+                self.assertLess(lines.index("--- readback new"),
+                                lines.index("token ib: present"))
+
+    def product_clone(self, account, project="p1"):
+        """Give the account a product clone whose origin is the alias of its key."""
+        path = self.account(account) / "ws/src" / project
+        for words in (["init", "-q", path],
+                      ["-C", path, "remote", "add", "origin",
+                       f"github-{project}:{GITHUB}/{project}"]):
+            result = run(["git", *words], env=self.env())
+            self.assertEqual(result.returncode, 0, result.stderr)
+        return path
+
+    def test_token_step_of_each_form_copies_text_and_mode_and_never_prints_it(self):
+        # The token step of each block form runs over an ssh that works in the fixture
+        # homes. ia holds a token file, first of mode 600 and then of mode 640, and ib
+        # an old copy. Each run leaves ib with the text and the mode of ia's file, in
+        # place of the old copy, sets the push URL of ib's product clone to the https
+        # URL of the product, and reads back "token ib: present". No output of the
+        # run holds any of the token's text.
+        self.with_accounts("ia ib")
+        for project, form in (("p1", ()), ("p2", ("--existing",))):
+            with self.subTest(form=form):
+                self.assertEqual(self.new(project, *form).returncode, 0)
+                clone = self.product_clone("ib", project)
+                copy = self.account("ib") / ".config/jig" / f"{project}-token"
+                copy.write_text("old-copy\n", encoding="utf-8")
+                text = (self.srv / "blocks" / project / "new.sh").read_text(encoding="utf-8")
+                for mode in (0o600, 0o640):
+                    token_fixture(self, "ia", project, mode)
+                    result = run_token_step(self, text, 8)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(copy.read_text(encoding="utf-8"), FIXTURE_TOKEN)
+                    self.assertEqual(stat.S_IMODE(copy.stat().st_mode), mode)
+                    self.assertFalse(copy.with_name(f"{project}-token.new").exists())
+                    assert_no_token_text(self, result)
+                    self.assertIn("token ib: present", result.stdout.splitlines())
+                pushurl = run(["git", "-C", clone, "config", "--get",
+                               "remote.origin.pushurl"], env=self.env())
+                self.assertEqual(pushurl.stdout.strip(),
+                                 f"https://github.com/{GITHUB}/{project}.git")
 
     def test_without_the_key_the_one_implementer_account_is_implementer(self):
         # A host.conf with no IMPL_ACCOUNT gives the conf files of before: one

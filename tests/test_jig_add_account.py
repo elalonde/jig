@@ -8,11 +8,13 @@ account, at every command or only at the commands that hold a given text.
 import hashlib
 import os
 import shutil
+import stat
 import unittest
 
 from tests.support import ROOT, run
-from tests.test_jig_new import (BLOCK_STUBS, GITHUB, HOST, JIG_STATUS_LINE, ORCH, OWNER,
-                                PLACEHOLDER, JigNewCase)
+from tests.test_jig_new import (BLOCK_STUBS, FIXTURE_TOKEN, GITHUB, HOST, INSTALLED_PUSH,
+                                JIG_STATUS_LINE, ORCH, OWNER, PLACEHOLDER, JigNewCase,
+                                assert_no_token_text, run_token_step, token_fixture)
 from tests.units_support import SSH_DOUBLE
 
 TOOL = ROOT / "libexec" / "jig-add-account"
@@ -111,7 +113,7 @@ class JigAddAccountTest(JigAddAccountCase):
     def test_first_run_makes_the_account_part_and_the_block_and_waits_for_the_clones(self):
         # No clone of ib exists yet. The run makes the account part in ib, with a conf
         # file that holds the orchestrator's keys and no optional key, writes the block
-        # with its six steps, prints the line that runs it, and changes no conf file of
+        # with its seven steps, prints the line that runs it, and changes no conf file of
         # another account. Its last line says to run the block and then run again.
         result = self.add(PROJECT, "ib")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -131,7 +133,7 @@ class JigAddAccountTest(JigAddAccountCase):
         for name, text in self.before.items():
             self.assertEqual(self.conf_path(name).read_text(encoding="utf-8"), text, name)
         text = self.block().read_text(encoding="utf-8")
-        for number in range(1, 7):
+        for number in range(1, 8):
             self.assertIn(f'echo "step {number}:', text)
         digest = hashlib.sha256(self.block().read_bytes()).hexdigest()[:8]
         lines = result.stdout.splitlines()
@@ -198,6 +200,77 @@ class JigAddAccountTest(JigAddAccountCase):
         for line in (f"clone {PROJECT}-dev kept", f"clone {PROJECT} kept", "rule ib kept",
                      "rules=1"):
             self.assertIn(line, second.stdout)
+
+    def test_block_copies_the_token_of_the_first_account_and_sets_the_push_url(self):
+        # With stand-ins, step 7 looks for the token file in ia, the first implementer
+        # account of the project, sends it to ib, points the pushes of ib's product
+        # clone at ib's copy, and reads back the token line of ib. The command that
+        # writes the block reads no token itself.
+        result = self.add(PROJECT, "ib")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("FIRST=ia\n", self.block().read_text(encoding="utf-8"))
+        ran = self.run_block("absent")
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        lines = ran.stdout.splitlines()
+        token = f"~/.config/jig/{PROJECT}-token"
+        for line in ("step 7: token", f"on ia: [ -s {token} ]", "token ib copied from ia",
+                     f"on ib: {INSTALLED_PUSH} ~/ws/src/{PROJECT} {token}",
+                     f"on ib: [ -s {token} ]", "token ib: present"):
+            self.assertIn(line, lines)
+        self.assertIn(f"ib@localhost f={token}\numask 077\n", ran.stdout)
+        self.assertLess(lines.index("tmux ib made"), lines.index("step 7: token"))
+        self.assertLess(lines.index("--- readback add-ib"), lines.index("token ib: present"))
+
+    def test_token_step_gives_the_account_the_text_and_mode_and_never_prints_it(self):
+        # Step 7 runs over an ssh that works in the fixture homes. ia holds a token
+        # file of mode 600 with a fixture text, and ib its product clone. After the
+        # step, ib's file holds the same text with mode 600, the push URL of ib's
+        # product clone is the https URL of the product, and the readback holds
+        # "token ib: present". No output of the step holds any of the token's text.
+        self.assertEqual(self.add(PROJECT, "ib").returncode, 0)
+        self.place_clones()
+        token_fixture(self, "ia", PROJECT)
+        result = run_token_step(self, self.block().read_text(encoding="utf-8"), 7)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        copy = self.account("ib") / ".config/jig" / f"{PROJECT}-token"
+        self.assertEqual(copy.read_text(encoding="utf-8"), FIXTURE_TOKEN)
+        self.assertEqual(stat.S_IMODE(copy.stat().st_mode), 0o600)
+        assert_no_token_text(self, result)
+        self.assertIn("token ib copied from ia", result.stdout.splitlines())
+        self.assertIn("token ib: present", result.stdout.splitlines())
+        pushurl = run(["git", "-C", self.account("ib") / "ws/src" / PROJECT, "config",
+                       "--get", "remote.origin.pushurl"], env=self.env())
+        self.assertEqual(pushurl.stdout.strip(), f"https://github.com/{GITHUB}/{PROJECT}.git")
+
+    def test_token_step_with_no_token_in_the_first_account_copies_nothing(self):
+        # ia has no token file yet. Step 7 gives ib no file, says that it copied
+        # nothing, and the readback holds "token ib: missing".
+        self.assertEqual(self.add(PROJECT, "ib").returncode, 0)
+        self.place_clones()
+        result = run_token_step(self, self.block().read_text(encoding="utf-8"), 7)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.account("ib") / ".config/jig" / f"{PROJECT}-token").exists())
+        lines = result.stdout.splitlines()
+        self.assertIn("token ib kept: no token file in ia", lines)
+        self.assertIn("token ib: missing", lines)
+
+    def test_token_step_that_gets_no_token_keeps_the_copy_that_exists(self):
+        # The send from ia breaks off before any text: its file is gone between the
+        # look and the send. The step stops with a line that names both accounts,
+        # and ib keeps the copy that it had, with no new file left beside it.
+        self.assertEqual(self.add(PROJECT, "ib").returncode, 0)
+        self.place_clones()
+        copy = self.account("ib") / ".config/jig" / f"{PROJECT}-token"
+        copy.write_text("old-copy\n", encoding="utf-8")
+        text = self.block().read_text(encoding="utf-8")
+        # Only the look sees a file; the send finds none.
+        text = text.replace('send="stat -c %a ~/$t && cat ~/$t"', 'send="false"')
+        token_fixture(self, "ia", PROJECT)
+        result = run_token_step(self, text, 7)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("add-ib: the token of ia was not copied to ib", result.stdout)
+        self.assertEqual(copy.read_text(encoding="utf-8"), "old-copy\n")
+        self.assertFalse(copy.with_name(f"{PROJECT}-token.new").exists())
 
     def test_block_stops_at_a_place_that_holds_something_else_before_any_clone(self):
         # A place that holds anything but a clone of its URL stops the clone step with

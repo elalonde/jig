@@ -554,11 +554,13 @@ def summary(existing):
                 "product clone place holds, makes the -dev repo and the keys, pushes",
                 "the -dev seed, clones, keeps or repoints the product clone of the",
                 "orchestrator and of each implementer account, and sets the policy",
-                "rules, jig's status line and ~/.tmux.conf.",
+                "rules, jig's status line and ~/.tmux.conf. It copies the token file",
+                "of the first implementer account to each other one, and prints no token.",
                 "It writes nothing into the product."]
     return ["The block {id} makes the GitHub repos and keys, pushes the seed repos,",
             "clones them in the other accounts, and sets the policy rules, jig's status",
-            "line and ~/.tmux.conf."]
+            "line and ~/.tmux.conf. It copies the token file of the first implementer",
+            "account to each other one, and prints no token."]
 
 
 def new(project, existing=False):

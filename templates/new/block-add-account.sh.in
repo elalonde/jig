@@ -1,27 +1,33 @@
 # add-@ACCOUNT@  as @OWNER@ on @HOST@ — role: owner
 # jig add-account @PROJECT@ @ACCOUNT@: the steps that need the owner, in
-# order 1 to 6, for one more implementer account of the project.
+# order 1 to 7, for one more implementer account of the project.
 # 1 facts and the gh login: the account answers by ssh, both GitHub
 # repos exist, and the key files that jig add-account made are there;
 # 2 the two deploy keys of the account; 3 the two clones, siblings, on
 # the branch of the project, and the hook path of the product clone;
 # 4 the trust mark of the -dev clone; 5 the model policy rule; 6 jig's
-# status line in the account's Claude Code settings, and ~/.tmux.conf.
-# The settings get no hook of another tool. gh asks for a login only
-# when it has none, and logs out at the end. Safe to run twice: each
-# step keeps what is already there. Then run jig add-account again: it
-# adds the account to the conf files of the project.
+# status line in the account's Claude Code settings, and ~/.tmux.conf;
+# 7 a copy of the token file of the first implementer account, and the
+# push URL of the product clone. The settings get no hook of another
+# tool. gh asks for a login only when it has none, and logs out at the
+# end. Safe to run twice: each step keeps what is already there, except
+# that step 7 replaces the copy of the token, so that a run after a
+# renewal brings the new one. Then run jig add-account again: it adds
+# the account to the conf files of the project.
 # Checked by jig add-account: the account answers by ssh; the policy
 # file exists; ssh on this host knows each key exchange of KEX, which
 # every ssh of the block offers, with no fall back to another. Not
-# checked: that the status line command exists, which jig upgrade
-# installs; that it runs in a new session.
+# checked: that the status line command and push-on-token.sh exist,
+# which jig upgrade installs; that the status line runs in a new
+# session.
 set -eu -o pipefail
 
 P=@PROJECT@
 GH=@GITHUB_OWNER@
 A=@ACCOUNT@
 A_HOME=@ACCOUNT_HOME@
+# The first implementer account of the project, which holds the token.
+FIRST=@IMPL@
 B=@BRANCH@
 POLICY=@POLICY@
 LINE=@STATUS_LINE@
@@ -206,15 +212,54 @@ else
   echo "tmux $A made"
 fi
 
-# Readback. Expected: steps 1 to 6 in order; "made" lines on the first
+echo "step 7: token"
+# A build task in any implementer account pushes product commits, and
+# the push and the check ci-green read the token file of that account
+# only. So the account gets a copy of the file of the first account,
+# with the same mode and owned by the account itself, and the push URL
+# of its product clone points at the copy. The token goes from file to
+# file through two ssh connections and is never printed. With no file
+# in the first account nothing is copied, and a copy that exists stays.
+t=.config/jig/$P-token
+PUSH=/opt/jig/current/tools/push-on-token.sh
+# The first account sends the mode of its file on one line, then the
+# token. The account checks the mode, writes the rest to a new file
+# under umask 077 and renames it into place only when it is not empty,
+# so a copy that breaks off leaves the old copy as it was.
+send="stat -c %a ~/$t && cat ~/$t"
+# shellcheck disable=SC2016  # these expand in the account
+take="f=~/$t"'
+umask 077
+read -r m || exit 1
+case $m in ""|*[!0-7]*) exit 1 ;; esac
+cat > "$f.new"
+if [ ! -s "$f.new" ]; then rm -f "$f.new"; exit 1; fi
+chmod "$m" "$f.new" && mv "$f.new" "$f"'
+token() { # first account, account
+  if ! on "$1" "[ -s ~/$t ]"; then
+    echo "token $2 kept: no token file in $1"
+  elif ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$2@localhost" \
+    "$take" < <(ssh -o BatchMode=yes -o KexAlgorithms="$KEX" \
+      "$1@localhost" "$send" </dev/null)
+  then
+    echo "token $2 copied from $1"
+  else
+    die "the token of $1 was not copied to $2"
+  fi
+  on "$2" "$PUSH ~/$p ~/$t"
+}
+token "$FIRST" "$A"
+
+# Readback. Expected: steps 1 to 7 in order; "made" lines on the first
 # run and "kept" lines on a second run: key $A $P-dev, key $A $P, the
 # clone lines of $P-dev and $P, "cloned" or "kept" with the head of
 # each, rule $A, settings and tmux $A; trust $A: trusted or kept; then
 # $A statusLine and the command of LINE above; rules= the number of
 # policy rules of the -dev folder of the project, one more than before
-# the first run; tmux equal to want; then one line kex for the account
-# and for each GitHub alias as the account, each with a name of the
-# list KEX, never "none" or a name outside KEX.
+# the first run; tmux equal to want; token $A: present, or missing
+# when the first account has no token yet; then one line kex for the
+# account and for each GitHub alias as the account, each with a name of
+# the list KEX, never "none" or a name outside KEX.
 echo "--- readback add-$A"
 c=$(ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$A@localhost" \
   python3 -I - <<'PY'
@@ -231,6 +276,12 @@ echo "$A statusLine $c"
 echo "rules=$(grep -cF "/ws/src/$P-dev\"" "$POLICY")"
 echo "$A tmux $(on "$A" "sha256sum < ~/.tmux.conf | cut -c1-8")"
 echo "want $want"
+# Only whether the file holds anything, never what it holds.
+if on "$A" "[ -s ~/$t ]"; then
+  echo "token $A: present"
+else
+  echo "token $A: missing"
+fi
 # The key exchange of each connection, from the line of ssh -v; ssh -T
 # to GitHub exits 1, as GitHub gives no shell, and still prints it.
 kex() { # destination, then the command of one connection with ssh -v
