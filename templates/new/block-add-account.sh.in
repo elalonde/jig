@@ -1,0 +1,248 @@
+# add-@ACCOUNT@  as @OWNER@ on @HOST@ — role: owner
+# jig add-account @PROJECT@ @ACCOUNT@: the steps that need the owner, in
+# order 1 to 6, for one more implementer account of the project.
+# 1 facts and the gh login: the account answers by ssh, both GitHub
+# repos exist, and the key files that jig add-account made are there;
+# 2 the two deploy keys of the account; 3 the two clones, siblings, on
+# the branch of the project, and the hook path of the product clone;
+# 4 the trust mark of the -dev clone; 5 the model policy rule; 6 jig's
+# status line in the account's Claude Code settings, and ~/.tmux.conf.
+# The settings get no hook of another tool. gh asks for a login only
+# when it has none, and logs out at the end. Safe to run twice: each
+# step keeps what is already there. Then run jig add-account again: it
+# adds the account to the conf files of the project.
+# Checked by jig add-account: the account answers by ssh; the policy
+# file exists; ssh on this host knows each key exchange of KEX, which
+# every ssh of the block offers, with no fall back to another. Not
+# checked: that the status line command exists, which jig upgrade
+# installs; that it runs in a new session.
+set -eu -o pipefail
+
+P=@PROJECT@
+GH=@GITHUB_OWNER@
+A=@ACCOUNT@
+A_HOME=@ACCOUNT_HOME@
+B=@BRANCH@
+POLICY=@POLICY@
+LINE=@STATUS_LINE@
+@KEX_LINES@
+d=ws/src/$P-dev
+p=ws/src/$P
+# The origins of the two clones: the host aliases of the deploy keys of
+# the account, so that each clone fetches with its own key.
+DURL=github-$P-dev:$GH/$P-dev
+PURL=github-$P:$GH/$P
+T=$(mktemp -d)
+LOGIN=
+cleanup() {
+  if [ -n "$LOGIN" ]; then
+    gh auth logout --hostname github.com </dev/null >/dev/null 2>&1 ||
+      true
+  fi
+  rm -rf "$T"
+}
+trap cleanup EXIT
+die() { echo "add-$A: $*"; exit 1; }
+# shellcheck disable=SC2029  # the command expands in the account
+on() {
+  ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$1@localhost" "$2" \
+    </dev/null
+}
+
+# What stands at one clone place of the account, as one word: absent;
+# kept, for a clone whose origin is the URL; or other, for anything
+# else, which the block never changes.
+place() { # path url
+  ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$A@localhost" \
+    bash -s -- "$1" "$2" <<'SH'
+cd ~ || exit 1
+if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+  echo absent
+  exit 0
+fi
+top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null || true)
+url=$(git -C "$1" remote get-url origin 2>/dev/null || true)
+if [ -n "$top" ] && [ "$top" = "$(cd "$1" && pwd -P)" ] &&
+  [ "$url" = "$2" ]; then
+  echo kept
+else
+  echo other
+fi
+SH
+}
+
+echo "step 1: user=$(id -un)"
+[ "$(id -un)" = @OWNER@ ] || die "run as @OWNER@"
+[ -f ~/.tmux.conf ] || die "no ~/.tmux.conf to copy"
+on "$A" true || die "no ssh to $A"
+if ! gh auth status --hostname github.com </dev/null >/dev/null 2>&1
+then
+  LOGIN=yes
+  gh auth login --hostname github.com --git-protocol https </dev/tty
+fi
+for r in "$P-dev" "$P"; do
+  gh repo view "$GH/$r" </dev/null >/dev/null 2>&1 ||
+    die "no GitHub repo $GH/$r; nothing changed"
+  f="${r//-/_}_deploy"
+  on "$A" "[ -f ~/.ssh/$f.pub ]" ||
+    die "no key file .ssh/$f.pub in $A; run jig add-account first"
+done
+echo "step 1 ok"
+
+echo "step 2: deploy keys"
+key() { # account repo [--allow-write]
+  local f pub
+  f="${2//-/_}_deploy"
+  pub=$(on "$1" "cat ~/.ssh/$f.pub")
+  if gh repo deploy-key list -R "$GH/$2" --json key -q '.[].key' \
+    </dev/null | grep -qF "$(echo "$pub" | cut -d' ' -f2)"; then
+    echo "key $1 $2 kept"
+    return 0
+  fi
+  printf '%s\n' "$pub" > "$T/key.pub"
+  gh repo deploy-key add "$T/key.pub" -R "$GH/$2" -t "$1 $f" \
+    "${@:3}" </dev/null >/dev/null
+  echo "key $1 $2 made"
+}
+key "$A" "$P-dev" --allow-write
+key "$A" "$P"
+
+echo "step 3: clones"
+# The two clones are siblings: ~/ws/src/$P-dev and ~/ws/src/$P, never
+# one inside the other. Both places are looked at before either clone
+# is made, so a place that holds anything else stops the block before
+# it changes anything.
+rd=$(place "$d" "$DURL")
+rp=$(place "$p" "$PURL")
+[ "$rd" != other ] || die "$d of $A is not a clone of $DURL"
+[ "$rp" != other ] || die "$p of $A is not a clone of $PURL"
+c="git clone -q -b $B"
+if [ "$rd" = absent ]; then
+  on "$A" "$c $DURL ~/$d"
+  rd=cloned
+fi
+if [ "$rp" = absent ]; then
+  on "$A" "$c $PURL ~/$p"
+  rp=cloned
+fi
+echo "clone $P-dev $rd, head $(on "$A" "git -C ~/$d log -1 --format=%h")"
+echo "clone $P $rp, head $(on "$A" "git -C ~/$p log -1 --format=%h")"
+# A product that tracks its hooks directory gets git to read it in this
+# clone too, as in the other product clones. Setting the same value
+# again is harmless, so the step can run twice.
+on "$A" "[ ! -d ~/$p/hooks ] || git -C ~/$p config core.hooksPath hooks"
+
+echo "step 4: trust mark"
+# Claude Code asks whether a folder can be trusted at the first session
+# in it, and the session waits there. The account marks its -dev clone
+# as trusted in its own ~/.claude.json; a later run marks it again when
+# the mark is gone. The step prints "trust", the account and the value:
+# trusted, kept or not marked, after a line that names the file when it
+# is not marked.
+ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$A@localhost" \
+  python3 -I - "$A" "\$HOME/$d" \
+  <<'PY' || { echo "add-$A: no ssh to $A"; echo "trust $A: not marked"; }
+@TRUST_STEP@
+PY
+
+echo "step 5: model policy rule"
+[ -e "$POLICY.add-$A-$P.bak" ] || cp -p "$POLICY" "$POLICY.add-$A-$P.bak"
+cwd="$A_HOME/$d"
+if grep -qF "cwd = \"$cwd\"" "$POLICY"; then
+  echo "rule $A kept"
+else
+  printf '\n[[rule]]\nuser = "%s"\ncwd = "%s"\n' "$A" "$cwd" >> "$POLICY"
+  printf 'role = "implementer"\nexpect = %s\n' \
+    '["Opus", "Fable", "Sonnet"]' >> "$POLICY"
+  echo "rule $A made"
+fi
+if ! python3 -I -c 'import sys, tomllib
+tomllib.load(open(sys.argv[1], "rb"))' "$POLICY"; then
+  cp -p "$POLICY.add-$A-$P.bak" "$POLICY"
+  die "the policy is not valid; restored"
+fi
+
+echo "step 6: status line, ~/.tmux.conf"
+want=$(sha256sum < ~/.tmux.conf | cut -c1-8)
+# Only the statusLine entry is written, so the settings get no hook. A
+# status line of another command is replaced; the file as it was
+# before the first change stays in settings.json.bak-new.
+ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$A@localhost" \
+  python3 -I - "$LINE" <<'PY'
+import json, os, shutil, sys
+line = sys.argv[1]
+f = os.path.expanduser("~/.claude/settings.json")
+try:
+    with open(f, encoding="utf-8") as h:
+        d = json.load(h)
+except FileNotFoundError:
+    d = {}
+old = d.get("statusLine")
+if isinstance(old, dict) and old.get("command") == line:
+    print("settings kept")
+    sys.exit(0)
+if os.path.exists(f) and not os.path.exists(f + ".bak-new"):
+    shutil.copyfile(f, f + ".bak-new")
+    os.chmod(f + ".bak-new", 0o600)
+d["statusLine"] = {"type": "command", "command": line,
+                   "refreshInterval": 60}
+os.makedirs(os.path.dirname(f), exist_ok=True)
+with open(f + ".tmp", "w", encoding="utf-8") as h:
+    json.dump(d, h, indent=2)
+    h.write("\n")
+os.chmod(f + ".tmp", 0o600)
+os.replace(f + ".tmp", f)
+print("settings made")
+PY
+have=$(on "$A" "sha256sum < ~/.tmux.conf | cut -c1-8" 2>/dev/null ||
+  true)
+if [ "$have" = "$want" ]; then
+  echo "tmux $A kept"
+else
+  ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$A@localhost" \
+    'cat > ~/.tmux.conf.new && mv ~/.tmux.conf.new ~/.tmux.conf' \
+    < ~/.tmux.conf
+  on "$A" "tmux source-file ~/.tmux.conf 2>/dev/null || true"
+  echo "tmux $A made"
+fi
+
+# Readback. Expected: steps 1 to 6 in order; "made" lines on the first
+# run and "kept" lines on a second run: key $A $P-dev, key $A $P, the
+# clone lines of $P-dev and $P, "cloned" or "kept" with the head of
+# each, rule $A, settings and tmux $A; trust $A: trusted or kept; then
+# $A statusLine and the command of LINE above; rules= the number of
+# policy rules of the -dev folder of the project, one more than before
+# the first run; tmux equal to want; then one line kex for the account
+# and for each GitHub alias as the account, each with a name of the
+# list KEX, never "none" or a name outside KEX.
+echo "--- readback add-$A"
+c=$(ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$A@localhost" \
+  python3 -I - <<'PY'
+import json, os
+f = os.path.expanduser("~/.claude/settings.json")
+try:
+    with open(f, encoding="utf-8") as h:
+        print(json.load(h)["statusLine"]["command"])
+except (OSError, ValueError, KeyError, TypeError):
+    print("none")
+PY
+)
+echo "$A statusLine $c"
+echo "rules=$(grep -cF "/ws/src/$P-dev\"" "$POLICY")"
+echo "$A tmux $(on "$A" "sha256sum < ~/.tmux.conf | cut -c1-8")"
+echo "want $want"
+# The key exchange of each connection, from the line of ssh -v; ssh -T
+# to GitHub exits 1, as GitHub gives no shell, and still prints it.
+kex() { # destination, then the command of one connection with ssh -v
+  local n
+  n=$("${@:2}" 2>&1 </dev/null | sed -n 's/^.*kex: algorithm: //p' |
+    head -n 1) || true
+  echo "kex $1: ${n:-none}"
+}
+kex "$A@localhost" ssh -v -o BatchMode=yes -o KexAlgorithms="$KEX" \
+  "$A@localhost" true
+v="ssh -v -T -o BatchMode=yes -o KexAlgorithms=$KEX"
+kex "github-$P-dev as $A" on "$A" "$v github-$P-dev"
+kex "github-$P as $A" on "$A" "$v github-$P"
+echo "add-$A done"
+# end add-@ACCOUNT@

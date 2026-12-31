@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Add a project that exists to one more implementer account.
+
+usage: jig add-account <project> <account>
+
+Run as the orchestrator account of the project. Projects share their implementer
+accounts, and a project can start to use one more of them at any time. The command
+reaches the new account by ssh, with the command in JIG_SSH, as jig new does, and
+works in this order:
+
+1. The account part of jig new (jig new-account, role impl) in the new account,
+   for the repos <project>-dev and <project>: the directories, the conf file, the
+   deploy keys and their ssh Host entries, and jig's hooks of the state of a unit.
+   The conf file holds REPO, BRANCH, JIG_VERSION and the four role keys of the
+   orchestrator's conf file as they are now, and no optional key, so it does not
+   name the new account yet. A file that exists is kept.
+2. The block <srv>/blocks/<project>/add-<account>.sh, for what needs the owner:
+   the deploy keys on GitHub, the two clones, the hook path, the trust mark, the
+   model policy rule, jig's status line and ~/.tmux.conf. The line that runs it is
+   printed. A second run writes the same text, so its hash stays the same.
+3. The check of the clones. When ~/ws/src/<project>-dev or ~/ws/src/<project> of
+   the new account is not a clone of the host alias of its deploy key, the block
+   has not run yet: the run ends with exit 0, and its last line says to run the
+   block and then this command again.
+4. The conf files. The account goes to the end of IMPL_ACCOUNT and of REV_ACCOUNT
+   of the project's conf file in each account: first the new account, then each
+   other account that SPEC_ACCOUNT, IMPL_ACCOUNT or REV_ACCOUNT of the orchestrator's
+   file names, and last the orchestrator's own file. Before a file changes, a copy
+   goes to <project>.conf.before-<account> beside it, which a later run never
+   replaces; the new file is written beside the old one and renamed into place,
+   with the old file's mode. A file whose IMPL_ACCOUNT names the account already
+   is kept. Each account gives one line, "conf <account>: added" or "kept", and a
+   failure stops the run with exit 1.
+
+The loop, jig batch, jig start and jig status read the orchestrator's conf file, so
+it changes last, and only once the clones of the new account exist: no tool of the
+orchestrator starts work there before that. A run that stops while it changes the
+conf files leaves the orchestrator's file without the account, so the next run is
+not refused and does the rest. After a complete run the account is in IMPL_ACCOUNT
+of the orchestrator's file, so a next run is refused and changes nothing.
+
+Before any change it refuses, with exit 1 and one line: a project that is not on
+this host (no conf file here or no <srv>/blocks/<project>/), an account name that
+is not a plain word, an account that IMPL_ACCOUNT names already, an account that
+ORCH_ACCOUNT or SPEC_ACCOUNT names (the spec writer never works in an implementer
+account), and an account that ssh cannot reach. A wrong number of words is a usage
+error, exit 2. The command reads no token, starts no loop again and changes no
+batch that runs.
+"""
+
+import getpass
+import hashlib
+import os
+import pathlib
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+
+import jig_load  # noqa: E402
+import jig_ssh  # noqa: E402
+
+# jig new holds the reader of host.conf, the account part and the rendering of a
+# block; this command shares them, so that both make an implementer account the same.
+NEW = jig_load.load_script(ROOT / "libexec" / "jig-new")
+Refusal = NEW.Refusal
+say = NEW.say
+
+TEMPLATE = "block-add-account.sh.in"
+ROLE_KEYS = ("ORCH_ACCOUNT", "SPEC_ACCOUNT", "IMPL_ACCOUNT", "REV_ACCOUNT")
+# The keys that the new account's conf file takes from the orchestrator's.
+CONF_KEYS = ("REPO", "BRANCH", "JIG_VERSION", *ROLE_KEYS)
+
+# The change of the conf file in one account, sent over ssh and read from stdin. It
+# adds the account to IMPL_ACCOUNT and REV_ACCOUNT of the conf file of the project in
+# its home, prints "added" or "kept", and exits 1 with the cause on stderr.
+CONF_STEP = r'''
+import os
+import sys
+import tempfile
+
+KEYS = ("IMPL_ACCOUNT", "REV_ACCOUNT")
+
+
+def main(project, account):
+    path = os.path.expanduser(f"~/.config/jig/{project}.conf")
+    try:
+        with open(path, encoding="utf-8") as stream:
+            text = stream.read()
+        mode = os.stat(path).st_mode & 0o7777
+    except OSError as error:
+        print(f"cannot read {path}: {error.strerror}", file=sys.stderr)
+        return 1
+    lines = text.splitlines(keepends=True)
+    found = {}
+    for index, line in enumerate(lines):
+        key, sep, value = line.strip().partition("=")
+        if sep and key in KEYS:
+            found[key] = (index, value.split())
+    missing = [key for key in KEYS if key not in found]
+    if missing:
+        print(f"{path} has no {missing[0]}", file=sys.stderr)
+        return 1
+    if account in found["IMPL_ACCOUNT"][1]:
+        print("kept")
+        return 0
+    try:
+        # The copy keeps the file as it was before the first run that changed it,
+        # so a later run, after a stop, never replaces it.
+        descriptor = os.open(f"{path}.before-{account}",
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write(text)
+    for key, (index, words) in found.items():
+        if account not in words:
+            lines[index] = f"{key}={' '.join([*words, account])}\n"
+    # A reader sees the old file or the new one, never a part of either.
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{project}.conf.",
+                                             dir=os.path.dirname(path))
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            stream.write("".join(lines))
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    except OSError:
+        os.unlink(temporary)
+        raise
+    print("added")
+    return 0
+
+
+sys.exit(main(*sys.argv[1:3]))
+'''
+
+
+def read_conf(path):
+    """Read a conf file as data, never run: KEY=value lines, with # for a comment."""
+    values = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip()
+    return values
+
+
+def check_request(srv, project, account, home):
+    """Refuse, before any change, a request that this command cannot do; return the
+    orchestrator's conf file as values."""
+    NEW.check_name(project)
+    path = home / ".config" / "jig" / f"{project}.conf"
+    blocks = srv / "blocks" / project
+    for place in (path, blocks):
+        if not place.exists():
+            raise Refusal(f"project {project} is not on this host: no {place}")
+    if not NEW.ACCOUNT.fullmatch(account):
+        raise Refusal(f"{account!r} is not an account name: a plain word of lower-case "
+                      "letters, digits, underscores and hyphens")
+    conf = read_conf(path)
+    for key in ("REPO", "BRANCH", *ROLE_KEYS):
+        if not conf.get(key):
+            raise Refusal(f"{path} sets no {key}")
+    if not NEW.VALUE.fullmatch(conf["BRANCH"]):
+        raise Refusal(f"{path}: BRANCH={conf['BRANCH']!r} is not a plain word")
+    if account in conf["IMPL_ACCOUNT"].split():
+        raise Refusal(f"{account} is an implementer account of {project} already; "
+                      "nothing changed")
+    for key in ("ORCH_ACCOUNT", "SPEC_ACCOUNT"):
+        if account in conf[key].split():
+            raise Refusal(f"{account} is {key} of {project}, and an implementer account "
+                          "is never one of them")
+    if getpass.getuser() not in conf["ORCH_ACCOUNT"].split():
+        raise Refusal(f"run as {conf['ORCH_ACCOUNT']}, not {getpass.getuser()}")
+    return conf
+
+
+def reach(account, kex):
+    """Refuse an account that ssh cannot reach, before any change."""
+    result = subprocess.run([*jig_ssh.ssh_command(kex), f"{account}@localhost", "true"],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            check=False)
+    if result.returncode != 0:
+        raise Refusal(f"no ssh to {account}@localhost: "
+                      f"{result.stderr.strip() or f'exit {result.returncode}'}")
+
+
+def conf_text(project, conf):
+    """The conf file of the new account: the template with the orchestrator's keys."""
+    text = NEW.CONF_TEMPLATE.read_text(encoding="utf-8").replace("<project>", project)
+    for key in CONF_KEYS:
+        if conf.get(key):
+            text = re.sub(rf"^{key}=.*$", lambda _, key=key: f"{key}={conf[key]}", text,
+                          flags=re.MULTILINE)
+        else:
+            text = re.sub(rf"^{key}=.*\n", "", text, flags=re.MULTILINE)
+    return text
+
+
+def write_block(srv, project, account, values):
+    """Write the block; return its path. The same values give the same text."""
+    path = srv / "blocks" / project / f"add-{account}.sh"
+    text = NEW.block_text(TEMPLATE, values)
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            say(f"kept {path}")
+            return path
+    except FileNotFoundError:
+        pass
+    descriptor, temporary = tempfile.mkstemp(prefix=f".add-{account}.", dir=path.parent)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        stream.write(text)
+    os.chmod(temporary, 0o664)
+    os.replace(temporary, path)
+    say(f"made {path}")
+    return path
+
+
+def clones_in_place(project, account, github, kex):
+    """Say whether both clones of the account are there with their origins; print a
+    line for each."""
+    wanted = {f"ws/src/{project}-dev": f"github-{project}-dev:{github}/{project}-dev",
+              f"ws/src/{project}": f"github-{project}:{github}/{project}"}
+    # One line for each place: the place and the origin of the clone at its top, or
+    # the place alone when it holds no clone.
+    script = "; ".join(
+        f"top=$(git -C ~/{place} rev-parse --show-toplevel 2>/dev/null) && "
+        f'[ "$top" = "$(cd ~/{place} && pwd -P)" ] && '
+        f'echo "{place} $(git -C ~/{place} remote get-url origin 2>/dev/null)" || '
+        f'echo "{place}"' for place in wanted)
+    result = subprocess.run([*jig_ssh.ssh_command(kex), f"{account}@localhost", script],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                            check=False)
+    if result.returncode != 0:
+        raise Refusal(f"cannot look at the clones of {account}: "
+                      f"{result.stderr.strip() or f'exit {result.returncode}'}")
+    found = dict((line.split(" ", 1) + [""])[:2] for line in result.stdout.splitlines())
+    ready = True
+    for place, url in wanted.items():
+        origin = found.get(place, "")
+        if origin == url:
+            say(f"clone {account} ~/{place}: in place")
+        else:
+            ready = False
+            say(f"clone {account} ~/{place}: "
+                + (f"origin {origin}, not {url}" if origin else "missing"))
+    return ready
+
+
+def conf_order(account, conf):
+    """The accounts whose conf file changes, in the order of the change: the new account,
+    then each other account of a role, and the orchestrator last."""
+    orch = conf["ORCH_ACCOUNT"].split()[0]
+    order = [account]
+    for key in ("SPEC_ACCOUNT", "IMPL_ACCOUNT", "REV_ACCOUNT"):
+        for name in conf[key].split():
+            if name not in order and name != orch:
+                order.append(name)
+    return [*order, orch]
+
+
+def add_to_conf(project, account, holder, orch, kex):
+    """Add account to the conf file of the project in the account holder."""
+    words = ["python3", "-I", "-", project, account]
+    if holder == orch:
+        command = [sys.executable, "-I", "-", project, account]
+    else:
+        command = [*jig_ssh.ssh_command(kex), f"{holder}@localhost", shlex.join(words)]
+    result = subprocess.run(command, input=CONF_STEP, capture_output=True, text=True,
+                            check=False)
+    word = result.stdout.strip()
+    if result.returncode != 0 or word not in ("added", "kept"):
+        raise Refusal(f"conf {holder}: "
+                      f"{result.stderr.strip() or f'exit {result.returncode}'}")
+    say(f"conf {holder}: {word}")
+
+
+def add_account(project, account):
+    srv = pathlib.Path(os.environ.get("JIG_SRV") or NEW.SRV_ROOT)
+    home = pathlib.Path(os.path.expanduser("~"))
+    conf = check_request(srv, project, account, home)
+    host = NEW.read_host_conf(srv)
+    NEW.check_facts(host)
+    try:
+        key_type = jig_ssh.check_key_type(host.get("KEY_TYPE"), deploy=True)
+        kex = jig_ssh.kex_list(host.get("JIG_KEX"))
+    except jig_ssh.SshError as error:
+        raise Refusal(str(error)) from None
+    reach(account, kex)
+
+    # The account part first, as jig new runs it in an implementer account.
+    account_home = NEW.setup_account(project, "impl", account, host,
+                                     conf_text(project, conf),
+                                     [f"{project}-dev", project], key_type, kex)
+
+    # Then the block for the owner.
+    values = {
+        "PROJECT": project, "OWNER": host["OWNER"], "HOST": host["HOST"],
+        "GITHUB_OWNER": host["GITHUB_OWNER"], "ACCOUNT": account,
+        "ACCOUNT_HOME": account_home, "BRANCH": conf["BRANCH"],
+        "POLICY": host["MODEL_POLICY"], "STATUS_LINE": NEW.STATUS_LINE,
+        "KEX_LINES": NEW.kex_lines(kex),
+        "TRUST_STEP": NEW.TRUST_STEP.read_text(encoding="utf-8").rstrip("\n"),
+    }
+    block = write_block(srv, project, account, values)
+    digest = hashlib.sha256(block.read_bytes()).hexdigest()[:8]
+    say("")
+    say(f"The block add-{account} adds the deploy keys of {account} on GitHub, clones")
+    say("both repos there, and sets its trust mark, policy rule, jig's status line and")
+    say(f"~/.tmux.conf. Its readback is in {srv / 'out' / project / f'add-{account}.txt'}.")
+    say(f"# as {host['OWNER']} on {host['HOST']}")
+    say(f"jig run {project} add-{account} {digest}")
+
+    # The conf files wait for the clones that the block makes, so that no account
+    # names the new one before it can work there.
+    if not clones_in_place(project, account, host["GITHUB_OWNER"], kex):
+        say(f"add-account: run the block add-{account}, then run jig add-account "
+            f"{project} {account} again")
+        return
+
+    # The orchestrator's file changes last, because the loop and the batches read it.
+    orch = conf["ORCH_ACCOUNT"].split()[0]
+    for holder in conf_order(account, conf):
+        add_to_conf(project, account, holder, orch, kex)
+    say(f"add-account: {account} is an implementer account of {project}")
+
+
+USAGE = """usage: jig add-account <project> <account>
+  Add a project that exists to one more implementer account. Run it, run the
+  block add-<account> that it prints, as the owner, and run it again: the
+  second run adds the account to IMPL_ACCOUNT and REV_ACCOUNT of the project's
+  conf file in each account, the orchestrator's last."""
+
+
+def main(argv):
+    if len(argv) != 2:
+        print(USAGE, file=sys.stderr)
+        return 2
+    try:
+        add_account(*argv)
+    except Refusal as refusal:
+        print(f"jig add-account: {refusal}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -95,3 +95,16 @@ each implementer account. The two blocks hold the lists `@IMPL_ACCOUNTS@` and
 `@IMPL_HOMES@`, for the steps of each account. The `state.md` template
 holds the login line of `@IMPL@`, and jig new adds the same line for each other
 implementer account after it.
+
+## The block of jig add-account
+
+`jig add-account <project> <account>` adds a project that exists to one more
+implementer account. Its block, `<srv>/blocks/<project>/add-<account>.sh`, comes
+from `block-add-account.sh.in`, with the names of the blocks of jig new that it
+shares, such as `@PROJECT@` and `@GITHUB_OWNER@`, and these names of its own:
+
+| Name | Value |
+| --- | --- |
+| `@ACCOUNT@` | the implementer account that the project gets |
+| `@ACCOUNT_HOME@` | the home of that account |
+| `@BRANCH@` | `BRANCH` of the orchestrator's conf file of the project |
