@@ -9,12 +9,14 @@ import stat
 import sys
 import unittest
 
+from tests import ssh_support
 from tests.support import ROOT, TempTestCase, load_tool, run
 from tests.units_support import SSH_DOUBLE
 
 sys.path.insert(0, str(ROOT / "lib"))
 
 import record_ids  # noqa: E402
+import jig_ssh  # noqa: E402
 import jig_unit_state  # noqa: E402
 import comment_lint  # noqa: E402
 
@@ -181,6 +183,10 @@ class JigNewCase(TempTestCase):
         self.ssh = self.bin_dir / "ssh-double"
         self.ssh.write_text(SSH_DOUBLE, encoding="utf-8")
         self.ssh.chmod(0o755)
+        # The accounts are reached through JIG_SSH; plain ssh and ssh-keygen on PATH
+        # are doubles too, so the lists of ssh -Q and the keys come from the fixture.
+        self.ssh_fixture = self.tmp / "ssh-fixture"
+        ssh_support.install(self.bin_dir, self.ssh_fixture)
         # Only the policy file is a host fact on disk: no status line file and no
         # tool of another kind exists, and jig new must not need one.
         self.policy = self.tmp / "tools" / "policy.toml"
@@ -208,7 +214,9 @@ class JigNewCase(TempTestCase):
         for top, dirs, files in os.walk(self.tmp):
             for name in dirs + files:
                 path = os.path.join(top, name)
-                if name == "ssh-targets":
+                # The logs of the doubles, and the time of the folder that gets them,
+                # change with each call, outside what jig new makes.
+                if name in ("ssh-targets", "ssh-calls", "ssh-keygen-calls", "ssh-fixture"):
                     continue
                 info = os.lstat(path)
                 content = b""
@@ -1928,6 +1936,106 @@ class JigNewTest(JigNewCase):
     def test_usage_error(self):
         self.assertEqual(self.new().returncode, 2)
         self.assertEqual(self.new("a", "b").returncode, 2)
+
+
+class JigNewKeyTypeTest(JigNewCase):
+    """The type of the deploy keys that jig new makes, from KEY_TYPE of host.conf."""
+
+    def with_host_keys(self, **keys):
+        self.host_conf(ORCH_ACCOUNT=ORCH, OWNER=OWNER, HOST=HOST, GITHUB_OWNER=GITHUB,
+                       MODEL_POLICY=self.policy, **keys)
+
+    def keygen_calls(self):
+        return ssh_support.calls(self.ssh_fixture, "ssh-keygen")
+
+    def assert_refused_with_nothing_made(self, words):
+        before = self.snapshot()
+        result = self.new(PROJECT)
+        self.assert_one_line_failure(result, words)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.keygen_calls(), [])
+
+    def test_without_a_key_type_every_deploy_key_is_ed25519(self):
+        # A host.conf with no KEY_TYPE keeps the one type jig made before the key
+        # existed: each of the five deploy keys is made with the words of ed25519.
+        self.made()
+        calls = self.keygen_calls()
+        self.assertEqual(len(calls), 5, calls)
+        for call in calls:
+            self.assertTrue(call.startswith("-q -N  -t ed25519 -C "), call)
+
+    def test_each_type_that_github_documents_gives_its_words_of_ssh_keygen(self):
+        # Each value of KEY_TYPE that a deploy key may have reaches every account part,
+        # which makes each key with the words of that type and no other.
+        expected = {"ed25519": "-t ed25519", "ecdsa-p256": "-t ecdsa -b 256",
+                    "ecdsa-p384": "-t ecdsa -b 384", "ecdsa-p521": "-t ecdsa -b 521",
+                    "rsa-3072": "-t rsa -b 3072", "rsa-4096": "-t rsa -b 4096"}
+        for number, (value, words) in enumerate(expected.items(), 1):
+            with self.subTest(value):
+                (self.ssh_fixture / "ssh-keygen-calls").unlink(missing_ok=True)
+                self.with_host_keys(KEY_TYPE=value)
+                result = self.new(f"keys{number}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = self.keygen_calls()
+                self.assertEqual(len(calls), 5, calls)
+                for call in calls:
+                    self.assertTrue(call.startswith(f"-q -N  {words} -C "), call)
+
+    def test_a_value_outside_the_table_is_refused_before_any_file(self):
+        # dsa is no type of jig, and GitHub no longer takes DSA keys: the refusal names
+        # the value, and jig new writes no file and makes no key.
+        self.with_host_keys(KEY_TYPE="dsa")
+        self.assert_refused_with_nothing_made("jig new: KEY_TYPE=dsa: not a key type of jig")
+
+    def test_a_type_that_ssh_on_the_host_does_not_list_is_refused(self):
+        # The fixture's ssh lists no P-521 key, so the value of that curve is refused
+        # with the name that ssh -Q key lacks, before any file.
+        ssh_support.set_lists(self.ssh_fixture, keys=[
+            name for name in ssh_support.HOST_KEYS if name != "ecdsa-sha2-nistp521"])
+        self.with_host_keys(KEY_TYPE="ecdsa-p521")
+        self.assert_refused_with_nothing_made(
+            "KEY_TYPE=ecdsa-p521: ssh -Q key on this host does not list ecdsa-sha2-nistp521")
+
+    def test_a_hybrid_type_is_refused_for_a_deploy_key_even_when_ssh_lists_it(self):
+        # ssh on the fixture host can make an ML-DSA hybrid key, but GitHub documents
+        # no such deploy key, so jig new refuses it.
+        ssh_support.set_lists(self.ssh_fixture,
+                              keys=[*ssh_support.HOST_KEYS, "ssh-mldsa44-ed25519"])
+        self.with_host_keys(KEY_TYPE="mldsa44-ed25519")
+        self.assert_refused_with_nothing_made(
+            "KEY_TYPE=mldsa44-ed25519: GitHub documents no deploy key of this type")
+
+    def test_a_refusal_of_ssh_keygen_stops_before_the_host_entry(self):
+        # ssh -Q key lists the type but ssh-keygen refuses its words: the run exits 1
+        # with the line of ssh-keygen, the orchestrator's ~/.ssh/config gets no Host
+        # entry for a key that is not there, and no block is written.
+        (self.ssh_fixture / "keygen-refuses").write_text("rsa", encoding="utf-8")
+        self.with_host_keys(KEY_TYPE="rsa-4096")
+        result = self.new(PROJECT)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("ssh-keygen -t rsa -b 4096: unknown key type rsa", result.stderr)
+        self.assertFalse((self.home / ".ssh" / "config").exists())
+        self.assertFalse((self.srv / "blocks" / PROJECT / "new.sh").exists())
+
+    def test_account_part_has_the_words_of_the_module_for_each_type(self):
+        # jig new sends the account part alone, so it holds its own copy of the words
+        # of ssh-keygen; the copy must give each type the words of lib/jig_ssh.py.
+        namespace = {"__name__": "jig_new_account"}
+        text = (ROOT / "libexec" / "jig-new-account").read_text(encoding="utf-8")
+        exec(compile(text, "jig-new-account", "exec"), namespace)
+        self.assertEqual(namespace["KEYGEN_WORDS"],
+                         {value: words for value, (_, words, _) in jig_ssh.KEY_TYPES.items()})
+
+    def test_account_part_refuses_a_type_outside_its_table(self):
+        # The account part can also be run by hand; a value it has no words for stops
+        # it with the line that names the value, before any directory is made.
+        env = self.env(PATH=f"{self.bin_dir}:{os.environ['PATH']}")
+        result = run([sys.executable, ROOT / "libexec" / "jig-new-account",
+                      "--key-type=dsa", PROJECT, "orch", ORCH, "conf", "demo-dev"], env=env)
+        self.assert_one_line_failure(result, "KEY_TYPE=dsa: not a key type of jig")
+        self.assertFalse((self.home / "ws").exists())
+        self.assertEqual(run([sys.executable, ROOT / "libexec" / "jig-new-account",
+                              PROJECT, "orch", ORCH, "conf"], env=env).returncode, 2)
 
 
 class JigNewTrustTest(TrustStepMixin, JigNewCase):

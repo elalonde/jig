@@ -33,6 +33,11 @@ Each prints "trust <account>: <value>", the value trusted, kept or not marked, i
 every run, and a line that names the file when the mark is not set; that line does
 not change the exit code.
 
+Each deploy key is of the type that KEY_TYPE of <srv>/host.conf names, ed25519
+without it (lib/jig_ssh.py has the table of types). A type that is not in the
+table, that ssh -Q key on this host does not list, or that GitHub documents no
+deploy key for, is refused before any change.
+
 The owner's login, the host name, the GitHub owner and the model policy file
 come from <srv>/host.conf, so they never appear in this tree. A file that exists is never
 changed: a second run changes nothing and exits 0. A project that exists and
@@ -69,6 +74,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "lib"))
 
+import jig_ssh  # noqa: E402
 import jig_trust  # noqa: E402
 import jig_units  # noqa: E402
 
@@ -109,6 +115,8 @@ DEFAULTS = {
     "SPEC_ACCOUNT": "specwriter",
     "IMPL_ACCOUNT": "implementer",
 }
+# The optional keys that lib/jig_ssh.py checks against the ssh of the host.
+SSH_KEYS = ("KEY_TYPE",)
 
 # Lint A and the hook of the product are jig's own, so a fix reaches every project.
 LINT_FILES = ("tools/comment-lint.sh", "lib/comment_lint.py", "lib/record_ids.py",
@@ -149,6 +157,9 @@ def read_host_conf(srv):
         if not values.get(key):
             raise Refusal(f"{path} sets no {key}\n{host_conf_keys()}")
     for key, value in values.items():
+        # The ssh keys have their own check, whose refusal names what ssh lacks.
+        if key in SSH_KEYS:
+            continue
         if not VALUE.fullmatch(value):
             raise Refusal(f"{path}: {key}={value!r} is not a plain word or path")
     return values
@@ -263,10 +274,10 @@ def account_command(account, host, words):
     return [*ssh, f"{account}@localhost", shlex.join(["python3", "-I", "-", *words])]
 
 
-def setup_account(project, role, host, conf, repos):
+def setup_account(project, role, host, conf, repos, key_type):
     """Run the account part; return the account's home."""
     account = host[f"{role.upper()}_ACCOUNT"]
-    words = [project, role, account, conf, *repos]
+    words = [f"--key-type={key_type}", project, role, account, conf, *repos]
     with open(ACCOUNT_SCRIPT, "rb") as script:
         result = subprocess.run(account_command(account, host, words), stdin=script,
                                 capture_output=True, text=True, check=False)
@@ -455,15 +466,19 @@ def new(project, existing=False):
     for part in ("blocks", "in", "out"):
         if not (srv / part).is_dir():
             raise Refusal(f"{srv / part} is not a directory")
+    try:
+        key_type = jig_ssh.check_key_type(host.get("KEY_TYPE"), deploy=True)
+    except jig_ssh.SshError as error:
+        raise Refusal(str(error)) from None
 
     srv_dirs(srv, project)
     checks_dirs(srv, project)
     conf = conf_text(project, host)
     dev, product = f"{project}-dev", project
     homes = {
-        "orch": setup_account(project, "orch", host, conf, [dev, product]),
-        "spec": setup_account(project, "spec", host, conf, [dev]),
-        "impl": setup_account(project, "impl", host, conf, [dev, product]),
+        "orch": setup_account(project, "orch", host, conf, [dev, product], key_type),
+        "spec": setup_account(project, "spec", host, conf, [dev], key_type),
+        "impl": setup_account(project, "impl", host, conf, [dev, product], key_type),
     }
     values = {
         "PROJECT": project, "OWNER": host["OWNER"], "HOST": host["HOST"],
