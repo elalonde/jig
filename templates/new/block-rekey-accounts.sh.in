@@ -1,0 +1,167 @@
+# rekey-accounts  as @OWNER@ on @HOST@ — role: owner
+# jig rekey --accounts: put in use the new key of the type KT that jig
+# rekey made for the orchestrator O below, the key with which it
+# reaches the other role accounts, for all projects at once. 1 add the
+# new key to ~/.ssh/authorized_keys of each account, as that account,
+# keeping each line there; 2 put it in use as ~/.ssh/jig_accounts of
+# O, the old key kept as .old, from an entry Host localhost at the top
+# of its ~/.ssh/config, after a copy of that file; 3 test ssh as O to
+# each account through that entry; 4 only when every test passes,
+# remove from each authorized_keys the lines of every other key file
+# ~/.ssh/*.pub of O, and the old files of jig_accounts. No
+# other key file is removed: another connection can use it. A failed
+# test puts back the old key and the old ~/.ssh/config, keeps every
+# line of authorized_keys, and stops the block with exit 1. Safe to
+# run twice: each step keeps what is done.
+# Checked by jig rekey: each account answers by ssh; the new key is of
+# the type KT and has the fingerprint below; an entry Host
+# localhost there is jig's; ssh on this host knows each key exchange
+# of KEX, which every ssh of the block offers, with no fall back.
+# Not checked: that sshd of the host takes the type; the test shows it.
+set -eu -o pipefail
+
+OWNER=@OWNER@
+O=@ORCH@
+KT=@KEY_TYPE@
+KF=@KEY_PRINT@
+@KEX_LINES@
+# Each account that a role key names in a conf file of O.
+AC=(@ACCOUNTS@)
+T=$(mktemp -d)
+note() { echo "$*" >> "$T/readback"; }
+die() { echo "rekey-accounts: $*"; exit 1; }
+# shellcheck disable=SC2029  # the command expands in the account
+on() {
+  ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$1@localhost" "$2" \
+    </dev/null
+}
+# One step of the step file, written below, in an account and as it.
+# shellcheck disable=SC2029  # the words are quoted for the account
+step() { # account, then the words of the step
+  local a=$1
+  shift
+  ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$a@localhost" \
+    python3 -I - "$(printf '%q ' "$@")" < "$T/step.py"
+}
+kex() { # destination, then the command of one connection with ssh -v
+  local n
+  n=$("${@:2}" 2>&1 </dev/null | sed -n 's/^.*kex: algorithm: //p' |
+    head -n 1) || true
+  echo "kex $1: ${n:-none}"
+}
+
+# Readback. Expected: one line "key" for each account of AC, in its
+# order, with the type and the fingerprint above, then "replaced",
+# "kept" when an earlier run did it all, or "failed:" and the cause;
+# one line "file" for each other key file of the orchestrator whose
+# line left authorized_keys, which stays on disk; then one line kex
+# for the orchestrator and for each account from here, and for each
+# account as the orchestrator, each with a name of the list KEX.
+readback() {
+  local a v=(ssh -v -o BatchMode=yes -o "KexAlgorithms=$KEX")
+  echo "--- readback rekey-accounts"
+  cat "$T/readback" 2>/dev/null || true
+  kex "$O@localhost" "${v[@]}" "$O@localhost" true
+  for a in "${AC[@]}"; do
+    kex "$a@localhost" "${v[@]}" "$a@localhost" true
+    kex "$a@localhost as $O" on "$O" "${v[*]} $a@localhost true"
+  done
+}
+cleanup() {
+  readback || true
+  rm -rf "$T"
+}
+trap cleanup EXIT
+
+echo "step 0: user=$(id -un)"
+[ "$(id -un)" = "$OWNER" ] || die "run as $OWNER"
+on "$O" true || die "no ssh to $O"
+for a in "${AC[@]}"; do
+  on "$a" true || die "no ssh to $a"
+done
+cat > "$T/step.py" <<'PY'
+@STEP@
+PY
+s=$(step "$O" state jig_accounts "$KF") || die "no key file to use"
+read -r word _ <<<"$s"
+if [ "$word" = ready ]; then
+  new=$(step "$O" pub jig_accounts .new)
+else
+  new=$(step "$O" pub jig_accounts "")
+fi
+changed=no
+[ "$word" = kept ] || changed=yes
+echo "step 0 ok: $word"
+
+echo "step 1: the new key in authorized_keys"
+for a in "${AC[@]}"; do
+  # shellcheck disable=SC2086  # the type and the key, two words
+  w=$(step "$a" authorize $new "$O jig_accounts")
+  echo "authorized_keys $a: $w"
+  [ "$w" = kept ] || changed=yes
+done
+
+echo "step 2: the new key in use"
+if [ "$word" != kept ]; then
+  step "$O" point-accounts "$KEX"
+fi
+
+echo "step 3: test"
+bad=
+for a in "${AC[@]}"; do
+  if on "$O" "ssh -o BatchMode=yes -o KexAlgorithms=$KEX \
+$a@localhost true"; then
+    echo "test $a: passed"
+  else
+    echo "test $a: failed"
+    bad="$bad $a"
+  fi
+done
+if [ -n "$bad" ]; then
+  # A key that was in use before this run stays in use: there is no
+  # older one to go back to.
+  left="the old key is in use"
+  if [ "$word" != kept ]; then
+    step "$O" back-accounts "$KF"
+  else
+    left="the key in use was in use before"
+  fi
+  for a in "${AC[@]}"; do
+    if [[ " $bad " == *" $a "* ]]; then
+      note "key $a: $KT $KF failed: ssh as $O to $a@localhost"
+    else
+      note "key $a: $KT $KF failed: another account failed its test"
+    fi
+  done
+  die "the test failed for$bad; $left"
+fi
+
+echo "step 4: the old keys off"
+step "$O" others "$(echo "$new" | cut -d' ' -f2)" > "$T/others"
+cut -d' ' -f2 "$T/others" > "$T/keys"
+: > "$T/removed"
+if [ -s "$T/keys" ]; then
+  for a in "${AC[@]}"; do
+    # shellcheck disable=SC2046  # one word for each key
+    step "$a" unauthorize $(cat "$T/keys") | tee -a "$T/removed" |
+      sed "s/^removed .*/authorized_keys $a: a line removed/"
+  done
+fi
+[ ! -s "$T/removed" ] || changed=yes
+step "$O" drop-accounts
+for a in "${AC[@]}"; do
+  if [ "$changed" = yes ]; then
+    note "key $a: $KT $KF replaced"
+  else
+    note "key $a: $KT $KF kept"
+  fi
+done
+while read -r f k; do
+  # The old key of jig_accounts is removed with its files above.
+  if [ "${f##*/}" != jig_accounts.old.pub ] &&
+    grep -qxF "removed $k" "$T/removed"; then
+    note "file $f: kept, its line off authorized_keys"
+  fi
+done < "$T/others"
+echo "rekey-accounts done"
+# end rekey-accounts

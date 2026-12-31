@@ -253,10 +253,11 @@ class RekeyCase(JigNewCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
-    def run_block(self, path, stop=None):
-        """Run a block as the owner with the doubles; stop names the point to stop at."""
+    def run_block(self, path, stop=None, add_stops=True):
+        """Run a block as the owner with the doubles; stop names the point to stop at,
+        in the stops that with_stops adds, or that the block holds already."""
         text = path.read_text(encoding="utf-8")
-        if stop is not None:
+        if stop is not None and add_stops:
             text = self.with_stops(text)
         env = self.env(PATH=f"{self.block_bin}:{self.bin_dir}:{os.environ['PATH']}",
                        FAKE=str(self.fake), TMPDIR=str(self.tmp), STOP=stop or "")
@@ -298,6 +299,30 @@ class RekeyCase(JigNewCase):
 
     def readback(self, result):
         return result.stdout.split("--- readback ", 1)[1].splitlines()[1:]
+
+    def assert_refused(self, cause, *args):
+        """The run is refused with one line that holds cause, and no file changes."""
+        before = self.snapshot()
+        result = self.rekey(*(args or (PROJECT,)))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(cause, result.stderr)
+        self.assertEqual(len(result.stderr.strip().splitlines()), 1, result.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def assert_block_form(self, path, block_id):
+        """The block has the first and last lines of a block, lines short enough to
+        read, no mark left of its template, and passes bash -n and shellcheck."""
+        text = path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        self.assertEqual(lines[0], f"# {block_id}  as {OWNER} on {HOST} — role: owner")
+        self.assertEqual(lines[-1], f"# end {block_id}")
+        self.assertTrue(all(len(line) < 75 for line in lines))
+        self.assertIsNone(PLACEHOLDER.search(text), PLACEHOLDER.search(text))
+        self.assertIn("# Readback. Expected:", text)
+        self.assertEqual(run(["bash", "-n", path]).returncode, 0)
+        if shutil.which("shellcheck"):
+            checked = run(["shellcheck", "-s", "bash", path])
+            self.assertEqual(checked.returncode, 0, checked.stdout)
 
     @staticmethod
     def facts(block, name):
@@ -347,15 +372,6 @@ class RekeyCommandTest(RekeyCase):
         self.assertEqual(first.stdout.splitlines()[-1], second.stdout.splitlines()[-1])
         self.assertIn("kept", second.stdout)
 
-    def assert_refused(self, cause, *args):
-        """The run is refused with one line that holds cause, and no file changes."""
-        before = self.snapshot()
-        result = self.rekey(*(args or (PROJECT,)))
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn(cause, result.stderr)
-        self.assertEqual(len(result.stderr.strip().splitlines()), 1, result.stderr)
-        self.assertEqual(self.snapshot(), before)
-
     def test_a_host_entry_that_names_another_file_is_refused_with_no_file_written(self):
         path = self.account(IMPL) / ".ssh/config"
         path.write_text(path.read_text(encoding="utf-8").replace(
@@ -387,6 +403,15 @@ class RekeyCommandTest(RekeyCase):
                        MODEL_POLICY=self.policy, KEY_TYPE="mldsa44-ed25519")
         self.assert_refused("KEY_TYPE=mldsa44-ed25519: GitHub documents no deploy key")
 
+    def test_wrong_words_are_a_usage_error_that_names_both_forms(self):
+        for words in ((), (PROJECT, "more"), ("--all",), ("--accounts", PROJECT)):
+            with self.subTest(words=words):
+                result = self.rekey(*words)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("usage: jig rekey <project>\n       jig rekey --accounts\n",
+                              result.stderr)
+                self.assertIn("changes no key in use and nothing\n  on GitHub",
+                              result.stderr)
 
 
 class RekeyBlockTest(RekeyCase):
@@ -399,17 +424,7 @@ class RekeyBlockTest(RekeyCase):
         self.new = {key: self.pub(*key, ".new") for key in KEYS}
 
     def test_block_has_the_first_and_last_line_form_short_lines_and_no_placeholder(self):
-        text = self.block.read_text(encoding="utf-8")
-        lines = text.splitlines()
-        self.assertEqual(lines[0], f"# rekey  as {OWNER} on {HOST} — role: owner")
-        self.assertEqual(lines[-1], "# end rekey")
-        self.assertTrue(all(len(line) < 75 for line in lines))
-        self.assertIsNone(PLACEHOLDER.search(text), PLACEHOLDER.search(text))
-        self.assertIn("# Readback. Expected:", text)
-        self.assertEqual(run(["bash", "-n", self.block]).returncode, 0)
-        if shutil.which("shellcheck"):
-            checked = run(["shellcheck", "-s", "bash", self.block])
-            self.assertEqual(checked.returncode, 0, checked.stdout)
+        self.assert_block_form(self.block, "rekey")
 
     def assert_replaced(self, account, repo):
         """The new key is in use, its Host entry has the key exchanges, and GitHub holds
@@ -557,3 +572,186 @@ class RekeyStepTest(RekeyCase):
         self.assertIsNone(self.pub(IMPL, "p1", ".new"))
         self.assertEqual(self.step(IMPL, "state", name, want).stdout.split()[0], "moved")
         self.assertEqual(stat.S_IMODE((ssh / "config").stat().st_mode), 0o600)
+
+
+OTHER_IMPL = "ib"
+ROLE_ACCOUNTS = (SPEC, IMPL, OTHER_IMPL)
+# A key of the owner in each account, which is no key of the orchestrator and stays.
+OWNER_LINE = f"ssh-ed25519 AAAA256xownerkey {OWNER}@{HOST}\n"
+
+
+class RekeyAccountsCase(RekeyCase):
+    """Two projects: p1 with the implementer ia, p2 with ib. The orchestrator reaches
+    each role account with its default key ~/.ssh/id_ed25519 and no entry Host
+    localhost; each account also lets the owner in."""
+
+    def setUp(self):
+        super().setUp()
+        self.account(OTHER_IMPL).mkdir()
+        (self.home / ".config/jig/p2.conf").write_text(
+            f"REPO=~/ws/src/p2-dev\nBRANCH=0.1\nORCH_ACCOUNT={ORCH}\nSPEC_ACCOUNT={SPEC}\n"
+            f"IMPL_ACCOUNT={OTHER_IMPL}\nREV_ACCOUNT={SPEC} {OTHER_IMPL}\n",
+            encoding="utf-8")
+        self.default = f"ssh-ed25519 AAAA256xorchdefault {ORCH}@{HOST}\n"
+        (self.home / ".ssh/id_ed25519").write_text("fake private key\n", encoding="utf-8")
+        (self.home / ".ssh/id_ed25519.pub").write_text(self.default, encoding="utf-8")
+        for account in ROLE_ACCOUNTS:
+            ssh = self.account(account) / ".ssh"
+            ssh.mkdir(mode=0o700, exist_ok=True)
+            (ssh / "authorized_keys").write_text(OWNER_LINE + self.default,
+                                                 encoding="utf-8")
+        self.block = self.srv / "blocks" / "jig.host" / "rekey-accounts.sh"
+
+    def authorized(self, account):
+        return (self.account(account) / ".ssh/authorized_keys").read_text("utf-8")
+
+    def accounts_key(self, tag=""):
+        path = self.home / ".ssh" / f"jig_accounts{tag}.pub"
+        return path.read_text(encoding="utf-8") if path.exists() else None
+
+
+class RekeyAccountsCommandTest(RekeyAccountsCase):
+
+    def test_one_key_for_all_projects_and_a_block_that_names_each_account_once(self):
+        # Two conf files name the spec writer twice; the block names each account
+        # once, and the command makes one key, writes nothing in any account, and
+        # makes the folders of jig.host as those of a project.
+        before = {account: self.authorized(account) for account in ROLE_ACCOUNTS}
+        config = self.config(ORCH)
+        result = self.rekeyed("--accounts")
+        new = self.accounts_key(".new")
+        self.assertTrue(new.startswith("ecdsa-sha2-nistp384 "), new)
+        self.assertTrue(new.rstrip().endswith(f" {ORCH} jig_accounts"), new)
+        calls = [call for call in ssh_support.calls(self.ssh_fixture, "ssh-keygen")
+                 if not call.startswith("-l ")]
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIsNone(self.accounts_key())
+        self.assertEqual(self.config(ORCH), config)
+        self.assertEqual({account: self.authorized(account) for account in ROLE_ACCOUNTS},
+                         before)
+        text = self.block.read_text(encoding="utf-8")
+        self.assertEqual(self.facts(text, "AC"), list(ROLE_ACCOUNTS))
+        self.assertIn(f"KF={fingerprint(new)}\n", text)
+        for part in ("blocks", "out"):
+            folder = self.srv / part / "jig.host"
+            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o2775)
+        digest = hashlib.sha256(text.encode()).hexdigest()[:8]
+        self.assertIn(f"jig run jig.host rekey-accounts {digest}\n", result.stdout)
+        self.assertIn(str(self.srv / "out/jig.host/rekey-accounts.txt"), result.stdout)
+        again = self.rekeyed("--accounts")
+        self.assertEqual(self.accounts_key(".new"), new)
+        self.assertEqual(again.stdout.splitlines()[-1], result.stdout.splitlines()[-1])
+        self.assert_block_form(self.block, "rekey-accounts")
+
+    def test_an_entry_host_localhost_that_jig_did_not_write_is_refused(self):
+        path = self.home / ".ssh/config"
+        path.write_text("Host localhost\n  User someone\n\n" + self.config(ORCH),
+                        encoding="utf-8")
+        self.assert_refused("~/.ssh/config has an entry Host localhost with no line",
+                            "--accounts")
+
+    def test_a_hybrid_type_that_deploy_keys_refuse_is_taken_for_this_key(self):
+        ssh_support.set_lists(self.ssh_fixture,
+                              keys=(*ssh_support.HOST_KEYS, "ssh-mldsa44-ed25519"))
+        self.host_conf(ORCH_ACCOUNT=ORCH, OWNER=OWNER, HOST=HOST, GITHUB_OWNER=GITHUB,
+                       MODEL_POLICY=self.policy, KEY_TYPE="mldsa44-ed25519")
+        self.rekeyed("--accounts")
+        calls = ssh_support.calls(self.ssh_fixture, "ssh-keygen")
+        self.assertTrue(any("-t mldsa44-ed25519 -C" in call for call in calls), calls)
+
+    def test_an_account_that_ssh_cannot_reach_is_refused_with_nothing_written(self):
+        (self.fake / "ssh-fails").touch()
+        self.assert_refused(f"no ssh to {SPEC}@localhost", "--accounts")
+
+
+class RekeyAccountsBlockTest(RekeyAccountsCase):
+
+    def setUp(self):
+        super().setUp()
+        self.rekeyed("--accounts")
+        self.new = self.accounts_key(".new")
+        self.new_line = " ".join(self.new.split()[:2])
+
+    def assert_replaced(self):
+        """The new key is in use from the entry Host localhost at the top, and each
+        account lets it in once; the default key is out of authorized_keys but still on
+        disk, and the owner's key stays."""
+        self.assertEqual(self.accounts_key(), self.new)
+        for tag in (".new", ".old"):
+            self.assertIsNone(self.accounts_key(tag), tag)
+        self.assertTrue(self.config(ORCH).startswith(
+            "# jig: the key to the role accounts\nHost localhost\n"
+            "  IdentityFile ~/.ssh/jig_accounts\n  IdentitiesOnly yes\n"
+            f"  KexAlgorithms {ssh_support.HYBRID}\n\nHost github-p1-dev\n"),
+            self.config(ORCH))
+        for account in ROLE_ACCOUNTS:
+            text = self.authorized(account)
+            self.assertEqual(text.count(self.new_line), 1, account)
+            self.assertNotIn(self.default.split()[1], text)
+            self.assertIn(OWNER_LINE, text)
+        self.assertEqual((self.home / ".ssh/id_ed25519.pub").read_text("utf-8"),
+                         self.default)
+        self.assertTrue((self.home / ".ssh/id_ed25519").exists())
+        self.assertFalse((self.home / ".ssh/config.before-rekey-accounts").exists())
+
+    def test_block_adds_the_key_once_and_after_every_test_removes_the_old_lines(self):
+        result = self.run_block(self.block)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_replaced()
+        readback = self.readback(result)
+        self.assertEqual(readback[:4], [
+            *(f"key {account}: {NEW_TYPE} {fingerprint(self.new)} replaced"
+              for account in ROLE_ACCOUNTS),
+            "file ~/.ssh/id_ed25519.pub: kept, its line off authorized_keys"])
+        self.assertIn(f"kex {OTHER_IMPL}@localhost as {ORCH}: mlkem768x25519-sha256",
+                      readback)
+        self.assertNotIn("AAAA", result.stdout + result.stderr)
+
+        second = self.run_block(self.block)
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertEqual(self.readback(second)[:3], [
+            f"key {account}: {NEW_TYPE} {fingerprint(self.new)} kept"
+            for account in ROLE_ACCOUNTS])
+        self.assert_replaced()
+
+    def test_a_failed_test_puts_back_the_old_config_and_keeps_every_line(self):
+        # The orchestrator cannot reach ib with the new key: its ~/.ssh/config is as
+        # before, the new key waits in .new again, and each account keeps its default
+        # line next to the new one. A next run, with ib in reach, ends the work.
+        config = self.config(ORCH)
+        (self.fake / f"ssh-fails-{OTHER_IMPL}").touch()
+        result = self.run_block(self.block)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.config(ORCH), config)
+        self.assertIsNone(self.accounts_key())
+        self.assertEqual(self.accounts_key(".new"), self.new)
+        for account in ROLE_ACCOUNTS:
+            self.assertEqual(self.authorized(account),
+                             OWNER_LINE + self.default + self.new_line + f" {ORCH} "
+                             "jig_accounts\n")
+        readback = self.readback(result)
+        self.assertEqual(readback[2], f"key {OTHER_IMPL}: {NEW_TYPE} "
+                         f"{fingerprint(self.new)} failed: ssh as {ORCH} to "
+                         f"{OTHER_IMPL}@localhost")
+        self.assertTrue(readback[0].endswith("failed: another account failed its test"))
+
+        (self.fake / f"ssh-fails-{OTHER_IMPL}").unlink()
+        again = self.run_block(self.block)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assert_replaced()
+
+    def test_block_stopped_after_each_step_goes_on_when_run_again(self):
+        text = self.block.read_text(encoding="utf-8")
+        for number in (1, 2, 3, 4):
+            mark = (f'echo "step {number + 1}:' if number < 4
+                    else 'echo "rekey-accounts done"')
+            self.assertIn(mark, text)
+            text = text.replace(mark, f'[ "$STOP" != {number} ] || exit 9\n' + mark)
+        stopping = self.tmp / "stopping.sh"
+        stopping.write_text(text, encoding="utf-8")
+        for number in (1, 2, 3, 4):
+            result = self.run_block(stopping, stop=f"{number}", add_stops=False)
+            self.assertEqual(result.returncode, 9, (number, result.stdout + result.stderr))
+        result = self.run_block(self.block)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_replaced()

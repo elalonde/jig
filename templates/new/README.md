@@ -108,3 +108,22 @@ shares, such as `@PROJECT@` and `@GITHUB_OWNER@`, and these names of its own:
 | `@ACCOUNT@` | the implementer account that the project gets |
 | `@ACCOUNT_HOME@` | the home of that account |
 | `@BRANCH@` | `BRANCH` of the orchestrator's conf file of the project |
+
+## The blocks of jig rekey
+
+`jig rekey <project>` makes a new key beside each deploy key of the project in
+each account, and writes the block `<srv>/blocks/<project>/rekey.sh` from
+`block-rekey.sh.in`. `jig rekey --accounts` makes a new key to the role
+accounts for the orchestrator, and writes `<srv>/blocks/jig.host/rekey-accounts.sh`
+from `block-rekey-accounts.sh.in`. Both blocks put the new keys in use and
+remove an old key only after a test of the new one passes. They share
+`@OWNER@`, `@HOST@` and `@KEX_LINES@` with the blocks of jig new, and have
+these names of their own:
+
+| Name | Value |
+| --- | --- |
+| `@KEY_TYPE@` | the value of `KEY_TYPE` of host.conf, which each new key has |
+| `@STEP@` | `lib/jig_rekey_step.py`, which the block sends to each account by ssh |
+| `@KEY_ACCOUNTS@`, `@KEY_REPOS@`, `@KEY_PRINTS@` | for `rekey.sh`: the account, the repository and the fingerprint of each new deploy key, in the same order |
+| `@PROJECT@`, `@GITHUB_OWNER@` | for `rekey.sh`: as in the blocks of jig new |
+| `@ORCH@`, `@KEY_PRINT@`, `@ACCOUNTS@` | for `rekey-accounts.sh`: the orchestrator, the fingerprint of its new key, and each other role account of its conf files |

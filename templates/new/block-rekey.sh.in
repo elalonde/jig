@@ -1,10 +1,11 @@
 # rekey  as @OWNER@ on @HOST@ — role: owner
-# jig rekey @PROJECT@: put in use each new deploy key of type @KEY_TYPE@
-# that jig rekey made beside the old one, one key at a time, in the
-# order of the facts below. For each key: 1 add the new key on GitHub,
-# with the access of the old key there; 2 put it in use under the old
-# name, the old key kept as .old, and write its Host entry with the
-# key exchanges of KEX; 3 test it with git ls-remote as the account;
+# jig rekey of the project P below: put in use each new deploy key of
+# the type KT that jig rekey made beside the old one, one key at a
+# time, in the order of the facts below. For each key: 1 add the new
+# key on GitHub, with the access of the old key there; 2 put it in use
+# under the old name, the old key kept as .old, and write its Host
+# entry with the key exchanges of KEX; 3 test it with git ls-remote as
+# the account;
 # 4 only after a pass, remove the old key from GitHub and the .old
 # files. A failed test puts the old key back in use and its Host entry
 # back as ~/.ssh/config.before-rekey holds it, leaves the old key on
@@ -13,12 +14,13 @@
 # it again. Safe to run twice: each step keeps what is done, and a key
 # whose file has the fingerprint below, with no .old file, is kept.
 # Checked by jig rekey: each account answers by ssh; each key file has
-# its Host entry; each new key is of type @KEY_TYPE@ and has the
+# its Host entry; each new key is of the type KT and has the
 # fingerprint below; ssh on this host knows each key exchange of KEX,
 # which every ssh of the block offers, with no fall back to another.
 # Not checked: that GitHub takes the type, which the test shows.
 set -eu -o pipefail
 
+OWNER=@OWNER@
 P=@PROJECT@
 GH=@GITHUB_OWNER@
 KT=@KEY_TYPE@
@@ -173,7 +175,7 @@ one() { # place in the lists
 }
 
 echo "step 0: user=$(id -un)"
-[ "$(id -un)" = @OWNER@ ] || die "run as @OWNER@"
+[ "$(id -un)" = "$OWNER" ] || die "run as $OWNER"
 if ! gh auth status --hostname github.com </dev/null >/dev/null 2>&1
 then
   LOGIN=yes

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Replace the ssh deploy keys of a project by a block.
+"""Replace the ssh keys of a project, or the key between the role accounts, by a block.
 
 usage: jig rekey <project>
+       jig rekey --accounts
 
-Run as the orchestrator account. The command makes the new keys and writes a block
-for the owner, which puts them in use; the command itself changes no key in use and
+Run as the orchestrator account. Both forms make the new keys and write a block for
+the owner, which puts them in use; the command itself changes no key in use and
 nothing on GitHub. Each key is made of the type of KEY_TYPE of host.conf, and each
 ssh offers only the key exchanges of JIG_KEX, both checked as jig new checks them.
 
@@ -26,11 +27,21 @@ ls-remote as the account; and only then removes the old key from GitHub and the
 .old files. A failed test puts the old key back in use and stops the block, so a
 project is never left with a key that GitHub does not take.
 
+jig rekey --accounts works on the key that the orchestrator uses to reach the other
+role accounts by ssh, which every tool of jig needs: ~/.ssh/jig_accounts, for every
+account that a role key names in a conf file ~/.config/jig/*.conf here, for all
+projects at once. It makes ~/.ssh/jig_accounts.new and writes the block
+<srv>/blocks/jig.host/rekey-accounts.sh. jig.host is no project, since a project name
+has no dot. That block adds the new key to authorized_keys of each account, points
+the entry Host localhost of the orchestrator at it, tests each account, and only
+when every test passes removes the orchestrator's other keys from authorized_keys.
+This key never goes to GitHub, so it may be of a type that GitHub does not document.
+
 Before any change it refuses, with exit 1 and one line that names the cause: a
 project that is not on this host, an account that ssh cannot reach, a KEY_TYPE or a
 JIG_KEX that its checks refuse, a key file with no Host entry or a Host entry that
-names another file, and a new key of a type other than KEY_TYPE. A wrong number of
-words is a usage error, exit 2.
+names another file, a new key of a type other than KEY_TYPE, and an entry Host
+localhost that jig did not write. A wrong number of words is a usage error, exit 2.
 """
 
 import getpass
@@ -58,6 +69,9 @@ say = NEW.say
 # a copy of it, so that the block runs the same code.
 STEP = ROOT / "lib" / "jig_rekey_step.py"
 ROLE_KEYS = ("ORCH_ACCOUNT", "SPEC_ACCOUNT", "IMPL_ACCOUNT", "REV_ACCOUNT")
+# The folder of the blocks that are not of one project. A project name has no dot, so
+# no project can have this name.
+HOST_FOLDER = "jig.host"
 
 
 def read_conf(path):
@@ -214,20 +228,78 @@ def rekey_project(project):
         f"Its readback is in {srv / 'out' / project / 'rekey.txt'}."])
 
 
+def accounts_of_host(home, me):
+    """The role accounts of every conf file here, but the orchestrator, each once."""
+    accounts, orchestrator = [], False
+    for path in sorted((home / ".config" / "jig").glob("*.conf")):
+        conf = read_conf(path)
+        if me in conf.get("ORCH_ACCOUNT", "").split():
+            orchestrator = True
+        for name in role_accounts(conf):
+            if name != me and name not in accounts:
+                accounts.append(name)
+    if not orchestrator:
+        raise Refusal(f"{me} is the orchestrator of no conf file in "
+                      f"{home / '.config' / 'jig'}")
+    if not accounts:
+        raise Refusal("the conf files name no role account but this one")
+    return accounts
+
+
+def rekey_accounts():
+    srv = jig_ssh.srv_root()
+    home = pathlib.Path(os.path.expanduser("~"))
+    me = getpass.getuser()
+    accounts = accounts_of_host(home, me)
+    host = NEW.read_host_conf(srv)
+    # This key never goes to GitHub, so a type that GitHub does not document is taken.
+    key_type, kex = ssh_checks(host, deploy=False)
+    step(me, me, kex, ["check-accounts", key_type])
+    reach(accounts, me, kex)
+
+    # The folders of the block and its readback, as those of a project: writable by
+    # the group, which the setgid bit hands down.
+    NEW.group_dirs([srv / part / HOST_FOLDER for part in ("blocks", "out")])
+    words = " ".join(jig_ssh.keygen_words(key_type))
+    line, = step(me, me, kex, ["make-accounts", key_type, words, me])
+    _, _, fingerprint, made = line.split()
+    say(f"{me}: {made} ~/.ssh/jig_accounts.new {key_type} {fingerprint}")
+
+    values = {
+        "OWNER": host["OWNER"], "HOST": host["HOST"], "ORCH": me,
+        "KEY_TYPE": key_type, "KEY_PRINT": fingerprint,
+        "KEX_LINES": NEW.kex_lines(kex), "ACCOUNTS": " ".join(accounts),
+        "STEP": step_text(),
+    }
+    block = write_block(srv / "blocks" / HOST_FOLDER, "rekey-accounts",
+                        "block-rekey-accounts.sh.in", values)
+    readback = srv / "out" / HOST_FOLDER / "rekey-accounts.txt"
+    print_run_line(host, HOST_FOLDER, "rekey-accounts", block, [
+        f"The block rekey-accounts puts the new key of {me} to {len(accounts)} accounts in",
+        "use, and removes the old keys from authorized_keys after every test passes.",
+        f"No supervisor watches {HOST_FOLDER}: read the readback at {readback}."])
+
+
 USAGE = """usage: jig rekey <project>
+       jig rekey --accounts
   Make a new ssh key of the type of KEY_TYPE beside each deploy key of the
   project in each account, and write the block rekey that puts them in use
-  on GitHub, one by one, and removes each old key after a test passes. Run
-  as the orchestrator; the command changes no key in use and nothing on
-  GitHub."""
+  on GitHub, one by one, and removes each old key after a test passes.
+  With --accounts, do the same for the key of the orchestrator to the other
+  role accounts, in the block jig.host/rekey-accounts, for all projects.
+  Run as the orchestrator; the command changes no key in use and nothing
+  on GitHub."""
 
 
 def main(argv):
-    if len(argv) != 1 or argv[0].startswith("-"):
+    if len(argv) != 1 or (argv[0].startswith("-") and argv[0] != "--accounts"):
         print(USAGE, file=sys.stderr)
         return 2
     try:
-        rekey_project(argv[0])
+        if argv[0] == "--accounts":
+            rekey_accounts()
+        else:
+            rekey_project(argv[0])
     except Refusal as refusal:
         print(f"jig rekey: {refusal}", file=sys.stderr)
         return 1
