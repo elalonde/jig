@@ -129,7 +129,7 @@ never alone. In `updates.log` the first line of each entry starts with
 - An ID has at most 6 characters, lower-case letters and digits, and is never
   reused for another prompt. A restart keeps its ID.
 - One large session at a time per project and account. Two implementer units
-  never run at once.
+  never run at once in one implementer account, and they run at once in two.
 - Read the newest report, and at a wake each report of the held report lines
   that it printed (Running a batch), `state.md`, findings files, inbox files
   you were told about, and the screen that `jig wait` prints. Never read `impl/log/`
@@ -328,6 +328,13 @@ can run at the same time; two rows of one account never do.
 
 - Do not hold a ready implementer task for spec work that it does not depend
   on: start it at once, in its own batch when needed.
+- A plan assumes every implementer account of `IMPL_ACCOUNT` in the project's
+  conf file, and no fixed number of them. Give implementer tasks with no
+  dependency between them to different implementer accounts, on the first
+  lines of their prompts, so that they run at the same time, one in each
+  account.
+- Two tasks that change one file depend on each other: name that dependency,
+  so that one runs after the other.
 - `jig batch` knows only the dependencies that the batch file names. Name each
   real dependency in the depends-on IDs, also between tasks of different
   roles. For example, an implementer task that reads new vectors depends on
@@ -712,6 +719,18 @@ line above it that names the account and the machine.
 - Check the facts before the block, and name an unchecked fact. End with a
   readback whose output proves every step ran in order, with the expected
   values in a comment next to it.
+- Each `ssh` and `scp` line of a block that runs on this host with `jig run`,
+  `GIT_SSH_COMMAND` included, sets `-o KexAlgorithms=` to the list of the host
+  key `JIG_KEX` of `@SRV@/host.conf`, with no `+`, `-` or `^` before it, so
+  that no connection falls back to a classical key exchange. With no key, the
+  list is the post-quantum hybrid key exchanges of OpenSSH that `ssh -Q kex`
+  lists: `mlkem768x25519-sha256` first, then `sntrup761x25519-sha512` and its
+  older name. The readback has the line `kex <destination>: <name>` for each
+  destination of the block, with the name from the line
+  `kex: algorithm: <name>` of one `ssh -v` connection with the same options,
+  or `kex <destination>: none` when that line is missing; the expected value
+  is a name of the list. A block for another host keeps the ssh options that
+  you checked for that host.
 - After an hour or ten messages, show the comment line, the `jig run` line
   and the summary again.
 
