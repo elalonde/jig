@@ -43,7 +43,9 @@ it ends with `no date`. When a credential is renewed, write the new dates.
 - Eric runs the block `new` with the `jig run` line that jig new printed,
   as @OWNER@ on @HOST@. Its readback is `@SRV@/out/@PROJECT@/new.txt`.
   Act at once.
-- The product push token (fine-grained, held by @IMPL@): not made yet,
+- The product push token (fine-grained, one copy in the file
+  `~/.config/jig/@PROJECT@-token` of each implementer account,
+  @IMPL_ACCOUNTS@; a renewal writes each copy): not made yet,
   expires not known, no date.
 - The claude.ai login of @ORCH@: expires not known, no date.
 - The claude.ai login of @SPEC@: expires not known, no date.

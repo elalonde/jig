@@ -1120,11 +1120,13 @@ class JigNewTest(JigNewCase):
         open_part = text.split("## Open\n", 1)[1].split("\n## ", 1)[0]
         items = [line for line in open_part.splitlines() if line.startswith("- ")]
         self.assertEqual(items[1:], [
-            "- The product push token (fine-grained, held by implementer): not made yet,",
+            "- The product push token (fine-grained, one copy in the file",
             f"- The claude.ai login of {ORCH}: expires not known, no date.",
             "- The claude.ai login of specwriter: expires not known, no date.",
             "- The claude.ai login of implementer: expires not known, no date."])
-        self.assertIn("  expires not known, no date.\n- The claude.ai login", open_part)
+        self.assertIn("  `~/.config/jig/demo-token` of each implementer account,\n"
+                      "  implementer; a renewal writes each copy): not made yet,\n"
+                      "  expires not known, no date.\n- The claude.ai login", open_part)
         self.assertIn("`expires 2026-01-12, act by 2026-01-05`",
                       " ".join(open_part.split()))
 
@@ -2457,6 +2459,17 @@ class JigNewImplAccountsTest(JigNewCase):
                                 lines.index("--- readback new"))
                 self.assertLess(lines.index("--- readback new"),
                                 lines.index("token ib: present"))
+
+    def test_state_file_names_the_token_file_of_each_implementer_account(self):
+        # With ia and ib, the Open line of the push token in state.md names the token
+        # file of the project and both accounts, in the order of the list, so that a
+        # renewal reaches the copy in each of them.
+        self.with_accounts("ia ib")
+        self.assertEqual(self.new("p1").returncode, 0)
+        state = (self.home / "ws/src/p1-dev/impl/orch/state.md").read_text(encoding="utf-8")
+        item = state.split("- The product push token", 1)[1].split("\n- ", 1)[0]
+        self.assertIn("`~/.config/jig/p1-token` of each implementer account,\n"
+                      "  ia ib; a renewal writes each copy", item)
 
     def product_clone(self, account, project="p1"):
         """Give the account a product clone whose origin is the alias of its key."""
