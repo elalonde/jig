@@ -1,0 +1,198 @@
+# rekey  as @OWNER@ on @HOST@ — role: owner
+# jig rekey @PROJECT@: put in use each new deploy key of type @KEY_TYPE@
+# that jig rekey made beside the old one, one key at a time, in the
+# order of the facts below. For each key: 1 add the new key on GitHub,
+# with the access of the old key there; 2 put it in use under the old
+# name, the old key kept as .old, and write its Host entry with the
+# key exchanges of KEX; 3 test it with git ls-remote as the account;
+# 4 only after a pass, remove the old key from GitHub and the .old
+# files. A failed test puts the old key back in use and its Host entry
+# back as ~/.ssh/config.before-rekey holds it, leaves the old key on
+# GitHub, and stops the block with exit 1 before any later key: the
+# new key stays on GitHub and in the files .new, so a next run tests
+# it again. Safe to run twice: each step keeps what is done, and a key
+# whose file has the fingerprint below, with no .old file, is kept.
+# Checked by jig rekey: each account answers by ssh; each key file has
+# its Host entry; each new key is of type @KEY_TYPE@ and has the
+# fingerprint below; ssh on this host knows each key exchange of KEX,
+# which every ssh of the block offers, with no fall back to another.
+# Not checked: that GitHub takes the type, which the test shows.
+set -eu -o pipefail
+
+P=@PROJECT@
+GH=@GITHUB_OWNER@
+KT=@KEY_TYPE@
+@KEX_LINES@
+# The new keys, one in each place of the three lists: the account, the
+# repository and the fingerprint of the key.
+KA=(@KEY_ACCOUNTS@)
+KR=(@KEY_REPOS@)
+KF=(@KEY_PRINTS@)
+T=$(mktemp -d)
+LOGIN=
+# One line for each key, written as each ends, so that a stop still
+# reads back the keys before it.
+note() { echo "$*" >> "$T/readback"; }
+die() { echo "rekey: $*"; exit 1; }
+# shellcheck disable=SC2029  # the command expands in the account
+on() {
+  ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$1@localhost" "$2" \
+    </dev/null
+}
+# One step of the step file, written below, in an account and as it.
+# shellcheck disable=SC2029  # the words are quoted for the account
+step() { # account, then the words of the step
+  local a=$1
+  shift
+  ssh -o BatchMode=yes -o KexAlgorithms="$KEX" "$a@localhost" \
+    python3 -I - "$(printf '%q ' "$@")" < "$T/step.py"
+}
+# The key exchange of each connection, from the line of ssh -v; ssh -T
+# to GitHub exits 1, as GitHub gives no shell, and still prints it.
+kex() { # destination, then the command of one connection with ssh -v
+  local n
+  n=$("${@:2}" 2>&1 </dev/null | sed -n 's/^.*kex: algorithm: //p' |
+    head -n 1) || true
+  echo "kex $1: ${n:-none}"
+}
+
+# Readback. Expected: one line "key", the account, the repository, the
+# type and the fingerprint of the facts above, for each key in their
+# order, then "kept" for a key that an earlier run replaced, or
+# "replaced" with the type and fingerprint of the old key. After a
+# failure its line ends "failed:" and the cause, and no later key has
+# a line. Never a key itself. Then one line kex for each account and
+# for each GitHub alias as its account, each with a name of the list
+# KEX, never "none" or a name outside KEX.
+readback() {
+  local i seen=" " v
+  echo "--- readback rekey"
+  cat "$T/readback" 2>/dev/null || true
+  v="ssh -v -T -o BatchMode=yes -o KexAlgorithms=$KEX"
+  for i in "${!KA[@]}"; do
+    if [[ "$seen" != *" ${KA[$i]} "* ]]; then
+      seen="$seen${KA[$i]} "
+      kex "${KA[$i]}@localhost" ssh -v -o BatchMode=yes \
+        -o KexAlgorithms="$KEX" "${KA[$i]}@localhost" true
+    fi
+    kex "github-${KR[$i]} as ${KA[$i]}" on "${KA[$i]}" \
+      "$v github-${KR[$i]}"
+  done
+}
+cleanup() {
+  readback || true
+  if [ -n "$LOGIN" ]; then
+    gh auth logout --hostname github.com </dev/null >/dev/null 2>&1 ||
+      true
+  fi
+  rm -rf "$T"
+}
+trap cleanup EXIT
+
+# The deploy keys of a repository on GitHub, one a line: the id, the
+# access (write or read), and the type and key text, with no comment.
+keys() { # repository
+  gh repo deploy-key list -R "$GH/$1" --json id,key,readOnly \
+    </dev/null | python3 -I -c '
+import json, sys
+for key in json.load(sys.stdin):
+    access = "read" if key["readOnly"] else "write"
+    print(key["id"], access, *key["key"].split()[:2])'
+}
+# The id and the access of a key in such a list, or nothing.
+listed() { # list, key text
+  awk -v k="$2" '$3 " " $4 == k { print $1, $2 }' <<<"$1"
+}
+
+# One key: the four steps, each of which keeps what is done.
+one() { # place in the lists
+  local a=${KA[$1]} r=${KR[$1]} want=${KF[$1]} n s word ot of
+  local old new hit out access
+  n="${r//-/_}_deploy"
+  failed() { # cause
+    note "key $a $r: $KT $want failed: $1"
+    die "$a $r: $1"
+  }
+  s=$(step "$a" state "$n" "$want" 2>"$T/err") || failed "$(cat "$T/err")"
+  read -r word ot of <<<"$s"
+  if [ "$word" = kept ]; then
+    echo "key $a $r: kept"
+    note "key $a $r: $KT $want kept"
+    return 0
+  fi
+  if [ "$word" = ready ]; then
+    old=$(step "$a" pub "$n" "")
+    new=$(step "$a" pub "$n" .new)
+  else
+    old=$(step "$a" pub "$n" .old)
+    new=$(step "$a" pub "$n" "")
+  fi
+  [ "$old" != "$new" ] || failed "the old key and the new key are one"
+
+  echo "step 1 $a $r: the new key on GitHub"
+  if [ -n "$(listed "$(keys "$r")" "$new")" ]; then
+    echo "github $a $r: kept"
+  else
+    hit=$(listed "$(keys "$r")" "$old")
+    # With the old key off GitHub, no list says which access to give.
+    [ -n "$hit" ] || failed "the old key is not on GitHub"
+    access=${hit#* }
+    printf '%s\n' "$new" > "$T/key.pub"
+    if [ "$access" = write ]; then
+      gh repo deploy-key add "$T/key.pub" -R "$GH/$r" \
+        -t "$a $n $KT" --allow-write </dev/null >/dev/null
+    else
+      gh repo deploy-key add "$T/key.pub" -R "$GH/$r" \
+        -t "$a $n $KT" </dev/null >/dev/null
+    fi
+    echo "github $a $r: added, $access"
+  fi
+
+  echo "step 2 $a $r: the new key in use"
+  step "$a" point "$n" "github-$r" "$KEX" 2>"$T/err" ||
+    failed "$(cat "$T/err")"
+
+  echo "step 3 $a $r: test"
+  if ! out=$(on "$a" "GIT_SSH_COMMAND='ssh -o BatchMode=yes \
+-o KexAlgorithms=$KEX' git ls-remote github-$r:$GH/$r") ||
+    [ -z "$out" ]; then
+    step "$a" back "$n" "github-$r" "$want" 2>"$T/err" ||
+      failed "test failed, and the old key is not back: $(cat "$T/err")"
+    failed "git ls-remote github-$r failed; the old key is in use"
+  fi
+  echo "test $a $r: passed"
+
+  echo "step 4 $a $r: the old key off"
+  hit=$(listed "$(keys "$r")" "$old")
+  if [ -n "$hit" ]; then
+    gh repo deploy-key delete "${hit%% *}" -R "$GH/$r" \
+      </dev/null >/dev/null
+  fi
+  step "$a" drop "$n"
+  note "key $a $r: $KT $want replaced $ot $of"
+}
+
+echo "step 0: user=$(id -un)"
+[ "$(id -un)" = @OWNER@ ] || die "run as @OWNER@"
+if ! gh auth status --hostname github.com </dev/null >/dev/null 2>&1
+then
+  LOGIN=yes
+  gh auth login --hostname github.com --git-protocol https </dev/tty
+fi
+for a in "${KA[@]}"; do
+  on "$a" true || die "no ssh to $a"
+done
+for r in "$P-dev" "$P"; do
+  gh repo view "$GH/$r" </dev/null >/dev/null 2>&1 ||
+    die "no GitHub repo $GH/$r; nothing changed"
+done
+cat > "$T/step.py" <<'PY'
+@STEP@
+PY
+echo "step 0 ok"
+
+for i in "${!KA[@]}"; do
+  one "$i"
+done
+echo "rekey done"
+# end rekey

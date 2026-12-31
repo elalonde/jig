@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Replace the ssh deploy keys of a project by a block.
+
+usage: jig rekey <project>
+
+Run as the orchestrator account. The command makes the new keys and writes a block
+for the owner, which puts them in use; the command itself changes no key in use and
+nothing on GitHub. Each key is made of the type of KEY_TYPE of host.conf, and each
+ssh offers only the key exchanges of JIG_KEX, both checked as jig new checks them.
+
+jig rekey <project> works on every deploy key of the project: in each account that a
+role key of the orchestrator's conf file names, the key ~/.ssh/<name>_deploy of
+<project>-dev and of <project>, where <name> is the repository with each - as _,
+used through its ssh Host entry github-<repository>. An account with neither the key
+nor the entry has no key of that repository. For each key it makes the new key
+~/.ssh/<name>_deploy.new beside the old one, with the comment that jig new gives,
+and keeps one that an earlier run made. Then it writes the block
+<srv>/blocks/<project>/rekey.sh, whose facts are the account, the repository, the
+type and the fingerprint of each new key, and prints the line that runs it. A second
+run finds the same keys, so it writes the same block, with the same hash.
+
+The block, for each key in turn: adds the new key on GitHub with the access of the
+old one; puts it in use under the old name, with the old key kept as .old, and
+writes the Host entry with the key exchanges of JIG_KEX; tests the key with git
+ls-remote as the account; and only then removes the old key from GitHub and the
+.old files. A failed test puts the old key back in use and stops the block, so a
+project is never left with a key that GitHub does not take.
+
+Before any change it refuses, with exit 1 and one line that names the cause: a
+project that is not on this host, an account that ssh cannot reach, a KEY_TYPE or a
+JIG_KEX that its checks refuse, a key file with no Host entry or a Host entry that
+names another file, and a new key of a type other than KEY_TYPE. A wrong number of
+words is a usage error, exit 2.
+"""
+
+import getpass
+import hashlib
+import os
+import pathlib
+import shlex
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+
+import jig_load  # noqa: E402
+import jig_ssh  # noqa: E402
+
+# jig new holds the reader of host.conf, the checks of a name and the rendering of a
+# block; this command shares them, so that its blocks follow the same rules.
+NEW = jig_load.load_script(ROOT / "libexec" / "jig-new")
+Refusal = NEW.Refusal
+say = NEW.say
+
+# The steps in one account. The command sends the file over ssh, and each block holds
+# a copy of it, so that the block runs the same code.
+STEP = ROOT / "lib" / "jig_rekey_step.py"
+ROLE_KEYS = ("ORCH_ACCOUNT", "SPEC_ACCOUNT", "IMPL_ACCOUNT", "REV_ACCOUNT")
+
+
+def read_conf(path):
+    """Read a conf file as data, never run: KEY=value lines, with # for a comment."""
+    values = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip()
+    return values
+
+
+def role_accounts(conf):
+    """Each account that a role key names, once, in the order of the keys."""
+    accounts = []
+    for key in ROLE_KEYS:
+        for name in conf.get(key, "").split():
+            if name not in accounts:
+                accounts.append(name)
+    return accounts
+
+
+def ssh_checks(host, deploy):
+    """Check KEY_TYPE and JIG_KEX; return the key type and the list of key exchanges."""
+    try:
+        key_type = jig_ssh.check_key_type(host.get("KEY_TYPE"), deploy=deploy)
+        kex = jig_ssh.kex_list(host.get("JIG_KEX"))
+    except jig_ssh.SshError as error:
+        raise Refusal(str(error)) from None
+    return key_type, kex
+
+
+def step(account, me, kex, words):
+    """Run one step of the step file in account, as that account; return its output.
+
+    The orchestrator's own account runs it here, every other account over ssh.
+    """
+    if account == me:
+        command = [sys.executable, "-I", "-", *words]
+    else:
+        command = [*jig_ssh.ssh_command(kex), f"{account}@localhost",
+                   shlex.join(["python3", "-I", "-", *words])]
+    with open(STEP, "rb") as script:
+        result = subprocess.run(command, stdin=script, capture_output=True, check=False)
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        raise Refusal(f"account {account}: {detail or f'exit {result.returncode}'}")
+    return result.stdout.decode("utf-8", "replace").splitlines()
+
+
+def reach(accounts, me, kex):
+    """Refuse an account that ssh cannot reach, before any change."""
+    for account in accounts:
+        if account == me:
+            continue
+        result = subprocess.run([*jig_ssh.ssh_command(kex), f"{account}@localhost", "true"],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                check=False)
+        if result.returncode != 0:
+            raise Refusal(f"no ssh to {account}@localhost: "
+                          f"{result.stderr.strip() or f'exit {result.returncode}'}")
+
+
+def write_block(folder, block_id, template, values):
+    """Write the block; return its path. The same values give the same text, and a
+    block with that text already is kept, so its hash stays the same."""
+    path = folder / f"{block_id}.sh"
+    text = NEW.block_text(template, values)
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            say(f"kept {path}")
+            return path
+    except FileNotFoundError:
+        pass
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{block_id}.", dir=folder)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        stream.write(text)
+    os.chmod(temporary, 0o664)
+    os.replace(temporary, path)
+    say(f"made {path}")
+    return path
+
+
+def print_run_line(host, project, block_id, path, lines):
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()[:8]
+    say("")
+    for line in lines:
+        say(line)
+    say(f"# as {host['OWNER']} on {host['HOST']}")
+    say(f"jig run {project} {block_id} {digest}")
+
+
+def step_text():
+    """The step file as the blocks hold it: a here-document ends at its own line."""
+    return STEP.read_text(encoding="utf-8").rstrip("\n")
+
+
+def rekey_project(project):
+    srv = jig_ssh.srv_root()
+    home = pathlib.Path(os.path.expanduser("~"))
+    NEW.check_name(project)
+    path = home / ".config" / "jig" / f"{project}.conf"
+    blocks = srv / "blocks" / project
+    for place in (path, blocks):
+        if not place.exists():
+            raise Refusal(f"project {project} is not on this host: no {place}")
+    conf = read_conf(path)
+    for key in ROLE_KEYS:
+        if not conf.get(key):
+            raise Refusal(f"{path} sets no {key}")
+    me = getpass.getuser()
+    if me not in conf["ORCH_ACCOUNT"].split():
+        raise Refusal(f"run as {conf['ORCH_ACCOUNT']}, not {me}")
+    host = NEW.read_host_conf(srv)
+    key_type, kex = ssh_checks(host, deploy=True)
+    accounts = role_accounts(conf)
+    reach(accounts, me, kex)
+    repos = [f"{project}-dev", project]
+
+    # Every account is checked before a key is made in any, so a refusal changes nothing.
+    held = {}
+    for account in accounts:
+        lines = step(account, me, kex, ["check", key_type, *repos])
+        held[account] = [line.split()[1] for line in lines if line.startswith("key ")]
+    if not any(held.values()):
+        raise Refusal(f"no account holds a deploy key of {project}; nothing to replace")
+
+    words = " ".join(jig_ssh.keygen_words(key_type))
+    keys = []
+    for account in accounts:
+        if not held[account]:
+            continue
+        for line in step(account, me, kex, ["make", key_type, words, account,
+                                            *held[account]]):
+            _, repo, _, fingerprint, made = line.split()
+            name = repo.replace("-", "_") + "_deploy"
+            say(f"{account}: {made} ~/.ssh/{name}.new {key_type} {fingerprint}")
+            keys.append((account, repo, fingerprint))
+
+    values = {
+        "PROJECT": project, "OWNER": host["OWNER"], "HOST": host["HOST"],
+        "GITHUB_OWNER": host["GITHUB_OWNER"], "KEY_TYPE": key_type,
+        "KEX_LINES": NEW.kex_lines(kex),
+        "KEY_ACCOUNTS": " ".join(key[0] for key in keys),
+        "KEY_REPOS": " ".join(key[1] for key in keys),
+        "KEY_PRINTS": " ".join(key[2] for key in keys),
+        "STEP": step_text(),
+    }
+    block = write_block(blocks, "rekey", "block-rekey.sh.in", values)
+    print_run_line(host, project, "rekey", block, [
+        f"The block rekey puts the {len(keys)} new deploy keys of {project} in use, one",
+        "by one: on GitHub, in the Host entry, a test, and then the old key off GitHub.",
+        f"Its readback is in {srv / 'out' / project / 'rekey.txt'}."])
+
+
+USAGE = """usage: jig rekey <project>
+  Make a new ssh key of the type of KEY_TYPE beside each deploy key of the
+  project in each account, and write the block rekey that puts them in use
+  on GitHub, one by one, and removes each old key after a test passes. Run
+  as the orchestrator; the command changes no key in use and nothing on
+  GitHub."""
+
+
+def main(argv):
+    if len(argv) != 1 or argv[0].startswith("-"):
+        print(USAGE, file=sys.stderr)
+        return 2
+    try:
+        rekey_project(argv[0])
+    except Refusal as refusal:
+        print(f"jig rekey: {refusal}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
