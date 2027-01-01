@@ -14,7 +14,13 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    container: debian:13
+    # Without an init process, process 1 of the container reaps no orphan.
+    # A dead child left in a process group then keeps that group alive, and
+    # a jig batch that waits for the group to end waits until the test's
+    # time limit.
+    container:
+      image: debian:13
+      options: --init
     steps:
       # git goes in first, so that checkout makes a real clone.
       - name: Install dependencies

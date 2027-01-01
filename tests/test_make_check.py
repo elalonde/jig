@@ -93,8 +93,11 @@ class CheckWorkflowTest(unittest.TestCase):
         # Every push of a branch, of any name; a push of a tag starts no run.
         self.assertIn("\non:\n  push:\n    branches: ['**']\n", self.text)
 
-    def test_make_check_workflow_runs_in_debian_13(self):
-        self.assertIn("container: debian:13\n", self.text)
+    def test_make_check_workflow_runs_in_debian_13_with_an_init_process(self):
+        # The init process reaps orphans, so that a dead child cannot keep a
+        # process group alive while jig batch waits for that group to end.
+        self.assertIn("    container:\n      image: debian:13\n      options: --init\n",
+                      self.text)
 
     def test_make_check_workflow_installs_the_dependencies(self):
         install = next(line for line in self.text.splitlines() if "apt-get install" in line)
