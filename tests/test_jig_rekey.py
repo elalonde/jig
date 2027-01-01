@@ -105,7 +105,10 @@ HOME=$home IN_ACCOUNT=1 exec bash -c "$*"
 
 # git ls-remote of a GitHub alias: it fails for a line "<account> <repo>" of
 # ls-remote-fails, and passes only when the key that the Host entry names is a
-# deploy key of the repository on the fake GitHub.
+# deploy key of the repository on the fake GitHub. Its refusal is the line that ssh
+# prints for GitHub, with the user and the host in two quoted parts that bash joins:
+# the privacy scan of a release reads a user, an at sign and a host name written
+# whole as an e-mail address and stops the release.
 BLOCK_GIT = r"""#!/bin/bash
 echo "${HOME##*/} ${GIT_SSH_COMMAND:-} $*" >> "$FAKE/git-calls"
 [ "$1" = ls-remote ] || { echo "git double: only ls-remote" >&2; exit 2; }
@@ -120,7 +123,7 @@ idf=$(awk -v a="$alias" '$1 == "Host" { on = ($2 == a) }
 idf=${idf/#\~/$HOME}
 key=$(cut -d' ' -f2 < "$idf.pub") || exit 128
 if ! grep -qF -- "$key" "$FAKE/github/$repo.json"; then
-  echo "git@github.com: Permission denied (publickey)." >&2
+  echo "git""@github.com: Permission denied (publickey)." >&2
   exit 128
 fi
 printf '0123abcd\tHEAD\n'

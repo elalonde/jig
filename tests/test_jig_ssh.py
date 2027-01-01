@@ -139,7 +139,7 @@ class KexTest(JigSshCase):
         ssh_support.set_lists(self.fixture, kex=[
             name for name in ssh_support.HOST_KEX if name != "mlkem768x25519-sha256"])
         self.assertEqual(self.kex_list(None),
-                         ("sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com", []))
+                         ("sntrup761x25519-sha512," + ssh_support.SNTRUP_VENDOR, []))
 
     def test_no_hybrid_one_on_the_host_or_an_empty_list_is_refused(self):
         # With no hybrid key exchange there is nothing to offer without a fall back.

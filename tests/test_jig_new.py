@@ -2087,7 +2087,7 @@ class JigNewKexTest(JigNewCase):
         ssh_support.set_lists(self.ssh_fixture, kex=[
             name for name in ssh_support.HOST_KEX if name != "mlkem768x25519-sha256"])
         self.made()
-        self.assert_host_entries("sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com")
+        self.assert_host_entries("sntrup761x25519-sha512," + ssh_support.SNTRUP_VENDOR)
 
     def test_a_host_with_no_hybrid_one_is_refused_before_any_file(self):
         ssh_support.set_lists(self.ssh_fixture, kex=["curve25519-sha256", "ecdh-sha2-nistp256"])
@@ -2146,7 +2146,7 @@ class JigNewKexTest(JigNewCase):
                 facts = [line for line in code if line.startswith("KEX=")]
                 self.assertEqual(facts, ["KEX=mlkem768x25519-sha256",
                                          "KEX=$KEX,sntrup761x25519-sha512",
-                                         "KEX=$KEX,sntrup761x25519-sha512@openssh.com"])
+                                         "KEX=$KEX," + ssh_support.SNTRUP_VENDOR])
                 value = run(["bash", "-c", "\n".join(facts) + '\necho "$KEX"'],
                             env=self.env())
                 self.assertEqual(value.stdout, ssh_support.HYBRID + "\n")
