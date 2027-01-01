@@ -128,6 +128,9 @@ printf '0123abcd\tHEAD\n'
 
 # gh with the deploy keys of each repository in github/<repo>.json: a list of
 # objects with id, key, readOnly and title, as gh repo deploy-key list --json gives.
+# For a line "<account> <repo>" of list-fails, a list of that repository fails once
+# git-calls shows the test of that account's key, as a network or API error would
+# fail it after the test has passed.
 BLOCK_GH = r"""#!/usr/bin/env python3
 import json, os, sys
 args = sys.argv[1:]
@@ -143,6 +146,16 @@ if args[:2] == ["repo", "view"]:
              else 1)
 if args[:2] != ["repo", "deploy-key"]:
     sys.exit("gh double: not handled: " + " ".join(args))
+fails = os.path.join(os.environ["FAKE"], "list-fails")
+if args[2] == "list" and os.path.exists(fails):
+    repo = args[args.index("-R") + 1].split("/")[1]
+    with open(os.path.join(os.environ["FAKE"], "git-calls")) as stream:
+        tests = stream.read().splitlines()
+    with open(fails) as stream:
+        for account, name in (line.split() for line in stream if line.strip()):
+            if name == repo and any(test.startswith(account + " ")
+                                    and test.endswith("/" + repo) for test in tests):
+                sys.exit("HTTP 502: Bad Gateway (https://api.github.com/)")
 with open(path(args)) as stream:
     keys = json.load(stream)
 if args[2] == "list":
@@ -512,6 +525,41 @@ class RekeyBlockTest(RekeyCase):
             self.assert_replaced(*key)
         self.assertTrue(self.readback(again)[0].endswith(" kept"))
         self.assertIn(" replaced ed25519 ", self.readback(again)[1])
+
+    def test_a_failed_list_after_the_test_keeps_the_old_key_on_github_and_its_files(self):
+        # GitHub's list of deploy keys fails for the orchestrator's product key after
+        # its test has passed, where the block looks for the old key to take it off.
+        # The block exits 1 with a failed line for that key and never says replaced for
+        # it; the old key stays on GitHub and in the .old files, and no later key
+        # changes. A next run, with the list passing, takes the old key off GitHub.
+        (self.fake / "list-fails").write_text(f"{ORCH} p1\n", encoding="utf-8")
+        result = self.run_block(self.block)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assert_replaced(ORCH, "p1-dev")
+        old = " ".join(self.old[ORCH, "p1"].split()[:2])
+        self.assertIn(old, [entry["key"] for entry in self.on_github("p1")])
+        self.assertEqual(self.pub(ORCH, "p1"), self.new[ORCH, "p1"])
+        self.assertEqual(self.pub(ORCH, "p1", ".old"), self.old[ORCH, "p1"])
+        self.assertTrue((self.home / ".ssh" / f"{key_name('p1')}.old").exists())
+        for account, repo in KEYS[2:]:
+            self.assertEqual(self.pub(account, repo), self.old[account, repo])
+        readback = self.readback(result)
+        self.assertEqual(readback[1], f"key {ORCH} p1: {NEW_TYPE} "
+                         f"{fingerprint(self.new[ORCH, 'p1'])} failed: GitHub's list of "
+                         "deploy keys failed")
+        self.assertTrue(readback[2].startswith("kex "), readback)
+        self.assertNotIn("replaced", "\n".join(readback[1:]))
+        self.assertIn(f"rekey: {ORCH} p1: GitHub's list of deploy keys failed",
+                      result.stdout)
+
+        (self.fake / "list-fails").unlink()
+        again = self.run_block(self.block)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        for key in KEYS:
+            self.assert_replaced(*key)
+        self.assertEqual(self.readback(again)[1], f"key {ORCH} p1: {NEW_TYPE} "
+                         f"{fingerprint(self.new[ORCH, 'p1'])} replaced ed25519 "
+                         f"{fingerprint(self.old[ORCH, 'p1'])}")
 
     def test_block_stopped_after_each_step_goes_on_at_the_next_step_when_run_again(self):
         # The block stops at the end of each of the four steps of each key in turn,

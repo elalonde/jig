@@ -109,7 +109,7 @@ listed() { # list, key text
 # One key: the four steps, each of which keeps what is done.
 one() { # place in the lists
   local a=${KA[$1]} r=${KR[$1]} want=${KF[$1]} n s word ot of
-  local old new hit out access
+  local old new list hit out access
   n="${r//-/_}_deploy"
   failed() { # cause
     note "key $a $r: $KT $want failed: $1"
@@ -132,10 +132,16 @@ one() { # place in the lists
   [ "$old" != "$new" ] || failed "the old key and the new key are one"
 
   echo "step 1 $a $r: the new key on GitHub"
-  if [ -n "$(listed "$(keys "$r")" "$new")" ]; then
+  # GitHub's list is read in an assignment of its own, here and in step
+  # 4, so that a failed gh stops the key with its failed line. Read
+  # inside another substitution, a failed list looks empty: in step 4
+  # the old key would seem to be gone, and the block would drop its
+  # files and say replaced while the old key keeps its access on GitHub.
+  list=$(keys "$r") || failed "GitHub's list of deploy keys failed"
+  if [ -n "$(listed "$list" "$new")" ]; then
     echo "github $a $r: kept"
   else
-    hit=$(listed "$(keys "$r")" "$old")
+    hit=$(listed "$list" "$old")
     # With the old key off GitHub, no list says which access to give.
     [ -n "$hit" ] || failed "the old key is not on GitHub"
     access=${hit#* }
@@ -165,7 +171,8 @@ one() { # place in the lists
   echo "test $a $r: passed"
 
   echo "step 4 $a $r: the old key off"
-  hit=$(listed "$(keys "$r")" "$old")
+  list=$(keys "$r") || failed "GitHub's list of deploy keys failed"
+  hit=$(listed "$list" "$old")
   if [ -n "$hit" ]; then
     gh repo deploy-key delete "${hit%% *}" -R "$GH/$r" \
       </dev/null >/dev/null
