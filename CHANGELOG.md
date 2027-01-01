@@ -5,6 +5,232 @@ which files or formats changed, the migration steps for a project or a host that
 moves to the version, and who requested the change. `jig changelog --since
 <X.Y.Z>` prints the entries after the version a project is pinned to.
 
+## 0.10.30
+
+What changed: jig sets up any number of implementer accounts, with the new
+command `jig add-account` and a copy of the push token in each account; `jig
+validate prompt` checks the prompt of each implementer account, and the
+`ORCHESTRATOR.md` template runs implementer tasks at once in them; the host
+key `KEY_TYPE` sets the type of each ssh key that jig makes; every ssh that
+jig sets up asks for a post-quantum hybrid key exchange; and the new command
+`jig rekey` replaces the deploy keys of a project, or the key of the
+orchestrator to the other role accounts.
+
+`jig new`, in both forms, sets up each implementer account of the host key
+`IMPL_ACCOUNT`, in its order. Up to jig 0.10.29 it set up one implementer
+account, and a project that used a second account set it up by hand. It runs
+the account part in each account, and its block does the owner's part in
+each: the deploy keys on GitHub, the clones, the hook path of the product
+clone, the trust mark, the model policy rule, jig's status line and
+`~/.tmux.conf`, with the readback lines of each account. `jig new` refuses,
+with one line before any file is written, a list that names an account twice,
+names the orchestrator or the spec writer account, or holds a word that is
+not an account name. The `state.md` of a new project has the claude.ai login
+line of each implementer account, in the same order.
+
+The new command `jig add-account <project> <account>` adds a project that
+exists to one more implementer account. The orchestrator runs it in its own
+account. It runs the account part of `jig new` in the new account, writes
+the block `add-<account>.sh` for the owner and prints its `jig run` line.
+Once both clones of the account exist, a second run adds the account at the
+end of `IMPL_ACCOUNT` and `REV_ACCOUNT` of the project's conf file in each
+account, the orchestrator's last, so no tool of the orchestrator starts work
+in the account before its clones exist. It refuses, before any change, a
+project that is not on this host, an account that ssh cannot reach, an
+account that `IMPL_ACCOUNT` of the orchestrator's conf file names already,
+and the orchestrator or the spec writer account. The loop reads the role
+keys again at its next activity poll, so the new account gets its idle line
+with no restart of the loop.
+
+Each implementer account of a project holds the token file of the project
+and pushes its product commits with it, so a build task in any implementer
+account can push. A release still runs in the first account of
+`IMPL_ACCOUNT`. The block of `jig new`, in both forms, ends with a step that
+copies the token file of the first implementer account into each other one,
+and the block `add-<account>.sh` does the same for its account. The copy has
+the mode of the first file, is owned by the account that holds it, and
+replaces an older copy, so a run after a renewal brings the new token. When
+the first account has no token file, or an empty one, nothing is copied and
+a copy that exists stays. The token goes between the two accounts over ssh
+and is never printed; a send that brings no text leaves the old copy in
+place and stops the block. The step then points the pushes of the account's
+product clone at its copy with `tools/push-on-token.sh`. The readback has
+the line `token <account>: present` or `token <account>: missing` for each
+account that gets a copy.
+
+`jig validate prompt` checks the prompt of each implementer account of a
+project. Up to jig 0.10.29 it looked only for the word `implementer` on the
+first line of a prompt, so a prompt for a second implementer account, such
+as `implementer2`, passed without naming the sections "Comment standard" and
+"Commit message standard" in its ROLE section. It now reads `IMPL_ACCOUNT`
+from the conf file of the project of the first line, in the account that
+runs it, and refuses a prompt of each account that the key names, with one
+line for each section that is missing. With no conf file, or no key, the one
+implementer account is `implementer`, as before. `jig validate --help` now
+shows the rules of both checks.
+
+The `ORCHESTRATOR.md` template of `jig new` runs implementer tasks with no
+dependency between them at the same time, one in each implementer account.
+Its part "Running a batch" says that a plan assumes every implementer
+account of `IMPL_ACCOUNT`, and no fixed number of them, and that two tasks
+that change one file depend on each other. Its part "Unit rules" says that
+two implementer units never run at once in one implementer account, in
+place of "Two implementer units never run at once.". Its part "Blocks" says
+that each `ssh` and `scp` line of a block that runs on this host with `jig
+run`, `GIT_SSH_COMMAND` included, sets `-o KexAlgorithms=` to the list of
+the host key `JIG_KEX`, and that the readback has the line `kex
+<destination>: <name>` for each destination of the block.
+
+The host key `KEY_TYPE` of `/srv/jig/host.conf` sets the type of each ssh
+key that jig makes: the deploy keys of `jig new`, `jig add-account` and `jig
+rekey`, and the key of `jig rekey --accounts`. Without it the type stays
+`ed25519`, as up to jig 0.10.29. The values are `ed25519`; three ECDSA
+values, `ecdsa-` and then the curve P-256, P-384 or P-521 written in lower
+case with no hyphen; `rsa-3072`; `rsa-4096`; and the two ML-DSA hybrid
+types `mldsa44-ed25519` and `mldsa87-` with the curve P-384 in the same
+form. The table at the top of `lib/jig_ssh.py` lists each value with the
+words that `ssh-keygen` gets for it. Each command that makes a key refuses, before any change, a
+value that is not one of these and a type whose name `ssh -Q key` on the
+host does not list; a command that makes a deploy key also refuses the two
+ML-DSA hybrid types, because GitHub documents no such key. When `ssh-keygen`
+refuses the words of a type, the command stops with its line before it
+writes a Host entry.
+
+Every ssh that jig sets up now asks for a post-quantum hybrid key exchange,
+with no fall back. The host key `JIG_KEX` lists the key exchanges, split by
+commas; without it the list is each of `mlkem768x25519-sha256`,
+`sntrup761x25519-sha512` and the older OpenSSH name of the latter that `ssh
+-Q kex` lists, in that order. The list goes, as `KexAlgorithms` with no `+`,
+`-` or `^`, into each ssh Host entry of a deploy key that jig writes; into
+the default of `JIG_SSH` of `jig new`, `jig add-account`, `jig rekey`, `jig
+start` (and so `jig report`, `jig close` and `jig send`), `jig upgrade`,
+`jig branch`, `jig status`, `jig wait`, `jig cat` and the host check of `jig
+privacy`, from one function of the new module `lib/jig_ssh.py`; and into
+`GIT_SSH_COMMAND`, `on()` and each `ssh` line of the blocks that jig writes.
+A `JIG_SSH` that the environment sets is kept as it is. A name that `ssh -Q
+kex` does not list, and a list with no name, are refused before any change;
+a name that is no hybrid key exchange is taken with the line `JIG_KEX:
+<name> is not a post-quantum hybrid key exchange` on stderr. A host whose
+ssh lists none of the three names makes every command that reaches another
+account by ssh refuse with the line `JIG_KEX: no post-quantum hybrid key
+exchange on this host`. On such a host, or for a remote host of the host
+list whose ssh server has none of the names, the owner adds a line
+`JIG_KEX=<names>` with a classical name at the end, by a block of the owner.
+The readback of each block that jig writes has one line `kex <destination>:
+<name>` for each account (`<account>@localhost`) and for each GitHub alias
+as each account that uses it (`<alias> as <account>`), from the line `kex:
+algorithm:` of one `ssh -v` connection, or `none`.
+
+The new command `jig rekey <project>` replaces the deploy keys of a project.
+In each account that a role key of the orchestrator's conf file names, it
+makes a new key of the type of `KEY_TYPE` beside each deploy key, and writes
+the block `rekey.sh` for the owner. The command changes no key in use and
+nothing on GitHub. It refuses, before any change, a key file with no Host
+entry, a Host entry that names another key file, a key file that is missing,
+a new key of a type other than `KEY_TYPE` from an earlier run, and a project
+with no deploy key in any account. The block, one key at a time, adds the
+new key on GitHub with the access of the old key, puts it in use under the
+old name with a Host entry that sets `KexAlgorithms`, tests it with `git
+ls-remote` as the account, and only after a pass removes the old key from
+GitHub and the disk. A failed test puts the old key and its Host entry back
+and stops the block; a next run tests the new key again. A key whose old key
+is not on GitHub stops the block with `failed: the old key is not on
+GitHub`, before any change for that key, because the block cannot tell
+which access to give the new key. A failed read of GitHub's list of deploy
+keys stops the block with exit 1 and the readback cause `GitHub's list of
+deploy keys failed`, and never reads as an empty list: the old key then
+stays on GitHub and in its `.old` files, no later key changes, and the next
+run takes the old key off GitHub. The readback names each key by account,
+repository, type and fingerprint, never by its text.
+
+`jig rekey --accounts` does the same for the key with which the orchestrator
+reaches the other role accounts, for all projects at once: the block
+`rekey-accounts.sh` adds the new key to `authorized_keys` of each account,
+puts it in use from an entry `Host localhost` at the top of the
+orchestrator's `~/.ssh/config`, and only when every test passes removes the
+lines of the orchestrator's other keys from `authorized_keys`. No other key
+file is removed; the readback names each such file with the line `file
+<path>: kept, its line off authorized_keys`. A failed test puts back the
+orchestrator's `~/.ssh/config` from its own copy,
+`~/.ssh/config.before-rekey-accounts`, made at the start of each replacement
+and removed at its end, so a copy from an earlier replacement never drops
+the entry `Host localhost`. This key may be of a type that GitHub does not
+document.
+
+The CI workflow of jig runs its job container with an init process, which
+reaps orphans. Without it a dead child could keep a process group alive, and
+a test in which `jig batch` ends a `jig wait` could hang until its time
+limit and turn the run red.
+
+Files and formats: the host keys of `/srv/jig/host.conf`: `IMPL_ACCOUNT`, a
+list of account names split by spaces, in order, with the default
+`implementer`; `KEY_TYPE`, with the default `ed25519`; and `JIG_KEX`, a list
+split by commas, with the default the hybrid key exchanges of the host; each
+has a row in the table "Host config" of `templates/new/README.md`. The conf
+file that `jig new` writes holds the list in `IMPL_ACCOUNT`, and the spec
+writer account and then the list in `REV_ACCOUNT`; `jig validate prompt`
+also reads that `IMPL_ACCOUNT`. The template names `@IMPL_ACCOUNTS@` and
+`@IMPL_HOMES@`, the implementer accounts and their homes in the same order,
+in the two block templates of `jig new`; `@IMPL@` stays the first account in
+every template, so each row of `checks.tsv` names it. The line `KexAlgorithms
+<list>` in each ssh Host entry `github-<repo>` of a deploy key that jig
+writes, and the two words `--key-type=<value>` and `--kex=<list>` that the
+account part `jig new-account` takes before `<project>`. The blocks
+`/srv/jig/blocks/<project>/add-<account>.sh`, from
+`templates/new/block-add-account.sh.in`;
+`/srv/jig/blocks/<project>/rekey.sh`, from `templates/new/block-rekey.sh.in`;
+and `/srv/jig/blocks/jig.host/rekey-accounts.sh`, from
+`templates/new/block-rekey-accounts.sh.in`, with their readbacks under
+`/srv/jig/out/`. `jig rekey --accounts` makes the folders `jig.host` with
+the group and mode of a project's folders; no supervisor watches them, so
+the orchestrator reads that readback by its path. The line `KEX=` of the
+blocks, one name a line, and their readback lines `kex <destination>:
+<name>` and `token <account>: present` or `token <account>: missing`. The
+copies `~/.config/jig/<project>.conf.before-<account>` of each conf file
+that `jig add-account` changes, and `~/.ssh/config.before-rekey` of each
+account, each made once and never replaced, and
+`~/.ssh/config.before-rekey-accounts` in the home of the orchestrator,
+which exists only while a replacement of its key runs. The key files
+`~/.ssh/<name>_deploy.new` and `~/.ssh/jig_accounts.new` of a new key that
+waits for its block, `.old` of an old key while the block replaces it, and
+the key `~/.ssh/jig_accounts` of the orchestrator with its entry `Host
+localhost` below the line `# jig: the key to the role accounts`. The token
+file `~/.config/jig/<project>-token` in each account of `IMPL_ACCOUNT`, and
+the push URL of the product clone of each implementer account, which the
+blocks set with `/opt/jig/current/tools/push-on-token.sh`. The Open line of
+the push token in the `state.md` template names the token file in each
+implementer account. In `.github/workflows/ci.yml` of jig, the job's
+`container` has `options: --init`. The usage texts of `jig new`, `jig
+new-account`, `jig add-account`, `jig rekey`, `jig start`, `jig upgrade`,
+`jig branch` and `jig validate` say what changed. New modules:
+`lib/jig_ssh.py` and `lib/jig_rekey_step.py`. No ledger format changes.
+
+Migration: a project that wants the account `implementer2` runs `jig
+add-account <project> implementer2`, runs the block `add-implementer2` that
+it prints, as the owner, and runs `jig add-account <project> implementer2`
+again, which adds the account to the conf files. A project whose conf file
+names that account already, set up by hand, needs no step for its conf
+files. When that account has no token file `~/.config/jig/<project>-token`,
+a block of the owner copies the file from the first account of
+`IMPL_ACCOUNT` of the project, with the same mode, owned by the account, and
+never prints it; then it sets the push URL of the product clone of the
+account with `tools/push-on-token.sh <clone>
+~/.config/jig/<project>-token`, run as the account, and its readback has the
+line `token <account>: present`. A token renewal writes the new token into
+the file of the first account and then into each other copy; a copy that a
+renewal misses shows as a failed push in that account. The line
+`IMPL_ACCOUNT=implementer implementer2` in `/srv/jig/host.conf`, written by
+a block of the owner, makes `jig new` set up both accounts for each new
+project. The default of `JIG_SSH` asks for the hybrid key exchange from the
+upgrade, with no step. The ssh Host entries of the deploy keys of an
+existing project keep their lines until they get the line `KexAlgorithms`
+with `jig rekey <project>` and its block, which also replaces each key with
+a new key of `KEY_TYPE`; the owner runs the block with the `jig run` line
+that the command prints. Each running project puts the rules of the parts
+"Running a batch", "Unit rules" and "Blocks" of the `ORCHESTRATOR.md`
+template into its own `ORCHESTRATOR.md`, and removes the sentence "Two
+implementer units never run at once.". No restart of the loop is needed.
+
 ## 0.10.29
 
 What changed: eight changes to the loop and watcher of `jig orch`, to
